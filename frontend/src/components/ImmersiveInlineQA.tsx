@@ -90,6 +90,10 @@ function threadsToTurns(threads: QAThread[]): InlineQATurn[] {
     let active: InlineQATurn | null = null
     for (const m of msgs) {
       if (m.role === 'user') {
+        if (active && active.status === 'running') {
+          active.status = 'error'
+          active.errorDetail = '未收到完整回复（连接已中断，可重试或追问）'
+        }
         active = {
           localId: `srv-${m.id}`,
           threadId: th.id,
@@ -100,11 +104,17 @@ function threadsToTurns(threads: QAThread[]): InlineQATurn[] {
           citations: [],
           modelLabel: '',
           messageId: '',
-          status: 'answered',
+          status: 'running',
         }
         turns.push(active)
       } else if (m.role === 'assistant') {
         const isErr = m.status === 'error'
+        const isRunning = m.status === 'running'
+        const nextStatus: InlineQATurn['status'] = isRunning
+          ? 'running'
+          : isErr
+            ? 'error'
+            : 'answered'
         if (!active) {
           active = {
             localId: `srv-${m.id}`,
@@ -112,28 +122,33 @@ function threadsToTurns(threads: QAThread[]): InlineQATurn[] {
             pageNumber: pg,
             quote: '',
             question: '对话回复',
-            answer: isErr ? '' : m.content,
+            answer: isErr || isRunning ? '' : m.content,
             citations: m.citations || [],
             modelLabel: m.model_label || '',
             messageId: m.id,
-            status: isErr ? 'error' : 'answered',
+            status: nextStatus,
             errorDetail: isErr ? m.content : undefined,
           }
           turns.push(active)
         } else {
-          active.answer = isErr
-            ? active.answer
-            : active.answer
-              ? `${active.answer}\n\n${m.content}`
-              : m.content
+          active.answer =
+            isErr || isRunning
+              ? active.answer
+              : active.answer
+                ? `${active.answer}\n\n${m.content}`
+                : m.content
           active.citations = m.citations || active.citations
           active.modelLabel = m.model_label || active.modelLabel
           active.messageId = m.id
-          active.status = isErr ? 'error' : 'answered'
+          active.status = nextStatus
           if (isErr) active.errorDetail = m.content
           active = null
         }
       }
+    }
+    if (active && active.status === 'running') {
+      active.status = 'error'
+      active.errorDetail = '未收到完整回复（连接已中断，可重试或追问）'
     }
   }
   return turns
@@ -209,8 +224,29 @@ export function useImmersiveInlineQA(opts: UseImmersiveInlineQAOptions) {
     }
   }, [currentDocKey, loadThreadsForScope])
 
-  const allTurns = [...serverTurns, ...liveTurns]
-  const runningCount = liveTurns.filter((t) => t.status === 'running').length
+  const hasServerRunning = serverTurns.some((t) => t.status === 'running')
+  useEffect(() => {
+    if (!hasServerRunning) return
+    const timer = window.setInterval(() => {
+      void loadThreadsForScope()
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [hasServerRunning, loadThreadsForScope])
+
+  const visibleServerTurns = serverTurns.filter(
+    (st) =>
+      !(
+        st.status === 'running' &&
+        liveTurns.some(
+          (lt) =>
+            lt.status === 'running' &&
+            lt.question === st.question &&
+            (!lt.threadId || lt.threadId === st.threadId)
+        )
+      )
+  )
+  const allTurns = [...visibleServerTurns, ...liveTurns]
+  const runningCount = allTurns.filter((t) => t.status === 'running').length
   const latestTurn = allTurns[allTurns.length - 1]
   const pillStatus: 'idle' | 'running' | 'error' | 'answered' =
     runningCount > 0
@@ -485,7 +521,7 @@ export function ImmersiveQATopPill({ qa }: { qa: ImmersiveInlineQAController }) 
       }
     >
       <span
-        className={`h-2 w-2 shrink-0 rounded-full ${qa.runningCount > 0 ? 'animate-pulse' : ''}`}
+        className={`h-2 w-2 shrink-0 rounded-full ${qa.runningCount > 0 ? 'ring-2 ring-amber-500/35' : ''}`}
         style={{ backgroundColor: dotColor }}
       />
       <span>{label}</span>
@@ -501,6 +537,8 @@ export function ImmersiveQATopPill({ qa }: { qa: ImmersiveInlineQAController }) 
 export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAController }) {
   const askInputRef = useRef<HTMLTextAreaElement>(null)
   const readerBodyRef = useRef<HTMLDivElement>(null)
+  const qaRef = useRef(qa)
+  qaRef.current = qa
   const [citsOpen, setCitsOpen] = useState(false)
 
   useEffect(() => {
@@ -512,14 +550,15 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (qa.readerIndex !== null) qa.setReaderIndex(null)
-        else if (qa.askModalOpen) qa.setAskModalOpen(false)
-        else if (qa.dropdownOpen) qa.setDropdownOpen(false)
+        const cur = qaRef.current
+        if (cur.readerIndex !== null) cur.setReaderIndex(null)
+        else if (cur.askModalOpen) cur.setAskModalOpen(false)
+        else if (cur.dropdownOpen) cur.setDropdownOpen(false)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [qa])
+  }, [])
 
   const isFiling = qa.scopeType === 'filing'
   const activeTurn =
@@ -575,7 +614,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
           }
         }}
         title="向 AI 沉浸式提问"
-        className="fixed right-5 z-30 flex items-center gap-1.5 rounded-full border px-4 py-2 text-xs font-semibold shadow-xl backdrop-blur-md transition-transform active:scale-95"
+        className="fixed right-5 z-30 flex items-center gap-1.5 rounded-full border px-4 py-2 text-xs font-semibold shadow-xl transition-transform active:scale-95"
         style={{
           bottom: 'max(20px, calc(16px + env(safe-area-inset-bottom, 0px)))',
           ...(qa.coarseSelection
@@ -585,7 +624,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
                 color: '#ffffff',
               }
             : {
-                backgroundColor: 'color-mix(in srgb, var(--wd-surface) 84%, transparent)',
+                backgroundColor: 'color-mix(in srgb, var(--wd-surface) 95%, transparent)',
                 borderColor: 'var(--wd-border)',
                 color: 'var(--wd-accent)',
               }),
@@ -712,7 +751,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
       {/* Compact Ask Modal (ask-ai-inline style) */}
       {qa.askModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
           onClick={() => qa.setAskModalOpen(false)}
         >
           <div
@@ -856,7 +895,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
       {/* Single-Page Q&A Answer Reader Modal (ask-ai-inline style) */}
       {activeTurn && qa.readerIndex !== null && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3 sm:p-5 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 sm:p-5"
           onClick={() => qa.setReaderIndex(null)}
         >
           <div
@@ -1048,17 +1087,19 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
                 {activeTurn.status === 'running' && (
                   <div className="flex items-center justify-between border-t pt-2 text-[11px]" style={{ borderColor: 'var(--wd-border)' }}>
                     <span className="flex items-center gap-1.5 text-amber-700">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      正在流式生成中...
+                      {activeTurn.answer && <Loader2 className="h-3 w-3 animate-spin" />}
+                      {activeTurn.localId.startsWith('live-') ? '正在流式生成中...' : '后台仍在回答中，稍后自动刷新结果…'}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => qa.stopStream(activeTurn.localId)}
-                      className="flex items-center gap-1 rounded-md bg-red-500 px-2.5 py-1 text-[11px] font-semibold text-white"
-                    >
-                      <Square className="h-3 w-3" />
-                      停止
-                    </button>
+                    {activeTurn.localId.startsWith('live-') && (
+                      <button
+                        type="button"
+                        onClick={() => qa.stopStream(activeTurn.localId)}
+                        className="flex items-center gap-1 rounded-md bg-red-500 px-2.5 py-1 text-[11px] font-semibold text-white"
+                      >
+                        <Square className="h-3 w-3" />
+                        停止
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1125,7 +1166,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
       {/* Subtle Toast */}
       {qa.toast && (
         <div
-          className="pointer-events-none fixed bottom-6 left-1/2 z-[80] -translate-x-1/2 rounded-full bg-stone-900/92 px-4 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-md"
+          className="pointer-events-none fixed bottom-6 left-1/2 z-[80] -translate-x-1/2 rounded-full bg-stone-900/95 px-4 py-1.5 text-xs font-medium text-white shadow-xl"
           role="status"
           aria-live="polite"
         >

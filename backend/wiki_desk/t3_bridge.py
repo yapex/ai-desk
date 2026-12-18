@@ -122,7 +122,12 @@ def _extract_reply(payload: Any) -> tuple[str | None, str | None]:
     messages = payload.get("messages")
     if isinstance(messages, list):
         for msg in reversed(messages):
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "user":
+                break
+            if role == "assistant":
                 txt = _extract_text(msg)
                 if txt:
                     return txt, err_msg
@@ -142,12 +147,24 @@ async def fetch_latest_t3_reply(settings: Settings, thread_id: str) -> dict[str,
         raise T3BridgeError(stderr.strip() or stdout.strip() or f"t3 thread show failed ({rc})")
     payload = json.loads(stdout)
     _, link = _extract_thread_meta(payload)
-    reply, _ = _extract_reply(payload)
+    reply, err_msg = _extract_reply(payload)
+    t_obj = payload.get("thread") if isinstance(payload.get("thread"), dict) else {}
+    raw_status = str(t_obj.get("status") or payload.get("status") or "").strip().lower()
+    active_run_id = t_obj.get("activeRunId") or payload.get("activeRunId")
+    if active_run_id or raw_status in ("running", "pending", "in_progress"):
+        status = "running"
+    elif raw_status in ("error", "failed") or (err_msg and not reply):
+        status = "error"
+    elif raw_status in ("completed", "done") or reply:
+        status = "completed"
+    else:
+        status = "running"
     return {
         "thread_id": tid,
         "thread_link": link,
         "reply": reply or "",
-        "status": payload.get("status") or ("done" if reply else "running"),
+        "error": err_msg,
+        "status": status,
     }
 
 

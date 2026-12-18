@@ -1062,6 +1062,45 @@ class DeskStore:
             row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
         return self._serialize_message(row)
 
+    def update_qa_message(
+        self,
+        message_id: str,
+        *,
+        content: str | None = None,
+        citations: list[dict[str, Any]] | None = None,
+        model_label: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any] | None:
+        mid = (message_id or "").strip()
+        if not mid:
+            return None
+        now = utc_now_iso()
+        updates: list[str] = []
+        params: list[Any] = []
+        if content is not None:
+            updates.append("content = ?")
+            params.append(content)
+        if citations is not None:
+            updates.append("citations_json = ?")
+            params.append(json.dumps(citations, ensure_ascii=False))
+        if model_label is not None:
+            updates.append("model_label = ?")
+            params.append(model_label.strip())
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if not updates:
+            with self._lock, self._conn() as conn:
+                row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
+            return self._serialize_message(row) if row else None
+        params.append(mid)
+        with self._lock, self._conn() as conn:
+            conn.execute(f"UPDATE qa_messages SET {', '.join(updates)} WHERE id = ?", params)
+            row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
+            if row:
+                conn.execute("UPDATE qa_threads SET updated_at = ? WHERE id = ?", (now, row["thread_id"]))
+        return self._serialize_message(row) if row else None
+
     def delete_qa_thread(self, thread_id: str) -> bool:
         tid = (thread_id or "").strip()
         with self._lock, self._conn() as conn:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import asynccontextmanager
 import hashlib
+import asyncio
 import json
 import mimetypes
 from pathlib import Path
@@ -59,7 +60,7 @@ from .rag_context import (
     resolve_question,
 )
 from .search import search_wiki
-from .t3_bridge import T3BridgeError, ask_via_t3
+from .t3_bridge import T3BridgeError, ask_via_t3, fetch_latest_t3_reply
 from .writeback import (
     WritebackConflictError,
     WritebackError,
@@ -314,6 +315,7 @@ def create_app(
     *,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    t3_show_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_check_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
 ) -> FastAPI:
@@ -328,12 +330,18 @@ def create_app(
         t3_ask_fn=t3_ask_fn,
         gemini_dock_ask_fn=gemini_dock_ask_fn,
     )
+    inflight_qa_counts: dict[str, int] = {}
+    inflight_qa_tasks: set[asyncio.Task[None]] = set()
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         try:
             yield
         finally:
+            for t in list(inflight_qa_tasks):
+                t.cancel()
+            if inflight_qa_tasks:
+                await asyncio.gather(*inflight_qa_tasks, return_exceptions=True)
             await annotator.shutdown()
 
     app = FastAPI(title="wiki-desk", docs_url="/api/docs-swagger", redoc_url=None, lifespan=_lifespan)
@@ -696,6 +704,50 @@ def create_app(
         thread = store.get_qa_thread(thread_id)
         if not thread:
             raise WikiPageNotFoundError(f"对话不存在：{thread_id}")
+        t3_tid = (thread.get("t3_thread_id") or "").strip()
+        msgs = thread.get("messages") or []
+        if t3_tid and msgs and inflight_qa_counts.get(thread["id"], 0) == 0:
+            last_msg = msgs[-1]
+            needs_sync = last_msg.get("role") == "user" or (
+                last_msg.get("role") == "assistant" and last_msg.get("status") == "running"
+            )
+            if needs_sync:
+                try:
+                    shown = await (t3_show_fn or fetch_latest_t3_reply)(cfg, t3_tid)
+                except Exception:
+                    shown = None
+                if isinstance(shown, dict):
+                    st = str(shown.get("status") or "").strip().lower()
+                    reply_txt = str(shown.get("reply") or "").strip()
+                    err_txt = str(shown.get("error") or "").strip()
+                    if st in ("completed", "done") and reply_txt:
+                        if last_msg.get("role") == "assistant":
+                            store.update_qa_message(last_msg["id"], content=reply_txt, status="done")
+                        else:
+                            store.append_qa_message(
+                                thread_id=thread["id"],
+                                role="assistant",
+                                content=reply_txt,
+                                page_path=last_msg.get("page_path") or thread.get("page_path") or "",
+                                model_label="T3 Code",
+                                status="done",
+                            )
+                        thread = store.get_qa_thread(thread_id) or thread
+                    elif st == "error" and err_txt:
+                        if last_msg.get("role") == "assistant":
+                            store.update_qa_message(
+                                last_msg["id"], content=f"请求失败：{err_txt}", status="error"
+                            )
+                        else:
+                            store.append_qa_message(
+                                thread_id=thread["id"],
+                                role="assistant",
+                                content=f"请求失败：{err_txt}",
+                                page_path=last_msg.get("page_path") or thread.get("page_path") or "",
+                                model_label="T3 Code",
+                                status="error",
+                            )
+                        thread = store.get_qa_thread(thread_id) or thread
         return thread
 
     @app.delete("/api/qa/threads/{thread_id}")
@@ -821,7 +873,9 @@ def create_app(
         history_turns = [
             {"role": m["role"], "content": m["content"]}
             for m in prior_messages[-8:]
-            if m.get("role") in ("user", "assistant") and m.get("content")
+            if m.get("role") in ("user", "assistant")
+            and m.get("content")
+            and (m.get("status") or "done") == "done"
         ]
 
         store.append_qa_message(
@@ -831,19 +885,23 @@ def create_app(
             quote=req.quote,
             page_path=effective_page_path,
         )
+        pending_msg = store.append_qa_message(
+            thread_id=thread["id"],
+            role="assistant",
+            content="",
+            page_path=effective_page_path,
+            citations=citations,
+            model_label=model_label,
+            status="running",
+        )
         if scope_type == "inbox":
             inbox.record_question(req.scope_id)
 
-        async def _event_stream():
-            yield _sse_event(
-                "meta",
-                {
-                    "thread_id": thread["id"],
-                    "citations": citations,
-                    "model_label": model_label,
-                    "protocol": protocol,
-                },
-            )
+        event_q: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
+        tid_str = thread["id"]
+        inflight_qa_counts[tid_str] = inflight_qa_counts.get(tid_str, 0) + 1
+
+        async def _run_qa_turn() -> None:
             full_parts: list[str] = []
             t3_tid = thread.get("t3_thread_id")
             t3_link = thread.get("t3_thread_link")
@@ -883,14 +941,14 @@ def create_app(
                     t3_link = res.get("thread_link") or t3_link
                     if t3_tid:
                         store.update_qa_thread(
-                            thread["id"],
+                            tid_str,
                             t3_thread_id=t3_tid,
                             t3_thread_link=t3_link,
                             backend_id=profile["id"],
                         )
                     if reply_text:
                         full_parts.append(reply_text)
-                        yield _sse_event("delta", {"text": reply_text})
+                        await event_q.put(("delta", {"text": reply_text}))
                 elif protocol == "gemini_dock":
                     dock_url = (profile.get("base_url") or "").strip() or None
                     if gemini_dock_ask_fn is not None:
@@ -917,7 +975,7 @@ def create_app(
                     reply_text = str(res.get("reply") or "").strip()
                     if reply_text:
                         full_parts.append(reply_text)
-                        yield _sse_event("delta", {"text": reply_text})
+                        await event_q.put(("delta", {"text": reply_text}))
                 else:
                     chat_history = [*history_turns, {"role": "user", "content": context_prompt}]
                     async for delta in stream_llm_reply(
@@ -928,43 +986,69 @@ def create_app(
                         transport=llm_transport,
                     ):
                         full_parts.append(delta)
-                        yield _sse_event("delta", {"text": delta})
+                        await event_q.put(("delta", {"text": delta}))
 
                 final_reply = "".join(full_parts).strip()
                 if not final_reply:
                     raise LLMAPIError(502, "模型未返回任何正文内容")
 
-                saved_msg = store.append_qa_message(
-                    thread_id=thread["id"],
-                    role="assistant",
+                saved_msg = store.update_qa_message(
+                    pending_msg["id"],
                     content=final_reply,
-                    page_path=effective_page_path,
                     citations=citations,
                     model_label=model_label,
                     status="done",
                 )
-                yield _sse_event(
-                    "done",
-                    {
-                        "thread_id": thread["id"],
-                        "message": saved_msg,
-                        "citations": citations,
-                        "model_label": model_label,
-                        "t3_thread_id": t3_tid,
-                        "t3_thread_link": t3_link,
-                    },
+                await event_q.put(
+                    (
+                        "done",
+                        {
+                            "thread_id": tid_str,
+                            "message": saved_msg,
+                            "citations": citations,
+                            "model_label": model_label,
+                            "t3_thread_id": t3_tid,
+                            "t3_thread_link": t3_link,
+                        },
+                    )
                 )
             except (T3BridgeError, GeminiDockError, LLMAPIError, Exception) as exc:
                 err_msg = getattr(exc, "message", None) or str(exc) or "问答请求失败"
-                store.append_qa_message(
-                    thread_id=thread["id"],
-                    role="assistant",
+                store.update_qa_message(
+                    pending_msg["id"],
                     content=f"请求失败：{err_msg}",
-                    page_path=req.page_path,
                     model_label=model_label,
                     status="error",
                 )
-                yield _sse_event("error", {"detail": err_msg, "thread_id": thread["id"]})
+                await event_q.put(("error", {"detail": err_msg, "thread_id": tid_str}))
+            finally:
+                rem = inflight_qa_counts.get(tid_str, 1) - 1
+                if rem <= 0:
+                    inflight_qa_counts.pop(tid_str, None)
+                else:
+                    inflight_qa_counts[tid_str] = rem
+                await event_q.put(None)
+
+        bg_task = asyncio.create_task(_run_qa_turn())
+        inflight_qa_tasks.add(bg_task)
+        bg_task.add_done_callback(inflight_qa_tasks.discard)
+
+        async def _event_stream():
+            yield _sse_event(
+                "meta",
+                {
+                    "thread_id": tid_str,
+                    "citations": citations,
+                    "model_label": model_label,
+                    "protocol": protocol,
+                },
+            )
+            while True:
+                item = await event_q.get()
+                if item is None:
+                    break
+                ev_name, ev_payload = item
+                yield _sse_event(ev_name, ev_payload)
 
         return StreamingResponse(_event_stream(), media_type="text/event-stream")
 
