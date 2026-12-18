@@ -4,9 +4,11 @@ import {
   ChevronDown,
   ChevronRight,
   Database,
+  FileSpreadsheet,
   FileText,
   Folder,
   FolderOpen,
+  History,
   Inbox,
   Pin,
   Plus,
@@ -15,24 +17,36 @@ import {
   Settings,
   X,
 } from 'lucide-react'
-import type { WikiPinnedItem, WikiProfile, WikiTreeNode } from '../types'
+import type {
+  FilingCatalogCompany,
+  FilingMaterialItem,
+  WikiPinnedItem,
+  WikiProfile,
+  WikiTreeNode,
+} from '../types'
 
 interface WikiSidebarProps {
   wikis: WikiProfile[]
   activeWikiId: string
-  activeTab: 'wiki' | 'inbox'
+  activeTab: 'wiki' | 'inbox' | 'filings'
   tree: WikiTreeNode[]
   pinnedPages: WikiPinnedItem[]
   totalPages: number
   currentPath: string
   inboxCount: number
+  inboxPendingCount?: number
   loadingTree: boolean
+  filingCatalog: FilingCatalogCompany[]
+  loadingFilings: boolean
+  activeFilingPath?: string
   onSelectWiki: (wikiId: string) => void
-  onSelectTab: (tab: 'wiki' | 'inbox') => void
+  onSelectTab: (tab: 'wiki' | 'inbox' | 'filings') => void
   onSelectPage: (path: string) => void
+  onSelectFiling: (item: FilingMaterialItem) => void
   onOpenSearch: () => void
   onRefreshTree: () => void
-  onOpenSettings: (initialTab?: 'backends' | 'routing' | 'wikis') => void
+  onOpenWritebackHistory: () => void
+  onOpenSettings: (initialTab?: 'backends' | 'routing' | 'filings' | 'wikis') => void
   onCloseMobile?: () => void
 }
 
@@ -146,16 +160,24 @@ export function WikiSidebar({
   totalPages,
   currentPath,
   inboxCount,
+  inboxPendingCount,
   loadingTree,
+  filingCatalog,
+  loadingFilings,
+  activeFilingPath,
   onSelectWiki,
   onSelectTab,
   onSelectPage,
+  onSelectFiling,
   onOpenSearch,
   onRefreshTree,
+  onOpenWritebackHistory,
   onOpenSettings,
   onCloseMobile,
 }: WikiSidebarProps) {
   const [filterText, setFilterText] = useState('')
+  const [filingFilter, setFilingFilter] = useState('')
+  const [expandedCompany, setExpandedCompany] = useState<string | null>(null)
   const [manualExpanded, setManualExpanded] = useState<Set<string>>(
     () => new Set(['entities', 'research', 'concepts', 'wiki', 'wiki/research', 'wiki/concepts'])
   )
@@ -208,6 +230,14 @@ export function WikiSidebar({
           <div className="flex items-center gap-1">
             <button
               type="button"
+              onClick={onOpenWritebackHistory}
+              title="沉淀写回记录 · Diff/Lint 审计与 Git 回滚"
+              className="rounded-lg p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
+            >
+              <History className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => onOpenSettings('backends')}
               title="设置（后端路由 / Wiki 挂载）"
               className="rounded-lg p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
@@ -227,15 +257,15 @@ export function WikiSidebar({
           </div>
         </div>
 
-        {/* Mode Tabs: Wiki vs Inbox */}
+        {/* Mode Tabs: Wiki vs Inbox vs Filings */}
         <div
-          className="grid grid-cols-2 gap-1 rounded-xl p-1 text-xs font-medium"
+          className="grid grid-cols-3 gap-1 rounded-xl p-1 text-xs font-medium"
           style={{ backgroundColor: 'rgba(128, 128, 128, 0.1)' }}
         >
           <button
             type="button"
             onClick={() => onSelectTab('wiki')}
-            className="flex items-center justify-center gap-1.5 rounded-lg py-1.5 transition-all"
+            className="flex items-center justify-center gap-1 rounded-lg py-1.5 transition-all"
             style={
               activeTab === 'wiki'
                 ? { backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
@@ -248,7 +278,12 @@ export function WikiSidebar({
           <button
             type="button"
             onClick={() => onSelectTab('inbox')}
-            className="flex items-center justify-center gap-1.5 rounded-lg py-1.5 transition-all"
+            title={
+              inboxPendingCount !== undefined
+                ? `待审 ${inboxPendingCount} / 共 ${inboxCount}`
+                : undefined
+            }
+            className="flex items-center justify-center gap-1 rounded-lg py-1.5 transition-all"
             style={
               activeTab === 'inbox'
                 ? { backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
@@ -257,11 +292,32 @@ export function WikiSidebar({
           >
             <Inbox className="h-3.5 w-3.5" />
             收件箱
-            {inboxCount > 0 && (
-              <span className="rounded-full px-1.5 text-[10px] opacity-75 bg-black/5">
-                {inboxCount}
+            {(inboxPendingCount ?? inboxCount) > 0 && (
+              <span
+                className={`rounded-full px-1 text-[10px] ${
+                  (inboxPendingCount ?? 0) > 0
+                    ? 'bg-amber-500/20 text-amber-700 font-semibold'
+                    : 'opacity-75 bg-black/5'
+                }`}
+              >
+                {inboxPendingCount !== undefined && inboxPendingCount > 0
+                  ? inboxPendingCount
+                  : inboxCount}
               </span>
             )}
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectTab('filings')}
+            className="flex items-center justify-center gap-1 rounded-lg py-1.5 transition-all"
+            style={
+              activeTab === 'filings'
+                ? { backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
+                : { color: 'var(--wd-muted)' }
+            }
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            财报
           </button>
         </div>
       </div>
@@ -408,6 +464,77 @@ export function WikiSidebar({
             </div>
           </div>
         </>
+      ) : activeTab === 'filings' ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="border-b p-3" style={{ borderColor: 'var(--wd-border)' }}>
+            <input
+              type="text"
+              value={filingFilter}
+              onChange={(e) => setFilingFilter(e.target.value)}
+              placeholder="筛选代码 / 公司名 (如 hk00700 / 腾讯)..."
+              className="w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
+              style={{
+                backgroundColor: 'var(--wd-surface)',
+                borderColor: 'var(--wd-border)',
+                color: 'var(--wd-ink)',
+              }}
+            />
+          </div>
+          <div className="flex-1 overflow-y-auto p-2 space-y-1">
+            {loadingFilings && (
+              <div className="py-8 text-center text-xs opacity-55">正在扫描 ir-materials...</div>
+            )}
+            {filingCatalog
+              .filter((c) => {
+                const q = filingFilter.trim().toLowerCase()
+                if (!q) return true
+                return c.code.toLowerCase().includes(q) || c.label.toLowerCase().includes(q)
+              })
+              .map((comp) => {
+                const isOpen = Boolean(filingFilter.trim()) || expandedCompany === comp.code
+                return (
+                  <div key={comp.code}>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedCompany(isOpen ? null : comp.code)}
+                      className="flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs font-semibold hover:bg-black/5"
+                    >
+                      <span className="flex items-center gap-1.5 truncate">
+                        {isOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" />}
+                        <span className="truncate">{comp.label !== comp.code ? `${comp.label} (${comp.code})` : comp.code}</span>
+                      </span>
+                      <span className="shrink-0 text-[10px] opacity-55 tabular-nums">
+                        {comp.pdf_count} PDF
+                      </span>
+                    </button>
+                    {isOpen && (
+                      <div className="mt-0.5 space-y-0.5 pl-4">
+                        {comp.files.map((f) => {
+                          const active = f.rel_path === activeFilingPath
+                          return (
+                            <button
+                              key={f.rel_path}
+                              type="button"
+                              onClick={() => onSelectFiling(f)}
+                              className="flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-left text-[12px] hover:bg-black/5"
+                              style={
+                                active
+                                  ? { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)', fontWeight: 600 }
+                                  : { color: 'var(--wd-ink)' }
+                              }
+                            >
+                              <span className="truncate">{f.name}</span>
+                              <span className="shrink-0 text-[10px] opacity-45 uppercase">{f.kind}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+          </div>
+        </div>
       ) : (
         <div className="flex flex-1 flex-col justify-between p-4 text-xs" style={{ color: 'var(--wd-muted)' }}>
           <div className="space-y-2.5 leading-relaxed">

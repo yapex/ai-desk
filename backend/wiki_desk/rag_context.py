@@ -49,6 +49,81 @@ def resolve_question(question: str | None, preset: str | None) -> str:
     return "请结合上下文总结重点并给出可继续挖掘的研究方向。"
 
 
+async def collect_wiki_citations(
+    settings: Settings,
+    profile: dict[str, Any],
+    snapshot: WikiIndexSnapshot,
+    *,
+    query: str,
+    exclude_paths: set[str] | None = None,
+    limit: int = 6,
+    snippet_limit: int = MAX_SNIPPET_CHARS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Search Wiki and return (full_citations, public_citations) deduplicated up to limit."""
+    seen_paths: set[str] = set(exclude_paths or ())
+    citations: list[dict[str, Any]] = []
+    search_res = await search_wiki(
+        settings,
+        profile,
+        snapshot,
+        query[:240],
+        mode="auto",
+        limit=max(limit + 4, 8),
+    )
+
+    for hit in search_res.get("content_hits", []):
+        rp = str(hit.get("rel_path") or "")
+        if not rp or rp in seen_paths or rp not in snapshot.pages:
+            continue
+        seen_paths.add(rp)
+        p = snapshot.pages[rp]
+        citations.append(
+            {
+                "rel_path": rp,
+                "title": p.title,
+                "page_type": p.page_type,
+                "heading": str(hit.get("heading") or ""),
+                "snippet": _truncate(str(hit.get("snippet") or p.plain_text), snippet_limit),
+                "engine": str(hit.get("engine") or "lexical"),
+            }
+        )
+        if len(citations) >= limit:
+            break
+
+    if len(citations) < limit:
+        for hit in search_res.get("page_hits", []):
+            rp = str(hit.get("rel_path") or "")
+            if not rp or rp in seen_paths or rp not in snapshot.pages:
+                continue
+            seen_paths.add(rp)
+            p = snapshot.pages[rp]
+            citations.append(
+                {
+                    "rel_path": rp,
+                    "title": p.title,
+                    "page_type": p.page_type,
+                    "heading": "",
+                    "snippet": _truncate(p.plain_text, 600),
+                    "engine": "metadata",
+                }
+            )
+            if len(citations) >= limit:
+                break
+
+    public_citations = [
+        {
+            "rel_path": c["rel_path"],
+            "title": c["title"],
+            "page_type": c["page_type"],
+            "heading": c["heading"],
+            "snippet": _truncate(c["snippet"], 220),
+            "engine": c["engine"],
+        }
+        for c in citations
+    ]
+    return citations, public_citations
+
+
 async def build_wiki_qa_context(
     settings: Settings,
     profile: dict[str, Any],
@@ -78,7 +153,6 @@ async def build_wiki_qa_context(
 
     system_instruction = "\n\n".join(system_parts)
 
-    # Retrieve relevant notes from the active Wiki
     search_query_parts = [question]
     active_page = snapshot.pages.get(page_path) if page_path else None
     if quote.strip():
@@ -87,59 +161,16 @@ async def build_wiki_qa_context(
         search_query_parts.append(active_page.title)
     combined_query = " ".join(p for p in search_query_parts if p.strip())[:240]
 
-    citations: list[dict[str, Any]] = []
-    seen_paths: set[str] = set()
-    if active_page and include_current_page:
-        seen_paths.add(active_page.rel_path)
-
-    search_res = await search_wiki(
+    exclude = {active_page.rel_path} if (active_page and include_current_page) else set()
+    citations, public_citations = await collect_wiki_citations(
         settings,
         profile,
         snapshot,
-        combined_query,
-        mode="auto",
-        limit=10,
+        query=combined_query,
+        exclude_paths=exclude,
+        limit=6,
+        snippet_limit=MAX_SNIPPET_CHARS,
     )
-
-    # Collect top-6 distinct cited pages (excluding active page if already included in full)
-    for hit in search_res.get("content_hits", []):
-        rp = str(hit.get("rel_path") or "")
-        if not rp or rp in seen_paths or rp not in snapshot.pages:
-            continue
-        seen_paths.add(rp)
-        p = snapshot.pages[rp]
-        citations.append(
-            {
-                "rel_path": rp,
-                "title": p.title,
-                "page_type": p.page_type,
-                "heading": str(hit.get("heading") or ""),
-                "snippet": _truncate(str(hit.get("snippet") or p.plain_text), MAX_SNIPPET_CHARS),
-                "engine": str(hit.get("engine") or "lexical"),
-            }
-        )
-        if len(citations) >= 6:
-            break
-
-    if len(citations) < 6:
-        for hit in search_res.get("page_hits", []):
-            rp = str(hit.get("rel_path") or "")
-            if not rp or rp in seen_paths or rp not in snapshot.pages:
-                continue
-            seen_paths.add(rp)
-            p = snapshot.pages[rp]
-            citations.append(
-                {
-                    "rel_path": rp,
-                    "title": p.title,
-                    "page_type": p.page_type,
-                    "heading": "",
-                    "snippet": _truncate(p.plain_text, 600),
-                    "engine": "metadata",
-                }
-            )
-            if len(citations) >= 6:
-                break
 
     ctx_sections: list[str] = []
     if active_page and include_current_page:
@@ -162,19 +193,6 @@ async def build_wiki_qa_context(
         ctx_sections.append("【全库检索关联片段（Top-6）】\n" + "\n\n".join(cit_blocks))
 
     ctx_sections.append(f"【用户问题】\n{question.strip()}")
-
-    # Public citations returned to UI (trim bulky snippet to concise preview)
-    public_citations = [
-        {
-            "rel_path": c["rel_path"],
-            "title": c["title"],
-            "page_type": c["page_type"],
-            "heading": c["heading"],
-            "snippet": _truncate(c["snippet"], 220),
-            "engine": c["engine"],
-        }
-        for c in citations
-    ]
     return system_instruction, "\n\n".join(ctx_sections), public_citations
 
 
@@ -184,12 +202,26 @@ def build_inbox_qa_context(
     *,
     question: str,
     quote: str = "",
+    wiki_name: str = "",
+    wiki_citations: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     title = str(doc.get("title") or "未命名报告")
-    system_instruction = (
-        f"你是挂载于个人案头收件箱的报告伴读助手（wiki-desk），正在伴读报告《{title}》。\n"
-        "请基于报告原文与划选片段，中文回答、结论前置，严禁编造原文中不存在的数字或引文。"
-    )
+    cits = [c for c in (wiki_citations or []) if isinstance(c, dict)]
+    if cits:
+        wiki_hint = f"并可对照已挂载知识库「{wiki_name or 'Wiki'}」的既有判断"
+        system_instruction = (
+            f"你是挂载于个人案头收件箱的报告伴读助手（wiki-desk），正在伴读待审阅稿件《{title}》，{wiki_hint}。\n"
+            "输出原则：\n"
+            "1. 基于稿件原文与划选片段中文回答、结论前置；严格区分【稿件原文披露】与【Wiki 既有判断】。\n"
+            "2. 引用 Wiki 笔记时用 `[[页面路径或标题]]` 标注以便前端直跳。\n"
+            "3. 严禁编造原文或库内未出现过的数字与引文。"
+        )
+    else:
+        system_instruction = (
+            f"你是挂载于个人案头收件箱的报告伴读助手（wiki-desk），正在伴读报告《{title}》。\n"
+            "请基于报告原文与划选片段，中文回答、结论前置，严禁编造原文中不存在的数字或引文。"
+        )
+
     parts: list[str] = [
         f"【报告标题】{title}",
         f"【报告正文节选】\n{_truncate(context_text, MAX_INBOX_CONTEXT_CHARS)}",
@@ -197,5 +229,55 @@ def build_inbox_qa_context(
     if quote.strip():
         quoted = "\n".join(f"> {ln}" for ln in quote.strip().splitlines())
         parts.append(f"【用户划选原文】\n{quoted}")
+    if cits:
+        cit_blocks = []
+        for idx, c in enumerate(cits, start=1):
+            head_str = f" · {c['heading']}" if c.get("heading") else ""
+            cit_blocks.append(
+                f"[{idx}] [[{c['rel_path']}]]（{c.get('title') or c['rel_path']}{head_str}）\n{c.get('snippet') or ''}"
+            )
+        parts.append(f"【知识库（{wiki_name or 'Wiki'}）关联既有笔记对照】\n" + "\n\n".join(cit_blocks))
     parts.append(f"【用户问题】\n{question.strip()}")
     return system_instruction, "\n\n".join(parts)
+
+
+def build_filing_qa_context(
+    *,
+    filing_path: str,
+    page_number: int | None,
+    page_text: str,
+    entity_title: str,
+    entity_path: str,
+    entity_markdown: str,
+    question: str,
+    quote: str = "",
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Assemble (system_instruction, user_prompt, citations) for Phase 3 filing Q&A."""
+    page_label = f"第 {page_number} 页" if page_number else "全文节选"
+    system_instruction = (
+        f"你是挂载于原始财报精读台（wiki-desk Phase 3）的投研对账助手，正在对比原始财报《{filing_path}》（{page_label}）"
+        + (f" 与知识库活页 [[{entity_path}]]（{entity_title}）。\n" if entity_path else "。\n")
+        + "输出原则：\n"
+        "1. 中文回答，结论前置；明确判断该原文片段是「印证 / 证伪 / 口径漂移 / 新风险」。\n"
+        "2. 严格区分【原始财报披露】与【Wiki 既有判断】，引用活页时使用 `[[页面路径或名称]]` 以便前端回跳与沉淀。\n"
+        "3. 严禁编造未在给定材料中出现的数字或引文。"
+    )
+    parts: list[str] = [f"【原始财报片段】{filing_path} · {page_label}\n{_truncate(page_text, MAX_ACTIVE_PAGE_CHARS)}"]
+    citations: list[dict[str, Any]] = []
+    if entity_path and entity_markdown.strip():
+        parts.append(f"【关联 Wiki 活页】[[{entity_path}]]（{entity_title}）\n{_truncate(entity_markdown, 6000)}")
+        citations.append(
+            {
+                "rel_path": entity_path,
+                "title": entity_title or entity_path,
+                "page_type": "entity",
+                "heading": "",
+                "snippet": _truncate(entity_markdown, 220),
+                "engine": "filing_link",
+            }
+        )
+    if quote.strip():
+        quoted = "\n".join(f"> {ln}" for ln in quote.strip().splitlines())
+        parts.append(f"【用户划选财报原文】\n{quoted}")
+    parts.append(f"【用户问题】\n{question.strip()}")
+    return system_instruction, "\n\n".join(parts), citations

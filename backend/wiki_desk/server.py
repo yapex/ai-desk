@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import asynccontextmanager
+import hashlib
 import json
+import mimetypes
 from pathlib import Path
+import re
 from typing import Any, Awaitable, Callable
+
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("application/octet-stream", ".bcmap")
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,6 +31,16 @@ from .config import (
     filter_supported_options,
 )
 from .db import DeskStore
+from .filing_annotator import FilingAnnotationManager
+from .filings import (
+    extract_pdf_page_text,
+    infer_entity_path_for_filing,
+    inspect_pdf,
+    list_materials_catalog,
+    read_text_filing,
+    require_existing_filing_path,
+    resolve_entity_materials,
+)
 from .gemini_dock_bridge import DEFAULT_GEMINI_DOCK_MODEL, GeminiDockError, ask_via_gemini_dock
 from .inbox_store import (
     AccessDeniedError,
@@ -31,9 +50,23 @@ from .inbox_store import (
     PayloadTooLargeError,
 )
 from .llm import LLMAPIError, list_remote_models, stream_llm_reply, test_llm_profile
-from .rag_context import WIKI_PRESETS, build_inbox_qa_context, build_wiki_qa_context, resolve_question
+from .rag_context import (
+    WIKI_PRESETS,
+    build_filing_qa_context,
+    build_inbox_qa_context,
+    build_wiki_qa_context,
+    collect_wiki_citations,
+    resolve_question,
+)
 from .search import search_wiki
 from .t3_bridge import T3BridgeError, ask_via_t3
+from .writeback import (
+    WritebackConflictError,
+    WritebackError,
+    apply_writeback,
+    generate_writeback_draft,
+    revert_writeback_run,
+)
 from .wiki_index import (
     ALLOWED_ASSET_EXTS,
     WikiIndexManager,
@@ -48,6 +81,31 @@ _NO_STORE_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate",
     "Pragma": "no-cache",
 }
+_BUILD_META_RE = re.compile(
+    r'<meta\s+name=["\']wiki-desk-build["\']\s+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+
+
+def _read_frontend_build_id(dist_dir: Path, cache: dict[str, Any]) -> str:
+    index_html = dist_dir / "index.html"
+    try:
+        st = index_html.stat()
+    except OSError:
+        return ""
+    sig = (st.st_mtime_ns, st.st_size)
+    if cache.get("sig") == sig and isinstance(cache.get("build_id"), str):
+        return cache["build_id"]
+    try:
+        raw = index_html.read_bytes()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="ignore")
+    m = _BUILD_META_RE.search(text)
+    build_id = m.group(1).strip() if m else hashlib.sha256(raw).hexdigest()[:12]
+    cache["sig"] = sig
+    cache["build_id"] = build_id
+    return build_id
 
 
 class LLMProfileInput(BaseModel):
@@ -70,6 +128,7 @@ class UpdateSettingsRequest(BaseModel):
     default_profile_id: str | None = None
     task_routes: dict[str, str | None] | None = None
     reader_prefs: dict[str, Any] | None = None
+    filing_prefs: dict[str, Any] | None = None
 
 
 class TestLLMProfileRequest(BaseModel):
@@ -120,6 +179,7 @@ class UpdateWikiRequest(BaseModel):
 class AskQARequest(BaseModel):
     scope_type: str = "wiki"
     scope_id: str
+    wiki_id: str = ""
     page_path: str = ""
     quote: str = ""
     question: str | None = None
@@ -128,6 +188,9 @@ class AskQARequest(BaseModel):
     thread_id: str | None = None
     profile_id: str | None = None
     model: str | None = None
+    filing_path: str = ""
+    page_number: int | None = None
+    entity_path: str = ""
 
 
 class SubmitDocRequest(BaseModel):
@@ -140,13 +203,106 @@ class SubmitDocRequest(BaseModel):
     reset_thread: bool = False
     companion_backend: str | None = None
     geminidock_meta: dict[str, Any] | None = None
+    ingest_meta: dict[str, Any] | None = None
 
 
 class UpdateDocRequest(BaseModel):
     pinned: bool | None = None
     title: str | None = None
+    review_status: str | None = None
     thread_id: str | None = None
     thread_link: str | None = None
+
+
+class InboxIngestDraftRequest(BaseModel):
+    wiki_id: str
+    intent: str = "raw"
+    target_page_path: str = ""
+    page_type: str = ""
+    category: str = "精读"
+    company: str = ""
+    user_instruction: str = ""
+    include_qa_notes: bool = False
+    profile_id: str | None = None
+
+
+class InboxIngestApplyRequest(BaseModel):
+    wiki_id: str
+    intent: str = "raw"
+    title: str = ""
+    markdown: str = ""
+    page_type: str = "research"
+    category: str = "精读"
+    company: str = ""
+    target_name: str = ""
+    tags: list[str] | None = None
+    sources: list[str] | None = None
+    summary: str = ""
+
+
+class WritebackDraftRequest(BaseModel):
+    wiki_id: str
+    intent: str = "raw"
+    content: str
+    page_path: str = ""
+    quote: str = ""
+    citations: list[dict[str, Any]] | None = None
+    target_page_path: str = ""
+    page_type: str = ""
+    category: str = "对话产出"
+    company: str = ""
+    user_instruction: str = ""
+    profile_id: str | None = None
+
+
+class WritebackApplyRequest(BaseModel):
+    wiki_id: str
+    intent: str = "raw"
+    title: str
+    markdown: str
+    page_type: str = "research"
+    category: str = "对话产出"
+    company: str = ""
+    target_name: str = ""
+    tags: list[str] | None = None
+    sources: list[str] | None = None
+    summary: str = ""
+    thread_id: str = ""
+    message_id: str = ""
+
+
+class FilingPrepassRequest(BaseModel):
+    wiki_id: str
+    entity_path: str = ""
+    filing_path: str
+    current_page: int = 1
+    window_ahead: int | None = None
+    include_core: bool | None = None
+    profile_id: str | None = None
+
+
+class FilingAnnotatePageRequest(BaseModel):
+    wiki_id: str
+    entity_path: str = ""
+    filing_path: str
+    page_number: int = 1
+    profile_id: str | None = None
+
+
+class FilingScanAllRequest(BaseModel):
+    wiki_id: str
+    entity_path: str = ""
+    filing_path: str
+    force: bool = False
+    retry_failed_only: bool = False
+    concurrency: int | None = None
+    profile_id: str | None = None
+
+
+class FilingScanCancelRequest(BaseModel):
+    wiki_id: str
+    entity_path: str = ""
+    filing_path: str
 
 
 def _sse_event(event: str, data: Any) -> str:
@@ -165,12 +321,27 @@ def create_app(
     store = DeskStore(cfg)
     inbox = InboxStore(cfg)
     index_mgr = WikiIndexManager()
+    annotator = FilingAnnotationManager(
+        cfg,
+        store,
+        llm_transport=llm_transport,
+        t3_ask_fn=t3_ask_fn,
+        gemini_dock_ask_fn=gemini_dock_ask_fn,
+    )
 
-    app = FastAPI(title="wiki-desk", docs_url="/api/docs-swagger", redoc_url=None)
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await annotator.shutdown()
+
+    app = FastAPI(title="wiki-desk", docs_url="/api/docs-swagger", redoc_url=None, lifespan=_lifespan)
     app.state.settings = cfg
     app.state.store = store
     app.state.inbox = inbox
     app.state.index_mgr = index_mgr
+    app.state.annotator = annotator
 
     app.add_middleware(
         CORSMiddleware,
@@ -194,15 +365,26 @@ def create_app(
         return JSONResponse({"error": "payload_too_large", "detail": str(exc)}, status_code=413)
 
     @app.exception_handler(InvalidDocumentError)
+    @app.exception_handler(WritebackError)
     @app.exception_handler(ValueError)
-    async def _handle_bad_request(_: Request, exc: ValueError) -> JSONResponse:
+    async def _handle_bad_request(_: Request, exc: Exception) -> JSONResponse:
         return JSONResponse({"error": "bad_request", "detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(WritebackConflictError)
+    async def _handle_writeback_conflict(_: Request, exc: WritebackConflictError) -> JSONResponse:
+        return JSONResponse({"error": "conflict", "detail": str(exc)}, status_code=409)
+
+    build_id_cache: dict[str, Any] = {}
 
     @app.middleware("http")
     async def _cache_control_mw(request: Request, call_next):
         response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers.update(_NO_STORE_HEADERS)
+        elif request.url.path.startswith("/assets/") and response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        elif request.url.path.startswith("/pdfjs/") and response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=604800"
         return response
 
     def _require_wiki(wiki_id: str) -> dict[str, Any]:
@@ -221,6 +403,7 @@ def create_app(
             "service": "wiki-desk",
             "version": "0.1.0",
             "wiki_count": len(wikis),
+            "frontend_build": _read_frontend_build_id(cfg.frontend_dist_dir, build_id_cache),
         }
 
     @app.get("/api/config")
@@ -253,6 +436,8 @@ def create_app(
             )
         if req.reader_prefs is not None:
             store.save_reader_prefs(req.reader_prefs)
+        if req.filing_prefs is not None:
+            store.save_filing_prefs(req.filing_prefs)
         return await get_settings()
 
     def _resolve_transient_profile(req: TestLLMProfileRequest | ListLLMModelsRequest) -> dict[str, Any]:
@@ -522,7 +707,7 @@ def create_app(
     @app.post("/api/qa/ask")
     async def ask_qa(req: AskQARequest) -> StreamingResponse:
         scope_type = (req.scope_type or "wiki").strip().lower()
-        if scope_type not in ("wiki", "inbox"):
+        if scope_type not in ("wiki", "inbox", "filing"):
             raise ValueError(f"不支持的问答范围：{req.scope_type}")
 
         question_text = resolve_question(req.question, req.preset)
@@ -538,6 +723,7 @@ def create_app(
                 thread = None
 
         citations: list[dict[str, Any]] = []
+        effective_page_path = req.page_path
         if scope_type == "wiki":
             wiki = _require_wiki(req.scope_id)
             snap = index_mgr.get_snapshot(wiki)
@@ -545,7 +731,7 @@ def create_app(
                 resolve_safe_relpath(snap.root_path, req.page_path)
             system_instruction, context_prompt, citations = await build_wiki_qa_context(
                 cfg,
-                profile,
+                wiki,
                 snap,
                 question=question_text,
                 page_path=req.page_path,
@@ -557,14 +743,68 @@ def create_app(
                 if req.page_path in snap.pages
                 else question_text[:48]
             )
+        elif scope_type == "filing":
+            import asyncio as _asyncio
+
+            wiki = _require_wiki(req.scope_id)
+            snap = index_mgr.get_snapshot(wiki)
+            filing_rel = (req.filing_path or req.page_path or "").strip()
+            filing_fs = require_existing_filing_path(cfg, filing_rel)
+            effective_page_path = filing_rel
+            if filing_fs.suffix.lower() == ".pdf":
+                info = await _asyncio.to_thread(extract_pdf_page_text, filing_fs, req.page_number or 1)
+                page_text = info["text"]
+                pg_num = info["page_number"]
+            else:
+                page_text = await _asyncio.to_thread(read_text_filing, filing_fs, 16000)
+                pg_num = None
+            ent_rel = (req.entity_path or "").strip()
+            if not ent_rel:
+                ent_rel, _ = infer_entity_path_for_filing(snap, filing_rel)
+            ent_page = snap.pages.get(ent_rel) if ent_rel else None
+            system_instruction, context_prompt, citations = build_filing_qa_context(
+                filing_path=filing_rel,
+                page_number=pg_num,
+                page_text=page_text,
+                entity_title=ent_page.title if ent_page else "",
+                entity_path=ent_page.rel_path if ent_page else "",
+                entity_markdown=ent_page.raw_markdown if ent_page else "",
+                question=question_text,
+                quote=req.quote,
+            )
+            default_title = f"{filing_fs.stem[:20]} p.{pg_num or 1} · {question_text[:24]}"
         else:
             doc = inbox.get_doc(req.scope_id, touch=False)
             ctx_text = inbox.read_context_text(req.scope_id)
+            wiki_name = ""
+            full_wiki_cits: list[dict[str, Any]] = []
+            req_wid = (req.wiki_id or "").strip()
+            if req_wid:
+                wiki_prof = store.get_wiki(req_wid)
+                if wiki_prof and wiki_prof.get("exists"):
+                    try:
+                        snap = index_mgr.get_snapshot(wiki_prof)
+                        wiki_q = " ".join(
+                            p for p in (question_text, (req.quote or "").strip()[:100] or doc["title"]) if p
+                        )[:240]
+                        full_wiki_cits, citations = await collect_wiki_citations(
+                            cfg,
+                            wiki_prof,
+                            snap,
+                            query=wiki_q,
+                            limit=4,
+                            snippet_limit=900,
+                        )
+                        wiki_name = wiki_prof.get("name") or req_wid
+                    except WikiPageNotFoundError:
+                        pass
             system_instruction, context_prompt = build_inbox_qa_context(
                 doc,
                 ctx_text,
                 question=question_text,
                 quote=req.quote,
+                wiki_name=wiki_name,
+                wiki_citations=full_wiki_cits,
             )
             default_title = f"{doc['title'][:24]} · {question_text[:28]}"
 
@@ -572,7 +812,7 @@ def create_app(
             thread = store.create_qa_thread(
                 scope_type=scope_type,
                 scope_id=req.scope_id,
-                page_path=req.page_path,
+                page_path=effective_page_path,
                 title=default_title,
                 backend_id=profile["id"],
             )
@@ -589,7 +829,7 @@ def create_app(
             role="user",
             content=question_text,
             quote=req.quote,
-            page_path=req.page_path,
+            page_path=effective_page_path,
         )
         if scope_type == "inbox":
             inbox.record_question(req.scope_id)
@@ -698,7 +938,7 @@ def create_app(
                     thread_id=thread["id"],
                     role="assistant",
                     content=final_reply,
-                    page_path=req.page_path,
+                    page_path=effective_page_path,
                     citations=citations,
                     model_label=model_label,
                     status="done",
@@ -742,16 +982,20 @@ def create_app(
             reset_thread=req.reset_thread,
             companion_backend=req.companion_backend,
             geminidock_meta=req.geminidock_meta,
+            ingest_meta=req.ingest_meta,
         )
 
     @app.get("/api/docs")
     async def list_docs(
         limit: int = Query(default=20, ge=1, le=200),
         q: str = Query(default=""),
+        status: str = Query(default="all"),
     ) -> dict[str, Any]:
-        docs = inbox.list_recent(limit=limit, query=q)
+        docs = inbox.list_recent(limit=limit, query=q, status=status)
+        counts = inbox.count_by_status()
         return {
             "documents": docs,
+            "counts": counts,
             "history_limit": cfg.inbox_history_limit,
             "retention_limit": cfg.inbox_retention_limit,
         }
@@ -775,6 +1019,8 @@ def create_app(
             kwargs["pinned"] = req.pinned
         if "title" in req.model_fields_set:
             kwargs["title"] = req.title
+        if "review_status" in req.model_fields_set:
+            kwargs["review_status"] = req.review_status
         if "thread_id" in req.model_fields_set:
             kwargs["thread_id"] = req.thread_id
         if "thread_link" in req.model_fields_set:
@@ -785,6 +1031,391 @@ def create_app(
     async def delete_doc(doc_id: str) -> dict[str, Any]:
         inbox.delete_doc(doc_id)
         return {"ok": True, "deleted_id": doc_id}
+
+    @app.post("/api/docs/{doc_id}/ingest/draft")
+    async def draft_inbox_ingest(doc_id: str, req: InboxIngestDraftRequest) -> dict[str, Any]:
+        _require_wiki(req.wiki_id)
+        doc = inbox.get_doc(doc_id, touch=False)
+        body_text = (inbox.read_source_markdown(doc_id) or inbox.read_context_text(doc_id) or doc["title"]).strip()
+        if req.include_qa_notes:
+            qa_threads = store.list_qa_threads(scope_type="inbox", scope_id=doc_id, limit=5)
+            qa_lines: list[str] = []
+            for th in qa_threads:
+                full_th = store.get_qa_thread(th["id"])
+                for m in (full_th or {}).get("messages") or []:
+                    if m.get("role") == "user" and m.get("content"):
+                        qa_lines.append(f"- **追问**：{m['content'].strip()}")
+                    elif m.get("role") == "assistant" and m.get("status") != "error" and m.get("content"):
+                        qa_lines.append(f"  - **回答**：{m['content'].strip()[:600]}")
+            if qa_lines:
+                body_text = f"{body_text}\n\n## 伴读讨论纪要\n\n" + "\n".join(qa_lines)
+
+        instr_parts = [f"收件箱原稿标题：《{doc['title']}》"]
+        if doc.get("source_hint"):
+            instr_parts.append(f"来源提示：{doc['source_hint']}")
+        if req.user_instruction.strip():
+            instr_parts.append(req.user_instruction.strip())
+
+        return await generate_writeback_draft(
+            cfg,
+            store,
+            index_mgr,
+            wiki_id=req.wiki_id,
+            intent=req.intent,
+            content=body_text,
+            page_path=f"收件箱:{doc_id}",
+            target_page_path=req.target_page_path,
+            page_type=req.page_type,
+            category=req.category,
+            company=req.company,
+            user_instruction="；".join(instr_parts),
+            profile_id=req.profile_id,
+            llm_transport=llm_transport,
+            t3_ask_fn=t3_ask_fn,
+            gemini_dock_ask_fn=gemini_dock_ask_fn,
+        )
+
+    @app.post("/api/docs/{doc_id}/ingest/apply")
+    async def apply_inbox_ingest(doc_id: str, req: InboxIngestApplyRequest) -> dict[str, Any]:
+        _require_wiki(req.wiki_id)
+        doc = inbox.get_doc(doc_id, touch=False)
+        eff_title = (req.title or doc["title"] or "收件箱入库").strip()
+        eff_md = (
+            req.markdown or inbox.read_source_markdown(doc_id) or inbox.read_context_text(doc_id) or ""
+        ).strip()
+        if req.sources:
+            eff_sources = [s for s in req.sources if str(s).strip()]
+        else:
+            eff_sources = [f"收件箱:{doc_id}"]
+            if doc.get("source_hint"):
+                hint_clean = str(doc["source_hint"]).replace(",", " ").strip()
+                if hint_clean:
+                    eff_sources.append(hint_clean)
+
+        run = await apply_writeback(
+            cfg,
+            store,
+            index_mgr,
+            wiki_id=req.wiki_id,
+            intent=req.intent,
+            title=eff_title,
+            markdown=eff_md,
+            page_type=req.page_type,
+            category=req.category,
+            company=req.company,
+            target_name=req.target_name or eff_title,
+            tags=req.tags,
+            sources=eff_sources,
+            summary=req.summary,
+            thread_id=f"inbox:{doc_id}",
+            message_id="",
+        )
+        updated_doc = doc
+        if run.get("status") == "committed":
+            updated_doc = inbox.mark_ingested(
+                doc_id,
+                wiki_id=req.wiki_id,
+                run_id=run["id"],
+                target_paths=run.get("target_paths") or [],
+            )
+        return {"doc": updated_doc, "run": run}
+
+    # ---------- Phase 2: Compliant Wiki Writeback + Diff/Lint + Git Revert ----------
+
+    @app.post("/api/writeback/draft")
+    async def draft_writeback(req: WritebackDraftRequest) -> dict[str, Any]:
+        _require_wiki(req.wiki_id)
+        return await generate_writeback_draft(
+            cfg,
+            store,
+            index_mgr,
+            wiki_id=req.wiki_id,
+            intent=req.intent,
+            content=req.content,
+            page_path=req.page_path,
+            quote=req.quote,
+            citations=req.citations,
+            target_page_path=req.target_page_path,
+            page_type=req.page_type,
+            category=req.category,
+            company=req.company,
+            user_instruction=req.user_instruction,
+            profile_id=req.profile_id,
+            llm_transport=llm_transport,
+            t3_ask_fn=t3_ask_fn,
+            gemini_dock_ask_fn=gemini_dock_ask_fn,
+        )
+
+    @app.post("/api/writeback/apply")
+    async def apply_writeback_endpoint(req: WritebackApplyRequest) -> dict[str, Any]:
+        _require_wiki(req.wiki_id)
+        return await apply_writeback(
+            cfg,
+            store,
+            index_mgr,
+            wiki_id=req.wiki_id,
+            intent=req.intent,
+            title=req.title,
+            markdown=req.markdown,
+            page_type=req.page_type,
+            category=req.category,
+            company=req.company,
+            target_name=req.target_name,
+            tags=req.tags,
+            sources=req.sources,
+            summary=req.summary,
+            thread_id=req.thread_id,
+            message_id=req.message_id,
+        )
+
+    @app.get("/api/writeback/runs")
+    async def list_writeback_runs_endpoint(
+        wiki_id: str | None = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return {"runs": store.list_writeback_runs(wiki_id=wiki_id, limit=limit)}
+
+    @app.get("/api/writeback/runs/{run_id}")
+    async def get_writeback_run_endpoint(run_id: str) -> dict[str, Any]:
+        run = store.get_writeback_run(run_id)
+        if not run:
+            raise WikiPageNotFoundError(f"写回记录不存在：{run_id}")
+        return run
+
+    @app.post("/api/writeback/runs/{run_id}/revert")
+    async def revert_writeback_run_endpoint(run_id: str) -> dict[str, Any]:
+        rev = await revert_writeback_run(
+            cfg,
+            store,
+            index_mgr,
+            run_id=run_id,
+        )
+        if rev.get("status") == "reverted":
+            inbox.mark_reverted_by_run_id(run_id)
+        return rev
+
+    # ---------- Phase 3: ir-materials Filings + Sliding-Window AI Annotations ----------
+
+    @app.get("/api/wikis/{wiki_id}/materials")
+    async def get_wiki_page_materials(wiki_id: str, path: str = Query(..., min_length=1)) -> dict[str, Any]:
+        wiki = _require_wiki(wiki_id)
+        snap = index_mgr.get_snapshot(wiki)
+        resolved_fs = resolve_safe_relpath(snap.root_path, path)
+        rel_path = resolved_fs.relative_to(snap.root_path).as_posix()
+        page = snap.pages.get(rel_path)
+        if not page:
+            raise WikiPageNotFoundError(f"页面不存在：{path}")
+        return resolve_entity_materials(cfg, snap, page)
+
+    @app.get("/api/filings/catalog")
+    async def get_filings_catalog() -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        companies = await _asyncio.to_thread(list_materials_catalog, cfg)
+        return {"companies": companies}
+
+    @app.get("/api/filings/meta")
+    async def get_filing_meta(
+        path: str = Query(..., min_length=1),
+        wiki_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        target = require_existing_filing_path(cfg, path)
+        matched_ent_path = ""
+        matched_ent_title = ""
+        if wiki_id and wiki_id.strip():
+            wiki = store.get_wiki(wiki_id.strip())
+            if wiki and wiki.get("exists"):
+                try:
+                    snap = index_mgr.get_snapshot(wiki)
+                    matched_ent_path, matched_ent_title = infer_entity_path_for_filing(snap, path)
+                except WikiPageNotFoundError:
+                    pass
+        if target.suffix.lower() == ".pdf":
+            meta = await _asyncio.to_thread(inspect_pdf, target)
+            return {
+                "path": path,
+                "kind": "pdf",
+                "matched_entity_path": matched_ent_path,
+                "matched_entity_title": matched_ent_title,
+                **meta,
+            }
+        return {
+            "path": path,
+            "kind": "transcript" if "/transcripts/" in path.lower() else "report",
+            "matched_entity_path": matched_ent_path,
+            "matched_entity_title": matched_ent_title,
+            "page_count": 1,
+            "toc": [],
+            "core_sections": [],
+            "recommended_prepass_pages": [],
+        }
+
+    @app.get("/api/filings/file")
+    async def get_filing_file(path: str = Query(..., min_length=1)) -> Response:
+        target = require_existing_filing_path(cfg, path)
+        ext = target.suffix.lower()
+        if ext == ".pdf":
+            return FileResponse(path=str(target), media_type="application/pdf")
+        if ext in (".html", ".htm"):
+            return FileResponse(path=str(target), media_type="text/html; charset=utf-8")
+        return FileResponse(path=str(target), media_type="text/plain; charset=utf-8")
+
+    @app.get("/api/filings/text")
+    async def get_filing_text_content(path: str = Query(..., min_length=1)) -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        target = require_existing_filing_path(cfg, path)
+        if target.suffix.lower() == ".pdf":
+            raise ValueError("PDF 请使用 PDF 阅读器接口或传 page_number")
+        content = await _asyncio.to_thread(read_text_filing, target)
+        return {"path": path, "name": target.name, "ext": target.suffix.lower(), "content": content}
+
+    def _resolve_filing_entity(
+        wiki_id: str,
+        filing_path: str,
+        entity_path: str = "",
+    ) -> tuple[Path, Any, str]:
+        wiki = _require_wiki(wiki_id)
+        filing_fs = require_existing_filing_path(cfg, filing_path)
+        snap = index_mgr.get_snapshot(wiki)
+        ent_rel = (entity_path or "").strip()
+        if not ent_rel:
+            ent_rel, _ = infer_entity_path_for_filing(snap, filing_path)
+        return filing_fs, snap, ent_rel
+
+    @app.get("/api/filings/annotations")
+    async def get_filing_annotations(
+        wiki_id: str = Query(..., min_length=1),
+        filing_path: str = Query(..., min_length=1),
+        entity_path: str = Query(default=""),
+    ) -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        filing_fs, _snap, ent_rel = _resolve_filing_entity(wiki_id, filing_path, entity_path)
+        if filing_fs.suffix.lower() == ".pdf":
+            meta = await _asyncio.to_thread(inspect_pdf, filing_fs)
+            total_pages = int(meta["page_count"])
+        else:
+            total_pages = 1
+
+        anns = store.list_filing_annotations(
+            wiki_id=wiki_id,
+            filing_path=filing_path,
+            entity_path=ent_rel or None,
+        )
+        scanned = store.get_scanned_filing_pages(
+            wiki_id=wiki_id,
+            entity_path=ent_rel,
+            filing_path=filing_path,
+        )
+        page_scans = store.list_filing_page_scans(
+            wiki_id=wiki_id,
+            entity_path=ent_rel,
+            filing_path=filing_path,
+        )
+        inflight = annotator.get_inflight_pages(
+            wiki_id=wiki_id,
+            entity_path=ent_rel,
+            filing_path=filing_path,
+        )
+        job = annotator.get_job_status(
+            wiki_id=wiki_id,
+            entity_path=ent_rel,
+            filing_path=filing_path,
+        )
+
+        ok_pages = sum(1 for s in page_scans if s["status"] == "ok")
+        empty_pages = sum(1 for s in page_scans if s["status"] == "empty")
+        error_pages = sum(1 for s in page_scans if s["status"] == "error")
+        done_pages = ok_pages + empty_pages
+        pending_pages = max(0, total_pages - done_pages - error_pages)
+        coverage_pct = round(done_pages * 100.0 / total_pages, 1) if total_pages > 0 else 0.0
+
+        annotate_prof = store.resolve_llm_profile("annotate")
+        active_model_label = f"{annotate_prof['name']} · {annotate_prof.get('model') or annotate_prof['protocol']}"
+
+        return {
+            "resolved_entity_path": ent_rel,
+            "total_pages": total_pages,
+            "annotations": anns,
+            "scanned_pages": scanned,
+            "page_scans": page_scans,
+            "inflight_pages": inflight,
+            "summary": {
+                "total_pages": total_pages,
+                "ok_pages": ok_pages,
+                "empty_pages": empty_pages,
+                "error_pages": error_pages,
+                "pending_pages": pending_pages,
+                "annotation_count": len(anns),
+                "coverage_pct": coverage_pct,
+            },
+            "job": job,
+            "active_model_label": active_model_label,
+            "active_protocol": annotate_prof["protocol"],
+        }
+
+    @app.post("/api/filings/prepass")
+    async def trigger_filing_prepass(req: FilingPrepassRequest) -> dict[str, Any]:
+        _fs, snap, ent_rel = _resolve_filing_entity(req.wiki_id, req.filing_path, req.entity_path)
+        return await annotator.schedule_prepass(
+            snap,
+            wiki_id=req.wiki_id,
+            entity_path=ent_rel,
+            filing_path=req.filing_path,
+            current_page=req.current_page,
+            window_ahead=req.window_ahead,
+            include_core=req.include_core,
+            profile_id=req.profile_id,
+        )
+
+    @app.post("/api/filings/scan-all")
+    async def start_filing_full_scan(req: FilingScanAllRequest) -> dict[str, Any]:
+        _fs, snap, ent_rel = _resolve_filing_entity(req.wiki_id, req.filing_path, req.entity_path)
+        job = await annotator.start_full_scan(
+            snap,
+            wiki_id=req.wiki_id,
+            entity_path=ent_rel,
+            filing_path=req.filing_path,
+            force=req.force,
+            retry_failed_only=req.retry_failed_only,
+            concurrency=req.concurrency,
+            profile_id=req.profile_id,
+        )
+        return {"ok": True, "resolved_entity_path": ent_rel, "job": job}
+
+    @app.post("/api/filings/scan-cancel")
+    async def cancel_filing_scan(req: FilingScanCancelRequest) -> dict[str, Any]:
+        _fs, _snap, ent_rel = _resolve_filing_entity(req.wiki_id, req.filing_path, req.entity_path)
+        res = await annotator.cancel_scan(
+            wiki_id=req.wiki_id,
+            entity_path=ent_rel,
+            filing_path=req.filing_path,
+        )
+        return {"ok": bool(res.get("ok")), "resolved_entity_path": ent_rel, "job": res.get("job")}
+
+    @app.post("/api/filings/annotate-page")
+    async def annotate_filing_page(req: FilingAnnotatePageRequest) -> dict[str, Any]:
+        _fs, snap, ent_rel = _resolve_filing_entity(req.wiki_id, req.filing_path, req.entity_path)
+        anns = await annotator.annotate_page(
+            snap,
+            wiki_id=req.wiki_id,
+            entity_path=ent_rel,
+            filing_path=req.filing_path,
+            page_number=req.page_number,
+            source_mode="on_demand",
+            force=True,
+            profile_id=req.profile_id,
+        )
+        return {"annotations": anns, "resolved_entity_path": ent_rel}
+
+    @app.delete("/api/filings/annotations/{ann_id}")
+    async def delete_filing_annotation_endpoint(ann_id: str) -> dict[str, Any]:
+        if not store.delete_filing_annotation(ann_id):
+            raise WikiPageNotFoundError(f"批注不存在：{ann_id}")
+        return {"ok": True, "deleted_id": ann_id}
 
     @app.get("/d/{doc_id}/raw")
     async def get_doc_raw(doc_id: str) -> FileResponse:
@@ -834,17 +1465,40 @@ def create_app(
     async def serve_manifest() -> Response:
         mf = dist_dir / "manifest.webmanifest"
         if mf.is_file():
-            return FileResponse(path=str(mf), media_type="application/manifest+json")
+            return FileResponse(
+                path=str(mf),
+                media_type="application/manifest+json",
+                headers=dict(_NO_STORE_HEADERS),
+            )
         return JSONResponse(
             {
                 "name": "wiki-desk · AI 案头",
                 "short_name": "AI 案头",
                 "start_url": "/",
+                "scope": "/",
                 "display": "standalone",
                 "background_color": "#FAF7F2",
                 "theme_color": "#FAF7F2",
-            }
+                "icons": [
+                    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+                    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+                    {"src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+                    {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+                ],
+            },
+            headers=dict(_NO_STORE_HEADERS),
         )
+
+    @app.get("/sw.js")
+    async def serve_service_worker() -> Response:
+        sw = dist_dir / "sw.js"
+        if sw.is_file():
+            return FileResponse(
+                path=str(sw),
+                media_type="application/javascript; charset=utf-8",
+                headers=dict(_NO_STORE_HEADERS),
+            )
+        return Response(status_code=404, headers=dict(_NO_STORE_HEADERS))
 
     @app.get("/icon.svg")
     async def serve_icon() -> Response:
@@ -863,7 +1517,11 @@ def create_app(
             raise HTTPException_not_found()
         target = (dist_dir / full_path).resolve()
         if dist_dir.is_dir() and target.is_relative_to(dist_dir.resolve()) and target.is_file():
+            if target.name in ("index.html", "sw.js", "manifest.webmanifest"):
+                return FileResponse(path=str(target), headers=dict(_NO_STORE_HEADERS))
             return FileResponse(path=str(target))
+        if full_path.startswith(("assets/", "pdfjs/")) or full_path in ("assets", "pdfjs"):
+            raise HTTPException_not_found()
         return _serve_spa_or_fallback()
 
     return app
@@ -885,7 +1543,7 @@ def main() -> None:
     host = args.host or cfg.host
     port = args.port or cfg.port
     app = create_app(cfg)
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=port, log_level="info", timeout_graceful_shutdown=3)
 
 
 if __name__ == "__main__":

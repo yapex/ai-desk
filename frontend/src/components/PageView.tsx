@@ -4,6 +4,8 @@ import {
   ArrowRight,
   Check,
   Copy,
+  FileSpreadsheet,
+  FolderOpen,
   Link2,
   ListTree,
   MessageSquare,
@@ -13,7 +15,14 @@ import {
   Moon,
   BookOpenText,
 } from 'lucide-react'
-import type { QAThread, ReaderPrefs, ReaderTheme, WikiPageData } from '../types'
+import type {
+  FilingMaterialItem,
+  PageMaterialsResponse,
+  QAThread,
+  ReaderPrefs,
+  ReaderTheme,
+  WikiPageData,
+} from '../types'
 import { MarkdownArticle } from './MarkdownArticle'
 
 interface PageViewProps {
@@ -21,6 +30,7 @@ interface PageViewProps {
   loading: boolean
   error: string | null
   pageThreads: QAThread[]
+  materials?: PageMaterialsResponse | null
   canGoBack: boolean
   canGoForward: boolean
   prefs: ReaderPrefs
@@ -36,6 +46,7 @@ interface PageViewProps {
   onAskSelection: (quote: string) => void
   onSelectionChangeCoarse: (quote: string) => void
   onOpenThread: (threadId: string) => void
+  onOpenFiling?: (item: FilingMaterialItem) => void
 }
 
 const THEME_LABELS: { id: ReaderTheme; label: string }[] = [
@@ -49,6 +60,7 @@ export function PageView({
   loading,
   error,
   pageThreads,
+  materials,
   canGoBack,
   canGoForward,
   prefs,
@@ -64,11 +76,13 @@ export function PageView({
   onAskSelection,
   onSelectionChangeCoarse,
   onOpenThread,
+  onOpenFiling,
 }: PageViewProps) {
   const articleRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const [tocOpen, setTocOpen] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(false)
+  const [materialsOpen, setMaterialsOpen] = useState(false)
   const [desktopPopup, setDesktopPopup] = useState<{
     text: string
     x: number
@@ -81,6 +95,7 @@ export function PageView({
     setDesktopPopup(null)
     setTocOpen(false)
     setSourcesOpen(false)
+    setMaterialsOpen(false)
     scrollRef.current?.scrollTo({ top: 0 })
   }, [page?.rel_path])
 
@@ -385,6 +400,70 @@ export function PageView({
                           <li key={i}>{src}</li>
                         ))}
                       </ul>
+                    )}
+                  </div>
+                )}
+
+                {materials && materials.materials.length > 0 && onOpenFiling && (
+                  <div className="mt-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMaterialsOpen((v) => !v)}
+                        className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors hover:border-amber-500"
+                        style={{
+                          backgroundColor: 'var(--wd-accent-soft)',
+                          borderColor: 'var(--wd-border)',
+                          color: 'var(--wd-accent)',
+                        }}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>
+                          原始财报与纪要（{materials.matched_codes.join(', ')} · {materials.materials.length} 份）
+                        </span>
+                      </button>
+                      {materials.materials.slice(0, 2).map((mat) => (
+                        <button
+                          key={mat.rel_path}
+                          type="button"
+                          onClick={() => onOpenFiling(mat)}
+                          className="flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:border-blue-400"
+                          style={{
+                            backgroundColor: 'var(--wd-surface-soft)',
+                            borderColor: 'var(--wd-border)',
+                          }}
+                        >
+                          <FileSpreadsheet className="h-3 w-3 text-amber-600" />
+                          <span className="max-w-[180px] truncate">{mat.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                    {materialsOpen && (
+                      <div
+                        className="mt-2 max-h-64 overflow-y-auto rounded-xl border p-2 space-y-1"
+                        style={{
+                          backgroundColor: 'var(--wd-surface-soft)',
+                          borderColor: 'var(--wd-border)',
+                        }}
+                      >
+                        {materials.materials.map((mat) => (
+                          <button
+                            key={mat.rel_path}
+                            type="button"
+                            onClick={() => onOpenFiling(mat)}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-black/5"
+                          >
+                            <span className="truncate font-medium">{mat.name}</span>
+                            <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-black/5">
+                              {mat.kind === 'pdf'
+                                ? 'PDF 原件'
+                                : mat.kind === 'transcript'
+                                  ? '电话会'
+                                  : '拆解/HTML'}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
                 )}

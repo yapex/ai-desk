@@ -1,8 +1,18 @@
 import type {
   AppConfig,
+  FilingAnnotation,
+  FilingAnnotationsResponse,
+  FilingCatalogCompany,
+  FilingMetaResponse,
+  FilingPrefs,
+  FilingPrepassResponse,
+  FilingScanJob,
   InboxDoc,
+  InboxReviewStatus,
+  InboxStatusCounts,
   LLMProfileInput,
   LLMTaskRoutes,
+  PageMaterialsResponse,
   QACitation,
   QAMessage,
   QAThread,
@@ -11,6 +21,9 @@ import type {
   WikiProfile,
   WikiSearchResponse,
   WikiTreeResponse,
+  WritebackDraftResponse,
+  WritebackIntent,
+  WritebackRun,
 } from '../types'
 
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -53,6 +66,7 @@ export const api = {
     default_profile_id?: string
     task_routes?: LLMTaskRoutes
     reader_prefs?: Partial<ReaderPrefs>
+    filing_prefs?: Partial<FilingPrefs>
   }) =>
     reqJson<AppConfig>('/api/settings', {
       method: 'PUT',
@@ -127,7 +141,7 @@ export const api = {
       )}&mode=${encodeURIComponent(mode)}&limit=${limit}`
     ),
 
-  listQAThreads: (scopeType: 'wiki' | 'inbox', scopeId: string, pagePath?: string) => {
+  listQAThreads: (scopeType: 'wiki' | 'inbox' | 'filing', scopeId: string, pagePath?: string) => {
     const params = new URLSearchParams({
       scope_type: scopeType,
       scope_id: scopeId,
@@ -146,8 +160,9 @@ export const api = {
 
   async askQAStream(
     payload: {
-      scope_type: 'wiki' | 'inbox'
+      scope_type: 'wiki' | 'inbox' | 'filing'
       scope_id: string
+      wiki_id?: string
       page_path?: string
       quote?: string
       question?: string
@@ -156,6 +171,9 @@ export const api = {
       thread_id?: string | null
       profile_id?: string
       model?: string
+      filing_path?: string
+      page_number?: number
+      entity_path?: string
     },
     handlers: AskStreamHandlers,
     signal?: AbortSignal
@@ -222,10 +240,19 @@ export const api = {
     if (buffer.trim()) processFrame(buffer)
   },
 
-  listInboxDocs: (q = '', limit = 20) =>
-    reqJson<{ documents: InboxDoc[]; history_limit: number; retention_limit: number }>(
-      `/api/docs?q=${encodeURIComponent(q)}&limit=${limit}`
-    ),
+  listInboxDocs: (q = '', limit = 20, status: 'all' | InboxReviewStatus = 'all') => {
+    const params = new URLSearchParams({
+      q,
+      limit: String(limit),
+      status,
+    })
+    return reqJson<{
+      documents: InboxDoc[]
+      counts?: InboxStatusCounts
+      history_limit: number
+      retention_limit: number
+    }>(`/api/docs?${params.toString()}`)
+  },
 
   getInboxDoc: (docId: string, touch = true, includeContent = true) =>
     reqJson<InboxDoc>(
@@ -240,6 +267,7 @@ export const api = {
     title?: string
     source_key?: string
     source_hint?: string
+    ingest_meta?: Record<string, unknown>
   }) =>
     reqJson<InboxDoc>('/api/docs', {
       method: 'POST',
@@ -247,7 +275,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  updateInboxDoc: (docId: string, payload: { pinned?: boolean; title?: string }) =>
+  updateInboxDoc: (
+    docId: string,
+    payload: { pinned?: boolean; title?: string; review_status?: InboxReviewStatus }
+  ) =>
     reqJson<InboxDoc>(`/api/docs/${encodeURIComponent(docId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -258,4 +289,201 @@ export const api = {
     reqJson<{ ok: boolean }>(`/api/docs/${encodeURIComponent(docId)}`, {
       method: 'DELETE',
     }),
+
+  draftInboxIngest: (
+    docId: string,
+    payload: {
+      wiki_id: string
+      intent: WritebackIntent
+      target_page_path?: string
+      page_type?: string
+      category?: string
+      company?: string
+      user_instruction?: string
+      include_qa_notes?: boolean
+      profile_id?: string
+    }
+  ) =>
+    reqJson<WritebackDraftResponse>(`/api/docs/${encodeURIComponent(docId)}/ingest/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  applyInboxIngest: (
+    docId: string,
+    payload: {
+      wiki_id: string
+      intent: WritebackIntent
+      title?: string
+      markdown?: string
+      page_type?: string
+      category?: string
+      company?: string
+      target_name?: string
+      tags?: string[]
+      sources?: string[]
+      summary?: string
+    }
+  ) =>
+    reqJson<{ doc: InboxDoc; run: WritebackRun }>(
+      `/api/docs/${encodeURIComponent(docId)}/ingest/apply`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  // Phase 2: Compliant Wiki Writeback + Diff/Lint + Git Revert
+  draftWriteback: (payload: {
+    wiki_id: string
+    intent: WritebackIntent
+    content: string
+    page_path?: string
+    quote?: string
+    citations?: Record<string, unknown>[]
+    target_page_path?: string
+    page_type?: string
+    category?: string
+    company?: string
+    user_instruction?: string
+    profile_id?: string
+  }) =>
+    reqJson<WritebackDraftResponse>('/api/writeback/draft', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  applyWriteback: (payload: {
+    wiki_id: string
+    intent: WritebackIntent
+    title: string
+    markdown: string
+    page_type?: string
+    category?: string
+    company?: string
+    target_name?: string
+    tags?: string[]
+    sources?: string[]
+    summary?: string
+    thread_id?: string
+    message_id?: string
+  }) =>
+    reqJson<WritebackRun>('/api/writeback/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listWritebackRuns: (wikiId?: string, limit = 30) => {
+    const params = new URLSearchParams({ limit: String(limit) })
+    if (wikiId) params.set('wiki_id', wikiId)
+    return reqJson<{ runs: WritebackRun[] }>(`/api/writeback/runs?${params.toString()}`)
+  },
+
+  getWritebackRun: (runId: string) =>
+    reqJson<WritebackRun>(`/api/writeback/runs/${encodeURIComponent(runId)}`),
+
+  revertWritebackRun: (runId: string) =>
+    reqJson<WritebackRun>(`/api/writeback/runs/${encodeURIComponent(runId)}/revert`, {
+      method: 'POST',
+    }),
+
+  // Phase 3: ir-materials + Sliding-Window PDF Annotations
+  getPageMaterials: (wikiId: string, path: string) =>
+    reqJson<PageMaterialsResponse>(
+      `/api/wikis/${encodeURIComponent(wikiId)}/materials?path=${encodeURIComponent(path)}`
+    ),
+
+  getFilingsCatalog: () => reqJson<{ companies: FilingCatalogCompany[] }>('/api/filings/catalog'),
+
+  getFilingMeta: (path: string, wikiId?: string) => {
+    const params = new URLSearchParams({ path })
+    if (wikiId) params.set('wiki_id', wikiId)
+    return reqJson<FilingMetaResponse>(`/api/filings/meta?${params.toString()}`)
+  },
+
+  getFilingText: (path: string) =>
+    reqJson<{ path: string; name: string; ext: string; content: string }>(
+      `/api/filings/text?path=${encodeURIComponent(path)}`
+    ),
+
+  getFilingFileUrl: (path: string) => `/api/filings/file?path=${encodeURIComponent(path)}`,
+
+  getFilingAnnotations: (wikiId: string, filingPath: string, entityPath = '') => {
+    const params = new URLSearchParams({
+      wiki_id: wikiId,
+      filing_path: filingPath,
+    })
+    if (entityPath) params.set('entity_path', entityPath)
+    return reqJson<FilingAnnotationsResponse>(`/api/filings/annotations?${params.toString()}`)
+  },
+
+  triggerFilingPrepass: (payload: {
+    wiki_id: string
+    entity_path?: string
+    filing_path: string
+    current_page: number
+    window_ahead?: number
+    include_core?: boolean
+    profile_id?: string
+  }) =>
+    reqJson<FilingPrepassResponse>('/api/filings/prepass', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  startFilingFullScan: (payload: {
+    wiki_id: string
+    entity_path?: string
+    filing_path: string
+    force?: boolean
+    retry_failed_only?: boolean
+    concurrency?: number
+    profile_id?: string
+  }) =>
+    reqJson<{ ok: boolean; resolved_entity_path: string; job: FilingScanJob }>(
+      '/api/filings/scan-all',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  cancelFilingScan: (payload: {
+    wiki_id: string
+    entity_path?: string
+    filing_path: string
+  }) =>
+    reqJson<{ ok: boolean; resolved_entity_path: string; job: FilingScanJob | null }>(
+      '/api/filings/scan-cancel',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  annotateFilingPage: (payload: {
+    wiki_id: string
+    entity_path?: string
+    filing_path: string
+    page_number: number
+    profile_id?: string
+  }) =>
+    reqJson<{ annotations: FilingAnnotation[] }>('/api/filings/annotate-page', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteFilingAnnotation: (annId: string) =>
+    reqJson<{ ok: boolean; deleted_id: string }>(
+      `/api/filings/annotations/${encodeURIComponent(annId)}`,
+      { method: 'DELETE' }
+    ),
 }

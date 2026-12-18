@@ -31,6 +31,19 @@ LLM_PROTOCOLS: tuple[str, ...] = ("t3", "gemini_dock", "openai_compatible", "ant
 LLM_TASK_SLOTS: tuple[str, ...] = ("qa", "writeback", "annotate")
 LLM_REASONING_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high")
 
+FILING_SCAN_MODES: tuple[str, ...] = ("sliding_window", "full_doc_on_open", "manual")
+FILING_CATEGORIES: tuple[str, ...] = ("corroborate", "falsify", "drift", "risk")
+DEFAULT_FILING_PREFS: dict[str, Any] = {
+    "scan_mode": "sliding_window",
+    "auto_prepass": True,
+    "lookahead_pages": 5,
+    "include_core_sections": True,
+    "concurrency": 4,
+    "max_annotations_per_page": 4,
+    "min_page_chars": 60,
+    "default_categories": ["corroborate", "falsify", "drift", "risk"],
+}
+
 LLM_PROVIDER_TEMPLATES: list[dict[str, Any]] = [
     {
         "id": "t3",
@@ -57,14 +70,15 @@ LLM_PROVIDER_TEMPLATES: list[dict[str, Any]] = [
         "label": "Magpie（本机高速网关·免Key）",
         "protocol": "openai_compatible",
         "base_url": "http://127.0.0.1:3425/v1",
-        "default_model": "group/routine",
+        "default_model": "tokenhub/hy4-flash",
         "requires_api_key": False,
         "reasoning_effort": "none",
         "suggested_models": [
+            "tokenhub/hy4-flash",
+            "deepseek/deepseek-flash",
             "group/routine",
             "auto/deepseek-flash",
             "zhipu/glm-5.3-flash",
-            "tokenhub/hy4-flash",
             "zhipu/glm-5.4",
         ],
         "hint": "本机 3425 端口免 Key 流式网关，关闭思考可实现极速首字响应",
@@ -372,6 +386,20 @@ def _default_gemini_dock_url() -> str:
     return DEFAULT_GEMINI_DOCK_URL
 
 
+def _default_ir_materials_dir() -> Path:
+    env_dir = os.environ.get("WIKI_DESK_IR_MATERIALS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / "workspace" / "ir-materials"
+
+
+def _default_ob_wiki_scripts_dir() -> Path:
+    env_dir = os.environ.get("WIKI_DESK_OB_WIKI_SCRIPTS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / "workspace" / "yapex-skills" / "ob-wiki" / "scripts"
+
+
 @dataclass
 class Settings:
     data_dir: Path = field(default_factory=_default_data_dir)
@@ -408,6 +436,11 @@ class Settings:
         default_factory=lambda: float(os.environ.get("WIKI_DESK_GEMINI_DOCK_TIMEOUT_MIN", "6.0"))
     )
     frontend_dist_dir: Path = field(default_factory=_default_frontend_dist)
+    ir_materials_dir: Path = field(default_factory=_default_ir_materials_dir)
+    ob_wiki_scripts_dir: Path = field(default_factory=_default_ob_wiki_scripts_dir)
+    writeback_trigger_hooks: bool = field(
+        default_factory=lambda: os.environ.get("WIKI_DESK_WRITEBACK_TRIGGER_HOOKS", "1").strip() != "0"
+    )
     inbox_history_limit: int = field(
         default_factory=lambda: int(os.environ.get("WIKI_DESK_INBOX_HISTORY_LIMIT", "20"))
     )
@@ -421,20 +454,23 @@ class Settings:
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.ir_materials_dir = Path(self.ir_materials_dir).expanduser().resolve()
+        self.ob_wiki_scripts_dir = Path(self.ob_wiki_scripts_dir).expanduser().resolve()
         if not (self.t3_project or "").strip():
             env_t3_proj = (
                 os.environ.get("WIKI_DESK_T3_PROJECT")
                 or os.environ.get("WIKI_DESK_PROJECT")
                 or ""
             ).strip()
-            if env_t3_proj:
-                self.t3_project = str(Path(env_t3_proj).expanduser().resolve())
-            else:
-                room = (self.data_dir / "t3-desk-room").resolve()
-                room.mkdir(parents=True, exist_ok=True)
-                self.t3_project = str(room)
+            room = (
+                Path(env_t3_proj).expanduser().resolve()
+                if env_t3_proj
+                else (self.data_dir / "t3-desk-room").resolve()
+            )
         else:
-            self.t3_project = str(Path(self.t3_project).expanduser().resolve())
+            room = Path(self.t3_project).expanduser().resolve()
+        room.mkdir(parents=True, exist_ok=True)
+        self.t3_project = str(room)
         self.inbox_docs_dir.mkdir(parents=True, exist_ok=True)
 
     @property

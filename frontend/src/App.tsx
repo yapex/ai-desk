@@ -2,14 +2,26 @@ import { useCallback, useEffect, useState } from 'react'
 import { Sparkles } from 'lucide-react'
 import { api } from './api/client'
 import { AiDeskDrawer } from './components/AiDeskDrawer'
+import { FilingViewer } from './components/FilingViewer'
 import { InboxView } from './components/InboxView'
 import { PageView } from './components/PageView'
 import { SearchModal } from './components/SearchModal'
 import { SettingsModal } from './components/SettingsModal'
 import { WikiSidebar } from './components/WikiSidebar'
+import { WritebackModal, type WritebackInboxDocInfo } from './components/WritebackModal'
+import { initPwaAutoUpdate } from './utils/pwaUpdate'
 import type {
   AppConfig,
+  FilingCatalogCompany,
+  FilingMaterialItem,
+  FilingMetaResponse,
+  FilingPrefs,
   InboxDoc,
+  InboxReviewStatus,
+  InboxStatusCounts,
+  PageMaterialsResponse,
+  QACitation,
+  QAMessage,
   QAThread,
   ReaderTheme,
   WikiPageData,
@@ -17,6 +29,17 @@ import type {
   WikiProfile,
   WikiTreeNode,
 } from './types'
+
+const DEFAULT_FILING_PREFS: FilingPrefs = {
+  scan_mode: 'sliding_window',
+  auto_prepass: true,
+  lookahead_pages: 5,
+  include_core_sections: true,
+  concurrency: 4,
+  max_annotations_per_page: 4,
+  min_page_chars: 60,
+  default_categories: ['corroborate', 'falsify', 'drift', 'risk'],
+}
 
 interface NavEntry {
   wikiId: string
@@ -27,7 +50,7 @@ export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null)
   const [wikis, setWikis] = useState<WikiProfile[]>([])
   const [activeWikiId, setActiveWikiId] = useState<string>('')
-  const [activeTab, setActiveTab] = useState<'wiki' | 'inbox'>('wiki')
+  const [activeTab, setActiveTab] = useState<'wiki' | 'inbox' | 'filings'>('wiki')
 
   const [tree, setTree] = useState<WikiTreeNode[]>([])
   const [pinnedPages, setPinnedPages] = useState<WikiPinnedItem[]>([])
@@ -36,13 +59,43 @@ export default function App() {
 
   const [currentPath, setCurrentPath] = useState<string>('')
   const [pageData, setPageData] = useState<WikiPageData | null>(null)
+  const [pageMaterials, setPageMaterials] = useState<PageMaterialsResponse | null>(null)
   const [pageLoading, setPageLoading] = useState(false)
   const [pageError, setPageError] = useState<string | null>(null)
+
+  const [filingCatalog, setFilingCatalog] = useState<FilingCatalogCompany[]>([])
+  const [loadingFilings, setLoadingFilings] = useState(false)
+  const [activeFiling, setActiveFiling] = useState<{
+    material: FilingMaterialItem
+    entityPath: string
+    entityTitle: string
+  } | null>(null)
+  const [filingMeta, setFilingMeta] = useState<FilingMetaResponse | null>(null)
+  const [loadingFilingMeta, setLoadingFilingMeta] = useState(false)
+
+  const [writebackOpen, setWritebackOpen] = useState(false)
+  const [writebackMode, setWritebackMode] = useState<'create' | 'history'>('create')
+  const [writebackInitialRunId, setWritebackInitialRunId] = useState<string | null>(null)
+  const [writebackInboxDoc, setWritebackInboxDoc] = useState<WritebackInboxDocInfo | null>(null)
+  const [writebackSeed, setWritebackSeed] = useState<{
+    content: string
+    quote: string
+    citations: QACitation[]
+    threadId: string
+    messageId: string
+  } | null>(null)
 
   const [navHistory, setNavHistory] = useState<NavEntry[]>([])
   const [navIndex, setNavIndex] = useState(-1)
 
   const [inboxDocs, setInboxDocs] = useState<InboxDoc[]>([])
+  const [inboxCounts, setInboxCounts] = useState<InboxStatusCounts>({
+    all: 0,
+    pending: 0,
+    ingested: 0,
+    rejected: 0,
+  })
+  const [inboxStatusFilter, setInboxStatusFilter] = useState<'all' | InboxReviewStatus>('all')
   const [activeInboxDoc, setActiveInboxDoc] = useState<InboxDoc | null>(null)
 
   const [threads, setThreads] = useState<QAThread[]>([])
@@ -61,7 +114,10 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchInitialQ, setSearchInitialQ] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'backends' | 'routing' | 'wikis'>('backends')
+  const [settingsTab, setSettingsTab] = useState<'backends' | 'routing' | 'filings' | 'wikis'>('backends')
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null)
+
+  useEffect(() => initPwaAutoUpdate(setUpdateNotice), [])
 
   // Apply theme to <html>
   const theme = config?.reader_prefs?.theme || 'warm'
@@ -90,17 +146,21 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const loadInboxList = useCallback(async (q = '') => {
-    try {
-      const res = await api.listInboxDocs(q, 20)
-      setInboxDocs(res.documents || [])
-    } catch {
-      // ignore initial inbox errors
-    }
-  }, [])
+  const loadInboxList = useCallback(
+    async (q = '', status: 'all' | InboxReviewStatus = inboxStatusFilter) => {
+      try {
+        const res = await api.listInboxDocs(q, 50, status)
+        setInboxDocs(res.documents || [])
+        if (res.counts) setInboxCounts(res.counts)
+      } catch {
+        // ignore initial inbox errors
+      }
+    },
+    [inboxStatusFilter]
+  )
 
   const loadThreads = useCallback(
-    async (scopeType: 'wiki' | 'inbox', scopeId: string) => {
+    async (scopeType: 'wiki' | 'inbox' | 'filing', scopeId: string) => {
       if (!scopeId) {
         setThreads([])
         return
@@ -115,6 +175,18 @@ export default function App() {
     []
   )
 
+  const loadFilingCatalog = useCallback(async () => {
+    setLoadingFilings(true)
+    try {
+      const res = await api.getFilingsCatalog()
+      setFilingCatalog(res.companies || [])
+    } catch {
+      setFilingCatalog([])
+    } finally {
+      setLoadingFilings(false)
+    }
+  }, [])
+
   const openWikiPage = useCallback(
     async (
       wikiId: string,
@@ -128,6 +200,11 @@ export default function App() {
         const data = await api.getWikiPage(wikiId, path)
         setPageData(data)
         setCurrentPath(data.rel_path)
+        setPageMaterials(null)
+        void api
+          .getPageMaterials(wikiId, data.rel_path)
+          .then((m) => setPageMaterials(m))
+          .catch(() => setPageMaterials(null))
 
         if (options?.pushHistory !== false) {
           setNavHistory((prev) => {
@@ -251,6 +328,7 @@ export default function App() {
   const handleSelectWiki = async (wikiId: string) => {
     setActiveTab('wiki')
     setActiveInboxDoc(null)
+    setActiveFiling(null)
     setActiveWikiId(wikiId)
     setActiveThread(null)
     setPendingQuote('')
@@ -258,7 +336,7 @@ export default function App() {
     if (window.innerWidth < 1024) setSidebarOpen(false)
   }
 
-  const handleSelectTab = async (tab: 'wiki' | 'inbox') => {
+  const handleSelectTab = async (tab: 'wiki' | 'inbox' | 'filings') => {
     setActiveTab(tab)
     setPendingQuote('')
     setActiveThread(null)
@@ -269,13 +347,62 @@ export default function App() {
       } else {
         setThreads([])
       }
+    } else if (tab === 'filings') {
+      if (filingCatalog.length === 0) {
+        void loadFilingCatalog()
+      }
+      if (activeFiling && activeWikiId) {
+        await loadThreads('filing', activeWikiId)
+      } else {
+        setThreads([])
+      }
     } else if (activeWikiId) {
       await loadThreads('wiki', activeWikiId)
     }
   }
 
+  const openFilingMaterial = async (
+    item: FilingMaterialItem,
+    entityPathOverride?: string,
+    entityTitleOverride?: string
+  ) => {
+    const ePath = entityPathOverride ?? (activeTab === 'wiki' ? currentPath : '')
+    const eTitle = entityTitleOverride ?? (activeTab === 'wiki' ? pageData?.title || '' : '')
+    setActiveFiling({ material: item, entityPath: ePath, entityTitle: eTitle })
+    setActiveTab('filings')
+    setFilingMeta(null)
+    setLoadingFilingMeta(true)
+    setActiveThread(null)
+    setPendingQuote('')
+    setCoarseSelection('')
+    if (activeWikiId) {
+      void loadThreads('filing', activeWikiId)
+    }
+    if (window.innerWidth < 1024) setSidebarOpen(false)
+    try {
+      const m = await api.getFilingMeta(item.rel_path, activeWikiId)
+      setFilingMeta(m)
+      if (!ePath && m.matched_entity_path) {
+        setActiveFiling((prev) =>
+          prev && prev.material.rel_path === item.rel_path
+            ? {
+                ...prev,
+                entityPath: m.matched_entity_path || '',
+                entityTitle: m.matched_entity_title || prev.entityTitle,
+              }
+            : prev
+        )
+      }
+    } catch {
+      setFilingMeta(null)
+    } finally {
+      setLoadingFilingMeta(false)
+    }
+  }
+
   const handleSelectPage = async (path: string, anchor?: string) => {
     setActiveTab('wiki')
+    setActiveFiling(null)
     setCoarseSelection('')
     await openWikiPage(activeWikiId, path, { pushHistory: true, anchor })
     if (window.innerWidth < 1024) setSidebarOpen(false)
@@ -354,20 +481,140 @@ export default function App() {
     }
   }
 
+  const qaScopeType: 'wiki' | 'inbox' | 'filing' =
+    activeTab === 'filings' && activeFiling
+      ? 'filing'
+      : activeTab === 'inbox'
+        ? 'inbox'
+        : 'wiki'
+
   const handleDeleteThread = async (threadId: string) => {
     await api.deleteQAThread(threadId)
     if (activeThread?.id === threadId) setActiveThread(null)
-    const scopeId = activeTab === 'wiki' ? activeWikiId : activeInboxDoc?.doc_id || ''
-    await loadThreads(activeTab, scopeId)
+    const scopeId = qaScopeType === 'inbox' ? activeInboxDoc?.doc_id || '' : activeWikiId
+    await loadThreads(qaScopeType, scopeId)
   }
 
   const handleThreadUpdated = async (threadId: string) => {
-    const scopeId = activeTab === 'wiki' ? activeWikiId : activeInboxDoc?.doc_id || ''
+    const scopeId = qaScopeType === 'inbox' ? activeInboxDoc?.doc_id || '' : activeWikiId
     const [full] = await Promise.all([
       api.getQAThread(threadId),
-      loadThreads(activeTab, scopeId),
+      loadThreads(qaScopeType, scopeId),
     ])
     setActiveThread(full)
+  }
+
+  const handleOpenWritebackFromMessage = (msg: QAMessage) => {
+    const msgs = activeThread?.messages || []
+    const idx = msgs.findIndex((m) => m.id === msg.id)
+    let matchedQuote = ''
+    if (idx > 0) {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (msgs[i].role === 'user') {
+          matchedQuote = msgs[i].quote || ''
+          break
+        }
+      }
+    }
+    setWritebackInboxDoc(null)
+    setWritebackInitialRunId(null)
+    setWritebackSeed({
+      content: msg.content,
+      quote: matchedQuote,
+      citations: msg.citations || [],
+      threadId: msg.thread_id || activeThread?.id || '',
+      messageId: msg.id,
+    })
+    setWritebackMode('create')
+    setWritebackOpen(true)
+  }
+
+  const handleApproveInboxIngest = (doc: InboxDoc, hasQANotes: boolean) => {
+    setWritebackSeed({
+      content: doc.markdown_content || doc.context_text || doc.title || '',
+      quote: '',
+      citations: [],
+      threadId: '',
+      messageId: '',
+    })
+    setWritebackInboxDoc({
+      docId: doc.doc_id,
+      title: doc.title,
+      format: doc.format,
+      sourceHint: doc.source_hint,
+      hasQANotes,
+    })
+    setWritebackInitialRunId(null)
+    setWritebackMode('create')
+    setWritebackOpen(true)
+  }
+
+  const handleOpenIngestReport = (runId: string) => {
+    setWritebackInboxDoc(null)
+    setWritebackSeed(null)
+    setWritebackInitialRunId(runId)
+    setWritebackMode('history')
+    setWritebackOpen(true)
+  }
+
+  const handleReviewStatusChange = async (docId: string, status: InboxReviewStatus) => {
+    const updated = await api.updateInboxDoc(docId, { review_status: status })
+    setActiveInboxDoc((prev) =>
+      prev && prev.doc_id === docId ? { ...prev, ...updated } : prev
+    )
+    await loadInboxList('', inboxStatusFilter)
+  }
+
+  const handleInboxIngested = async (updatedDoc: InboxDoc) => {
+    setActiveInboxDoc((prev) =>
+      prev && prev.doc_id === updatedDoc.doc_id ? { ...prev, ...updatedDoc } : prev
+    )
+    await loadInboxList('', inboxStatusFilter)
+  }
+
+  const handleInboxReverted = async () => {
+    if (activeInboxDoc) {
+      try {
+        const fresh = await api.getInboxDoc(activeInboxDoc.doc_id, false, true)
+        setActiveInboxDoc(fresh)
+      } catch {
+        // ignore
+      }
+    }
+    await loadInboxList('', inboxStatusFilter)
+  }
+
+  const handleWikiMutated = async (mutatedWikiId: string) => {
+    if (mutatedWikiId === activeWikiId) {
+      try {
+        const res = await api.getWikiTree(activeWikiId, true)
+        setTree(res.tree || [])
+        setPinnedPages(res.pinned_pages || [])
+        setTotalPages(res.total_pages || 0)
+        if (currentPath) {
+          try {
+            const pg = await api.getWikiPage(activeWikiId, currentPath)
+            setPageData(pg)
+          } catch {
+            // Page might have been reverted and deleted; navigate back to entry page
+            await openWikiPage(activeWikiId, res.wiki.entry_page || 'index.md')
+          }
+        }
+      } catch {
+        // ignore refresh errors
+      }
+    }
+  }
+
+  const handleNavigateFromWriteback = async (targetWikiId: string, relPath: string) => {
+    setActiveTab('wiki')
+    setActiveFiling(null)
+    if (targetWikiId !== activeWikiId) {
+      setActiveWikiId(targetWikiId)
+      await loadWikiTreeAndEntry(targetWikiId, relPath, true)
+    } else {
+      await openWikiPage(targetWikiId, relPath, { pushHistory: true })
+    }
   }
 
   const activeWiki = wikis.find((w) => w.id === activeWikiId)
@@ -377,14 +624,26 @@ export default function App() {
 
   const pageThreads = threads.filter((t) => t.page_path === currentPath)
 
-  const scopeId = activeTab === 'wiki' ? activeWikiId : activeInboxDoc?.doc_id || ''
+  const scopeId = qaScopeType === 'inbox' ? activeInboxDoc?.doc_id || '' : activeWikiId
   const scopeLabel =
-    activeTab === 'wiki'
-      ? activeWiki?.name || '知识库'
-      : activeInboxDoc?.title || '报告收件箱'
+    qaScopeType === 'filing'
+      ? activeFiling?.material.name || '原始财报'
+      : qaScopeType === 'wiki'
+        ? activeWiki?.name || '知识库'
+        : activeInboxDoc?.title || '报告收件箱'
 
   return (
     <div className="relative flex h-full w-full overflow-hidden">
+      {updateNotice && (
+        <div
+          className="pointer-events-none fixed inset-x-0 z-50 flex justify-center px-4"
+          style={{ top: 'max(14px, env(safe-area-inset-top, 14px))' }}
+        >
+          <div className="rounded-full bg-stone-900/90 px-4 py-1.5 text-xs font-medium text-stone-100 shadow-lg backdrop-blur-md">
+            {updateNotice}
+          </div>
+        </div>
+      )}
       {/* Desktop Collapsible Sidebar / Mobile Overlay Drawer */}
       {sidebarOpen && (
         <>
@@ -401,16 +660,28 @@ export default function App() {
               pinnedPages={pinnedPages}
               totalPages={totalPages}
               currentPath={currentPath}
-              inboxCount={inboxDocs.length}
+              inboxCount={inboxCounts.all || inboxDocs.length}
+              inboxPendingCount={inboxCounts.pending}
               loadingTree={loadingTree}
+              filingCatalog={filingCatalog}
+              loadingFilings={loadingFilings}
+              activeFilingPath={activeFiling?.material.rel_path}
               onSelectWiki={(id) => void handleSelectWiki(id)}
               onSelectTab={(t) => void handleSelectTab(t)}
               onSelectPage={(p) => void handleSelectPage(p)}
+              onSelectFiling={(mat) => void openFilingMaterial(mat, '', '')}
               onOpenSearch={() => {
                 setSearchInitialQ('')
                 setSearchOpen(true)
               }}
               onRefreshTree={() => void loadWikiTreeAndEntry(activeWikiId, currentPath, true)}
+              onOpenWritebackHistory={() => {
+                setWritebackInboxDoc(null)
+                setWritebackInitialRunId(null)
+                setWritebackSeed(null)
+                setWritebackMode('history')
+                setWritebackOpen(true)
+              }}
               onOpenSettings={(tab) => {
                 setSettingsTab(tab || 'backends')
                 setSettingsOpen(true)
@@ -429,6 +700,7 @@ export default function App() {
             loading={pageLoading}
             error={pageError}
             pageThreads={pageThreads}
+            materials={pageMaterials}
             canGoBack={navIndex > 0}
             canGoForward={navIndex < navHistory.length - 1}
             prefs={
@@ -457,11 +729,77 @@ export default function App() {
             onAskSelection={handleAskSelection}
             onSelectionChangeCoarse={setCoarseSelection}
             onOpenThread={(tid) => void handleSelectThread(tid)}
+            onOpenFiling={(mat) => void openFilingMaterial(mat)}
           />
+        ) : activeTab === 'filings' ? (
+          activeFiling ? (
+            <FilingViewer
+              wikiId={activeWikiId}
+              entityPath={activeFiling.entityPath}
+              entityTitle={activeFiling.entityTitle}
+              material={activeFiling.material}
+              meta={filingMeta}
+              loadingMeta={loadingFilingMeta}
+              prefs={
+                config?.reader_prefs || {
+                  theme: 'warm',
+                  font_size: 17,
+                  font_family: 'sans',
+                  line_height: 1.8,
+                }
+              }
+              filingPrefs={config?.filing_prefs || DEFAULT_FILING_PREFS}
+              activeQaBackendLabel={activeBackendLabel}
+              onBackToEntity={() => {
+                const targetEnt = activeFiling.entityPath
+                setActiveFiling(null)
+                setActiveTab('wiki')
+                if (activeWikiId) void loadThreads('wiki', activeWikiId)
+                if (targetEnt) void handleSelectPage(targetEnt)
+              }}
+              onToggleSidebar={() => setSidebarOpen((v) => !v)}
+              onJumpToWikiPage={(relPath) => void handleSelectPage(relPath)}
+              onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
+              onOpenWriteback={(seed) => {
+                setWritebackInboxDoc(null)
+                setWritebackInitialRunId(null)
+                setWritebackSeed(seed)
+                setWritebackMode('create')
+                setWritebackOpen(true)
+              }}
+              onOpenFilingSettings={() => {
+                setSettingsTab('filings')
+                setSettingsOpen(true)
+              }}
+              onOpenRoutingSettings={() => {
+                setSettingsTab('routing')
+                setSettingsOpen(true)
+              }}
+            />
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center p-6 text-center space-y-3">
+              <div className="text-sm font-bold">原始财报与电话会精读台（Phase 3）</div>
+              <div className="max-w-md text-xs opacity-65 leading-relaxed">
+                在左侧「财报」标签选择公司与 PDF / 纪要，或在任意公司实体页（如腾讯控股、贵州茅台）顶部点击「原始财报与纪要」直达打开。
+              </div>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                className="rounded-lg px-3.5 py-2 text-xs font-semibold text-white lg:hidden"
+                style={{ backgroundColor: 'var(--wd-accent)' }}
+              >
+                打开左侧财报目录
+              </button>
+            </div>
+          )
         ) : (
           <InboxView
             docs={inboxDocs}
+            counts={inboxCounts}
+            statusFilter={inboxStatusFilter}
             activeDoc={activeInboxDoc}
+            activeWikiId={activeWikiId}
+            wikis={wikis}
             prefs={
               config?.reader_prefs || {
                 theme: 'warm',
@@ -470,7 +808,8 @@ export default function App() {
                 line_height: 1.8,
               }
             }
-            aiOpen={aiOpen}
+            activeQaBackendLabel={activeBackendLabel}
+            onChangeStatusFilter={(st) => setInboxStatusFilter(st)}
             onRefreshList={loadInboxList}
             onSelectDoc={(id) => void openInboxDoc(id)}
             onCloseDoc={() => {
@@ -480,23 +819,39 @@ export default function App() {
               window.history.replaceState(null, '', '/')
             }}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
-            onToggleAi={() => setAiOpen((v) => !v)}
-            onAskSelection={handleAskSelection}
-            onSelectionChangeCoarse={setCoarseSelection}
+            onReviewStatusChange={handleReviewStatusChange}
+            onApproveIngest={handleApproveInboxIngest}
+            onOpenIngestReport={handleOpenIngestReport}
+            onJumpToWikiPage={(wid, rel) => void handleNavigateFromWriteback(wid, rel)}
+            onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
+            onOpenWritebackFromAnswer={(seed) => {
+              setWritebackInboxDoc(null)
+              setWritebackInitialRunId(null)
+              setWritebackSeed(seed)
+              setWritebackMode('create')
+              setWritebackOpen(true)
+            }}
+            onOpenRoutingSettings={() => {
+              setSettingsTab('routing')
+              setSettingsOpen(true)
+            }}
+            onQuestionCompleted={() => {
+              void loadInboxList('', inboxStatusFilter)
+            }}
           />
         )}
       </main>
 
-      {/* Right AI Desk Drawer */}
-      {aiOpen && (
+      {/* Right AI Desk Drawer (hidden during immersive PDF & Inbox reading) */}
+      {aiOpen && qaScopeType !== 'filing' && qaScopeType !== 'inbox' && (
         <div className="fixed inset-y-0 right-0 z-40 w-full max-w-[410px] shadow-2xl lg:static lg:z-auto lg:shadow-none">
           <AiDeskDrawer
             open={aiOpen}
-            scopeType={activeTab}
+            scopeType={qaScopeType}
             scopeId={scopeId}
             scopeLabel={scopeLabel}
-            currentPagePath={activeTab === 'wiki' ? currentPath : activeInboxDoc?.doc_id || ''}
-            currentPageTitle={pageData?.title || activeInboxDoc?.title || ''}
+            currentPagePath={currentPath}
+            currentPageTitle={pageData?.title || ''}
             pendingQuote={pendingQuote}
             presets={config?.wiki_presets || []}
             activeThread={activeThread}
@@ -508,14 +863,15 @@ export default function App() {
             onThreadUpdated={handleThreadUpdated}
             onNavigateWikilink={(p) => void handleSelectPage(p)}
             onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
+            onOpenWriteback={handleOpenWritebackFromMessage}
             onClose={() => setAiOpen(false)}
             focusTrigger={focusAiCounter}
           />
         </div>
       )}
 
-      {/* Floating Ask AI FAB (iPad touch quote capture + quick open) */}
-      {(!aiOpen || coarseSelection) && (
+      {/* Floating Ask AI FAB (Wiki tab only; PDF & Inbox own ask-ai-inline FABs) */}
+      {qaScopeType === 'wiki' && (!aiOpen || coarseSelection) && (
         <button
           type="button"
           onClick={() => {
@@ -559,6 +915,40 @@ export default function App() {
           onClose={() => setSettingsOpen(false)}
           onUpdated={setConfig}
           onWikisUpdated={reloadWikis}
+        />
+      )}
+
+      {/* Phase 2 Writeback, Inbox Ingest & Git Revert Modal */}
+      {writebackOpen && (
+        <WritebackModal
+          open={writebackOpen}
+          initialMode={writebackMode}
+          initialRunId={writebackInitialRunId}
+          wikis={wikis}
+          activeWikiId={activeWikiId}
+          tree={tree}
+          currentPagePath={
+            qaScopeType === 'filing'
+              ? activeFiling?.entityPath || ''
+              : qaScopeType === 'wiki'
+                ? currentPath
+                : ''
+          }
+          sourceContent={writebackSeed?.content || ''}
+          sourceQuote={writebackSeed?.quote || ''}
+          sourceCitations={writebackSeed?.citations || []}
+          threadId={writebackSeed?.threadId || ''}
+          messageId={writebackSeed?.messageId || ''}
+          inboxDoc={writebackInboxDoc}
+          onClose={() => {
+            setWritebackOpen(false)
+            setWritebackInboxDoc(null)
+            setWritebackInitialRunId(null)
+          }}
+          onNavigatePage={(wid, rel) => void handleNavigateFromWriteback(wid, rel)}
+          onWikiMutated={handleWikiMutated}
+          onInboxIngested={handleInboxIngested}
+          onInboxReverted={handleInboxReverted}
         />
       )}
     </div>

@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  FilePlus2,
   Loader2,
   Plus,
   Send,
@@ -18,11 +19,17 @@ import { MarkdownArticle } from './MarkdownArticle'
 
 interface AiDeskDrawerProps {
   open: boolean
-  scopeType: 'wiki' | 'inbox'
+  scopeType: 'wiki' | 'inbox' | 'filing'
   scopeId: string
   scopeLabel: string
   currentPagePath: string
   currentPageTitle: string
+  filingContext?: {
+    filingPath: string
+    pageNumber?: number
+    entityPath?: string
+    title?: string
+  }
   pendingQuote: string
   presets: WikiPreset[]
   activeThread: QAThread | null
@@ -34,6 +41,7 @@ interface AiDeskDrawerProps {
   onThreadUpdated: (threadId: string) => Promise<void>
   onNavigateWikilink: (relPath: string) => void
   onResolveWikilink: (rawTarget: string) => void
+  onOpenWriteback?: (msg: QAMessage) => void
   onClose: () => void
   focusTrigger: number
 }
@@ -45,6 +53,7 @@ export function AiDeskDrawer({
   scopeLabel,
   currentPagePath,
   currentPageTitle,
+  filingContext,
   pendingQuote,
   presets,
   activeThread,
@@ -56,6 +65,7 @@ export function AiDeskDrawer({
   onThreadUpdated,
   onNavigateWikilink,
   onResolveWikilink,
+  onOpenWriteback,
   onClose,
   focusTrigger,
 }: AiDeskDrawerProps) {
@@ -126,6 +136,9 @@ export function AiDeskDrawer({
           preset: presetId,
           include_current_page: includeCurrentPage,
           thread_id: activeThread?.id || null,
+          filing_path: scopeType === 'filing' ? filingContext?.filingPath : undefined,
+          page_number: scopeType === 'filing' ? filingContext?.pageNumber : undefined,
+          entity_path: scopeType === 'filing' ? filingContext?.entityPath : undefined,
         },
         {
           onMeta: (meta) => {
@@ -372,8 +385,28 @@ export function AiDeskDrawer({
                 />
               </div>
 
-              {msg.model_label && (
-                <div className="text-[10px] opacity-45 text-right">{msg.model_label}</div>
+              {(msg.model_label || (onOpenWriteback && msg.status !== 'error' && msg.content)) && (
+                <div className="flex items-center justify-between gap-2 pt-1 border-t" style={{ borderColor: 'var(--wd-border)' }}>
+                  {onOpenWriteback && msg.status !== 'error' && msg.content ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenWriteback(msg)}
+                      className="flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold hover:underline"
+                      style={{
+                        backgroundColor: 'var(--wd-accent-soft)',
+                        color: 'var(--wd-accent)',
+                      }}
+                    >
+                      <FilePlus2 className="h-3 w-3" />
+                      沉淀到 Wiki
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  {msg.model_label && (
+                    <div className="text-[10px] opacity-45 text-right">{msg.model_label}</div>
+                  )}
+                </div>
               )}
             </div>
           )

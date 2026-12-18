@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
+  Check,
+  CheckCircle2,
   ExternalLink,
   FileCode2,
   FileText,
+  History,
   PanelLeft,
   Pin,
   Plus,
@@ -12,38 +15,92 @@ import {
   Trash2,
   Upload,
   X,
+  XCircle,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { InboxDoc, ReaderPrefs } from '../types'
+import type {
+  InboxDoc,
+  InboxReviewStatus,
+  InboxStatusCounts,
+  ReaderPrefs,
+  WikiProfile,
+} from '../types'
 import { stripFrontmatter } from '../utils/markdown'
+import {
+  ImmersiveInlineQAOverlays,
+  ImmersiveQATopPill,
+  useImmersiveInlineQA,
+  type WritebackSeedPayload,
+} from './ImmersiveInlineQA'
 import { MarkdownArticle } from './MarkdownArticle'
 
 interface InboxViewProps {
   docs: InboxDoc[]
+  counts: InboxStatusCounts
+  statusFilter: 'all' | InboxReviewStatus
   activeDoc: InboxDoc | null
+  activeWikiId: string
+  wikis: WikiProfile[]
   prefs: ReaderPrefs
-  aiOpen: boolean
-  onRefreshList: (q?: string) => Promise<void>
+  activeQaBackendLabel: string
+  onChangeStatusFilter: (status: 'all' | InboxReviewStatus) => void
+  onRefreshList: (q?: string, status?: 'all' | InboxReviewStatus) => Promise<void>
   onSelectDoc: (docId: string) => void
   onCloseDoc: () => void
   onToggleSidebar: () => void
-  onToggleAi: () => void
-  onAskSelection: (quote: string) => void
-  onSelectionChangeCoarse: (quote: string) => void
+  onReviewStatusChange: (docId: string, status: InboxReviewStatus) => Promise<void>
+  onApproveIngest: (doc: InboxDoc, hasQANotes: boolean) => void
+  onOpenIngestReport: (runId: string) => void
+  onJumpToWikiPage: (wikiId: string, relPath: string) => void
+  onResolveWikilink: (rawTarget: string) => void
+  onOpenWritebackFromAnswer: (seed: WritebackSeedPayload) => void
+  onOpenRoutingSettings: () => void
+  onQuestionCompleted: (docId: string) => void
+}
+
+const STATUS_BADGES: Record<
+  InboxReviewStatus,
+  { label: string; bg: string; color: string }
+> = {
+  pending: {
+    label: '待审阅',
+    bg: 'rgba(245, 158, 11, 0.16)',
+    color: '#b45309',
+  },
+  ingested: {
+    label: '已入库',
+    bg: 'rgba(16, 185, 129, 0.16)',
+    color: '#047857',
+  },
+  rejected: {
+    label: '暂不入库',
+    bg: 'rgba(100, 116, 139, 0.16)',
+    color: '#475569',
+  },
 }
 
 export function InboxView({
   docs,
+  counts,
+  statusFilter,
   activeDoc,
+  activeWikiId,
+  wikis,
   prefs,
-  aiOpen,
+  activeQaBackendLabel,
+  onChangeStatusFilter,
   onRefreshList,
   onSelectDoc,
   onCloseDoc,
   onToggleSidebar,
-  onToggleAi,
-  onAskSelection,
-  onSelectionChangeCoarse,
+  onReviewStatusChange,
+  onApproveIngest,
+  onOpenIngestReport,
+  onJumpToWikiPage,
+  onResolveWikilink,
+  onOpenWritebackFromAnswer,
+  onOpenRoutingSettings,
+  onQuestionCompleted,
 }: InboxViewProps) {
   const [searchQ, setSearchQ] = useState('')
   const [importOpen, setImportOpen] = useState(false)
@@ -52,52 +109,120 @@ export function InboxView({
   const [importContent, setImportContent] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [importErr, setImportErr] = useState<string | null>(null)
+  const [dragOver, setDragOver] = useState(false)
+
+  const [coarseSelection, setCoarseSelection] = useState('')
+  const [selectionPopup, setSelectionPopup] = useState<{
+    quote: string
+    x: number
+    y: number
+  } | null>(null)
+
   const mdRef = useRef<HTMLDivElement>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
 
+  const qa = useImmersiveInlineQA({
+    scopeType: 'inbox',
+    scopeId: activeDoc?.doc_id || '',
+    wikiId: activeWikiId,
+    docTitle: activeDoc?.title || '',
+    activeBackendLabel: activeQaBackendLabel,
+    coarseSelection,
+    onClearCoarseSelection: () => setCoarseSelection(''),
+    onJumpToWikiPage: (relPath) => onJumpToWikiPage(activeWikiId, relPath),
+    onResolveWikilink,
+    onOpenWriteback: onOpenWritebackFromAnswer,
+    onOpenModelRouting: onOpenRoutingSettings,
+    onQuestionCompleted: () => {
+      if (activeDoc?.doc_id) onQuestionCompleted(activeDoc.doc_id)
+    },
+  })
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void onRefreshList(searchQ)
+      void onRefreshList(searchQ, statusFilter)
     }, 180)
     return () => window.clearTimeout(timer)
-  }, [searchQ, onRefreshList])
+  }, [searchQ, statusFilter, onRefreshList])
+
+  useEffect(() => {
+    setSelectionPopup(null)
+    setCoarseSelection('')
+  }, [activeDoc?.doc_id])
+
+  const captureRangeSelection = (
+    sel: Selection | null,
+    containerEl: HTMLElement | null,
+    offsetRect?: DOMRect | null
+  ) => {
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setSelectionPopup(null)
+      setCoarseSelection('')
+      return
+    }
+    const range = sel.getRangeAt(0)
+    if (containerEl && !containerEl.contains(range.commonAncestorContainer)) {
+      return
+    }
+    const text = sel.toString().trim()
+    if (text.length < 2) {
+      setSelectionPopup(null)
+      setCoarseSelection('')
+      return
+    }
+    const clipped = text.slice(0, 1200)
+    const rangeRect = range.getBoundingClientRect()
+    const isCoarse =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
+    if (isCoarse) {
+      setCoarseSelection(clipped)
+      setSelectionPopup(null)
+    } else if (rangeRect.width > 0 || rangeRect.height > 0) {
+      const baseLeft = offsetRect ? offsetRect.left : 0
+      const baseTop = offsetRect ? offsetRect.top : 0
+      setSelectionPopup({
+        quote: clipped,
+        x: Math.min(window.innerWidth - 110, Math.max(90, baseLeft + rangeRect.left + rangeRect.width / 2)),
+        y: Math.max(62, baseTop + rangeRect.top - 10),
+      })
+    }
+  }
 
   // Selection watcher for Markdown Inbox docs
   useEffect(() => {
     if (!activeDoc || activeDoc.format !== 'markdown') return
-    const isCoarse = () =>
-      window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
-
     const onMouseUp = () => {
-      const container = mdRef.current
-      if (!container) return
-      const sel = window.getSelection()
-      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return
-      if (!container.contains(sel.getRangeAt(0).commonAncestorContainer)) return
-      const text = sel.toString().trim()
-      if (text.length < 2) return
-      if (isCoarse()) {
-        onSelectionChangeCoarse(text.slice(0, 1200))
-      } else {
-        onSelectionChangeCoarse(text.slice(0, 1200))
+      captureRangeSelection(window.getSelection(), mdRef.current, null)
+    }
+    const onSelectionChange = () => {
+      if (window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches) {
+        captureRangeSelection(window.getSelection(), mdRef.current, null)
       }
     }
     document.addEventListener('mouseup', onMouseUp)
-    return () => document.removeEventListener('mouseup', onMouseUp)
-  }, [activeDoc, onSelectionChangeCoarse])
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('mouseup', onMouseUp)
+      document.removeEventListener('selectionchange', onSelectionChange)
+    }
+  }, [activeDoc])
 
   const bindIframeSelection = () => {
-    const doc = iframeRef.current?.contentDocument
-    if (!doc) return
+    const iframeEl = iframeRef.current
+    const doc = iframeEl?.contentDocument
+    if (!iframeEl || !doc) return
     const handleSel = () => {
-      const sel = doc.getSelection()
-      const text = sel ? sel.toString().trim() : ''
-      if (text.length >= 2) {
-        onSelectionChangeCoarse(text.slice(0, 1200))
-      }
+      const frameRect = iframeEl.getBoundingClientRect()
+      captureRangeSelection(doc.getSelection(), doc.body, frameRect)
     }
     doc.addEventListener('mouseup', handleSel)
-    doc.addEventListener('selectionchange', handleSel)
+    doc.addEventListener('touchend', handleSel)
+    doc.addEventListener('selectionchange', () => {
+      if (window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches) {
+        handleSel()
+      }
+    })
   }
 
   const handleFilePick = async (file: File | undefined) => {
@@ -108,7 +233,8 @@ export function InboxView({
       setImportTitle(file.name.replace(/\.(md|markdown|html|htm|txt)$/i, ''))
     }
     if (/\.html?$/i.test(file.name)) setImportFormat('html')
-    else if (/\.(md|markdown)$/i.test(file.name)) setImportFormat('markdown')
+    else if (/\.(md|markdown|txt)$/i.test(file.name)) setImportFormat('markdown')
+    setImportOpen(true)
   }
 
   const handleSubmitImport = async () => {
@@ -123,12 +249,12 @@ export function InboxView({
         title: importTitle.trim() || undefined,
         format: importFormat,
         content: importContent,
-        source_hint: '网页端手动导入',
+        source_hint: '网页端手动投稿',
       })
       setImportOpen(false)
       setImportTitle('')
       setImportContent('')
-      await onRefreshList(searchQ)
+      await onRefreshList(searchQ, statusFilter)
       onSelectDoc(created.doc_id)
     } catch (err) {
       setImportErr(err instanceof Error ? err.message : '导入失败')
@@ -139,20 +265,36 @@ export function InboxView({
 
   const handleTogglePin = async (doc: InboxDoc) => {
     await api.updateInboxDoc(doc.doc_id, { pinned: !doc.pinned })
-    await onRefreshList(searchQ)
+    await onRefreshList(searchQ, statusFilter)
   }
 
   const handleDelete = async (doc: InboxDoc) => {
     await api.deleteInboxDoc(doc.doc_id)
     if (activeDoc?.doc_id === doc.doc_id) onCloseDoc()
-    await onRefreshList(searchQ)
+    await onRefreshList(searchQ, statusFilter)
   }
+
+  const handleQuickIngestFromCard = async (doc: InboxDoc) => {
+    try {
+      const full = await api.getInboxDoc(doc.doc_id, false, true)
+      onApproveIngest(full, (full.question_count || 0) > 0)
+    } catch {
+      onApproveIngest(doc, (doc.question_count || 0) > 0)
+    }
+  }
+
+  const wikiNameById = (wid: string) =>
+    wikis.find((w) => w.id === wid)?.name || wid
+
+  const activeBadge = activeDoc
+    ? STATUS_BADGES[activeDoc.review_status || 'pending'] || STATUS_BADGES.pending
+    : null
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col">
       {/* Header */}
       <header
-        className="flex h-12 shrink-0 items-center justify-between gap-2 border-b px-3 lg:px-5"
+        className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 lg:px-5"
         style={{
           backgroundColor: 'var(--wd-surface-soft)',
           borderColor: 'var(--wd-border)',
@@ -172,57 +314,135 @@ export function InboxView({
               <button
                 type="button"
                 onClick={onCloseDoc}
-                className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium hover:bg-black/5"
+                className="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium hover:bg-black/5"
+                style={{ borderColor: 'var(--wd-border)' }}
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 返回列表
               </button>
-              <span className="truncate text-sm font-semibold">{activeDoc.title}</span>
+              <span className="max-w-[200px] truncate text-sm font-semibold sm:max-w-[340px]">
+                {activeDoc.title}
+              </span>
+              {activeBadge && (
+                <span
+                  className="hidden sm:inline-flex shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold"
+                  style={{ backgroundColor: activeBadge.bg, color: activeBadge.color }}
+                >
+                  {activeBadge.label}
+                </span>
+              )}
             </>
           ) : (
-            <span className="text-sm font-semibold">临时报告收件箱</span>
+            <span className="text-sm font-semibold">审稿收件箱 · Wiki-Desk 入口</span>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {activeDoc && (
-            <a
-              href={activeDoc.raw_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs hover:bg-black/5"
-              style={{ borderColor: 'var(--wd-border)' }}
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {activeDoc ? (
+            <>
+              {activeDoc.review_status === 'ingested' ? (
+                <>
+                  {activeDoc.ingested_paths && activeDoc.ingested_paths.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onJumpToWikiPage(
+                          activeDoc.ingested_wiki_id || activeWikiId,
+                          activeDoc.ingested_paths[0]
+                        )
+                      }
+                      className="flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      去 Wiki 查看 ↗
+                    </button>
+                  )}
+                  {activeDoc.ingested_run_id && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenIngestReport(activeDoc.ingested_run_id)}
+                      className="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium hover:bg-black/5"
+                      style={{ borderColor: 'var(--wd-border)' }}
+                      title="查看 Diff / Lint 报告或 Git 回滚"
+                    >
+                      <History className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">报告 / 回滚</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onApproveIngest(activeDoc, qa.allTurns.length > 0)}
+                    className="rounded-lg border px-2 py-1 text-xs font-medium hover:bg-black/5"
+                    style={{ borderColor: 'var(--wd-border)' }}
+                  >
+                    再次入库
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onApproveIngest(activeDoc, qa.allTurns.length > 0)}
+                    className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                    title="审阅通过：将本篇稿件合规落盘并提交进 Wiki"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    同意入库
+                  </button>
+                  {activeDoc.review_status !== 'rejected' ? (
+                    <button
+                      type="button"
+                      onClick={() => void onReviewStatusChange(activeDoc.doc_id, 'rejected')}
+                      className="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium opacity-75 hover:bg-black/5 hover:opacity-100"
+                      style={{ borderColor: 'var(--wd-border)' }}
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      <span className="hidden md:inline">暂不入库</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void onReviewStatusChange(activeDoc.doc_id, 'pending')}
+                      className="rounded-lg border px-2 py-1 text-xs font-medium hover:bg-black/5"
+                      style={{ borderColor: 'var(--wd-border)' }}
+                    >
+                      恢复待审
+                    </button>
+                  )}
+                </>
+              )}
+
+              {activeDoc.format === 'html' && (
+                <a
+                  href={activeDoc.raw_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs hover:bg-black/5"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">原样网页</span>
+                </a>
+              )}
+
+              {/* ask-ai-inline Style Top-Right Q&A Pill */}
+              <ImmersiveQATopPill qa={qa} />
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
+              style={{ backgroundColor: 'var(--wd-accent)' }}
             >
-              <ExternalLink className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">原样网页</span>
-            </a>
+              <Plus className="h-3.5 w-3.5" />
+              投稿 / 导入
+            </button>
           )}
-          <button
-            type="button"
-            onClick={() => setImportOpen(true)}
-            className="flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium hover:bg-black/5"
-            style={{ borderColor: 'var(--wd-border)' }}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            导入报告
-          </button>
-          <button
-            type="button"
-            onClick={onToggleAi}
-            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold"
-            style={
-              aiOpen
-                ? { backgroundColor: 'var(--wd-accent)', color: '#fff' }
-                : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
-            }
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            AI 案头
-          </button>
         </div>
       </header>
 
-      {/* Body */}
+      {/* Body (100% Full-Width Immersive Reading / Review Queue) */}
       {activeDoc ? (
         activeDoc.format === 'html' ? (
           <div className="flex-1 bg-white">
@@ -238,7 +458,7 @@ export function InboxView({
           <div className="flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-8">
             <article
               ref={mdRef}
-              className="mx-auto max-w-[820px] rounded-2xl border px-5 py-6 sm:px-10 sm:py-9 shadow-xs"
+              className="mx-auto max-w-[840px] rounded-2xl border px-5 py-6 shadow-xs sm:px-10 sm:py-9"
               style={{
                 backgroundColor: 'var(--wd-surface)',
                 borderColor: 'var(--wd-border)',
@@ -246,20 +466,23 @@ export function InboxView({
                 '--wd-line-height': String(prefs.line_height),
               } as React.CSSProperties}
             >
-              <div className="mb-5 border-b pb-3 flex items-center justify-between gap-2" style={{ borderColor: 'var(--wd-border)' }}>
-                <div>
+              <div
+                className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b pb-3"
+                style={{ borderColor: 'var(--wd-border)' }}
+              >
+                <div className="min-w-0">
                   <h1 className="text-xl font-bold">{activeDoc.title}</h1>
                   {activeDoc.source_hint && (
-                    <div className="text-xs opacity-55 mt-1">{activeDoc.source_hint}</div>
+                    <div className="mt-1 text-xs opacity-55">来源：{activeDoc.source_hint}</div>
                   )}
                 </div>
                 <button
                   type="button"
-                  onClick={() => onAskSelection('')}
+                  onClick={() => qa.openComposer({ quote: '' })}
                   className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium"
                   style={{ backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }}
                 >
-                  基于本文提问
+                  ✦ 结合 Wiki 提问本文
                 </button>
               </div>
               <MarkdownArticle markdown={stripFrontmatter(activeDoc.markdown_content || '')} />
@@ -267,92 +490,242 @@ export function InboxView({
           </div>
         )
       ) : (
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+        <div
+          className={`flex-1 overflow-y-auto p-4 sm:p-6 transition-colors ${
+            dragOver ? 'bg-blue-500/10' : ''
+          }`}
+          onDragOver={(e) => {
+            e.preventDefault()
+            setDragOver(true)
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault()
+            setDragOver(false)
+            void handleFilePick(e.dataTransfer.files?.[0])
+          }}
+        >
           <div className="mx-auto max-w-3xl space-y-4">
-            <div className="flex items-center gap-2 rounded-xl border px-3 py-2" style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}>
+            {/* Status Tabs */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ['all', `全部 (${counts.all})`],
+                    ['pending', `待审阅 (${counts.pending})`],
+                    ['ingested', `已入库 (${counts.ingested})`],
+                    ['rejected', `暂不入库 (${counts.rejected})`],
+                  ] as const
+                ).map(([st, label]) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => onChangeStatusFilter(st)}
+                    className="rounded-full border px-3 py-1 text-xs font-medium transition-colors"
+                    style={
+                      statusFilter === st
+                        ? {
+                            backgroundColor: 'var(--wd-accent-soft)',
+                            borderColor: 'var(--wd-accent)',
+                            color: 'var(--wd-accent)',
+                          }
+                        : {
+                            backgroundColor: 'var(--wd-surface)',
+                            borderColor: 'var(--wd-border)',
+                          }
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] opacity-55">
+                支持拖拽 `.md` / `.html` 文件到此投稿，审核通过后一键合规入库
+              </span>
+            </div>
+
+            {/* Search */}
+            <div
+              className="flex items-center gap-2 rounded-xl border px-3 py-2"
+              style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+            >
               <Search className="h-4 w-4 opacity-50" />
               <input
                 type="text"
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
-                placeholder="筛选收件箱报告标题或来源..."
+                placeholder="筛选收件箱稿件标题、来源或 Doc ID..."
                 className="flex-1 bg-transparent text-sm outline-none"
               />
             </div>
 
             {docs.length === 0 ? (
               <div
-                className="rounded-2xl border border-dashed p-12 text-center text-xs opacity-60 space-y-2"
+                className="space-y-2 rounded-2xl border border-dashed p-12 text-center text-xs opacity-60"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
-                <p>收件箱暂无报告</p>
-                <p>可通过右上角「+ 导入报告」粘贴/上传，或由 Agent 调用 POST /api/docs 推送 /d/&lt;id&gt; 链接。</p>
+                <p>当前筛选下暂无收件箱稿件</p>
+                <p>可通过右上角「+ 投稿 / 导入」上传或由 Agent 调用 POST /api/docs 投稿到这里审阅入库。</p>
               </div>
             ) : (
-              <div className="space-y-2">
-                {docs.map((doc) => (
-                  <div
-                    key={doc.doc_id}
-                    className="flex items-center justify-between gap-3 rounded-xl border p-3.5 transition-colors hover:border-blue-400/50"
-                    style={{
-                      backgroundColor: 'var(--wd-surface)',
-                      borderColor: 'var(--wd-border)',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onSelectDoc(doc.doc_id)}
-                      className="min-w-0 flex-1 text-left"
+              <div className="space-y-2.5">
+                {docs.map((doc) => {
+                  const badge = STATUS_BADGES[doc.review_status || 'pending'] || STATUS_BADGES.pending
+                  return (
+                    <div
+                      key={doc.doc_id}
+                      className="rounded-xl border p-3.5 transition-colors hover:border-blue-400/60"
+                      style={{
+                        backgroundColor: 'var(--wd-surface)',
+                        borderColor: 'var(--wd-border)',
+                      }}
                     >
-                      <div className="flex items-center gap-2">
-                        {doc.format === 'html' ? (
-                          <FileCode2 className="h-4 w-4 shrink-0 text-amber-600" />
-                        ) : (
-                          <FileText className="h-4 w-4 shrink-0 text-blue-600" />
-                        )}
-                        <span className="truncate text-sm font-semibold">{doc.title}</span>
-                        {doc.pinned && (
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
-                            置顶
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 pl-6 text-[11px] opacity-55">
-                        <span>/d/{doc.doc_id}</span>
-                        <span>· {doc.format.toUpperCase()}</span>
-                        {doc.source_hint && <span className="truncate">· {doc.source_hint}</span>}
-                      </div>
-                    </button>
+                      <div className="flex items-start justify-between gap-3">
+                        <button
+                          type="button"
+                          onClick={() => onSelectDoc(doc.doc_id)}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            {doc.format === 'html' ? (
+                              <FileCode2 className="h-4 w-4 shrink-0 text-amber-600" />
+                            ) : (
+                              <FileText className="h-4 w-4 shrink-0 text-blue-600" />
+                            )}
+                            <span className="truncate text-sm font-semibold">{doc.title}</span>
+                            <span
+                              className="rounded-full px-2 py-0.5 text-[10px] font-bold"
+                              style={{ backgroundColor: badge.bg, color: badge.color }}
+                            >
+                              {badge.label}
+                            </span>
+                            {doc.pinned && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
+                                置顶
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 pl-6 text-[11px] opacity-60">
+                            <span>/d/{doc.doc_id}</span>
+                            <span>· {doc.format.toUpperCase()}</span>
+                            {doc.question_count > 0 && <span>· 已问 {doc.question_count} 题</span>}
+                            {doc.source_hint && <span className="truncate">· {doc.source_hint}</span>}
+                          </div>
+                        </button>
 
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => handleTogglePin(doc)}
-                        title={doc.pinned ? '取消置顶' : '置顶'}
-                        className={`rounded-lg p-1.5 hover:bg-black/5 ${
-                          doc.pinned ? 'text-amber-600' : 'opacity-50'
-                        }`}
-                      >
-                        <Pin className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(doc)}
-                        title="删除快照"
-                        className="rounded-lg p-1.5 opacity-50 hover:bg-red-500/10 hover:text-red-600 hover:opacity-100"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {doc.review_status !== 'ingested' ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleQuickIngestFromCard(doc)}
+                              className="flex items-center gap-1 rounded-lg bg-emerald-600/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-600/20"
+                              title="审阅通过：合规写入 Wiki"
+                            >
+                              <Check className="h-3 w-3" />
+                              同意入库
+                            </button>
+                          ) : doc.ingested_run_id ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenIngestReport(doc.ingested_run_id)}
+                              className="flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:bg-black/5"
+                              style={{ borderColor: 'var(--wd-border)' }}
+                            >
+                              <History className="h-3 w-3" />
+                              报告
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePin(doc)}
+                            title={doc.pinned ? '取消置顶' : '置顶'}
+                            className={`rounded-lg p-1.5 hover:bg-black/5 ${
+                              doc.pinned ? 'text-amber-600' : 'opacity-50'
+                            }`}
+                          >
+                            <Pin className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDelete(doc)}
+                            title="删除快照"
+                            className="rounded-lg p-1.5 opacity-50 hover:bg-red-500/10 hover:text-red-600 hover:opacity-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {doc.review_status === 'ingested' && doc.ingested_paths?.length > 0 && (
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-6 text-[11px]">
+                          <span className="opacity-60">
+                            已入库（{wikiNameById(doc.ingested_wiki_id || activeWikiId)}）：
+                          </span>
+                          {doc.ingested_paths.slice(0, 2).map((rp) => (
+                            <button
+                              key={rp}
+                              type="button"
+                              onClick={() =>
+                                onJumpToWikiPage(doc.ingested_wiki_id || activeWikiId, rp)
+                              }
+                              className="rounded-md border px-2 py-0.5 font-mono text-[10px] hover:underline"
+                              style={{
+                                backgroundColor: 'var(--wd-accent-soft)',
+                                borderColor: 'var(--wd-border)',
+                                color: 'var(--wd-accent)',
+                              }}
+                            >
+                              {rp} ↗
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Import Modal */}
+      {/* Desktop Floating Selection Capsule (Markdown + HTML iframe) */}
+      {activeDoc && selectionPopup && (
+        <div
+          className="fixed z-40 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border px-2 py-1 shadow-xl"
+          style={{
+            left: selectionPopup.x,
+            top: selectionPopup.y,
+            backgroundColor: 'var(--wd-surface)',
+            borderColor: 'var(--wd-border)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const quote = selectionPopup.quote
+              setSelectionPopup(null)
+              window.getSelection()?.removeAllRanges()
+              try {
+                iframeRef.current?.contentDocument?.getSelection()?.removeAllRanges()
+              } catch {
+                // ignore
+              }
+              qa.openComposer({ quote })
+            }}
+            className="flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold text-white"
+            style={{ backgroundColor: 'var(--wd-accent)' }}
+          >
+            <Sparkles className="h-3 w-3" />
+            问 AI
+          </button>
+        </div>
+      )}
+
+      {/* ask-ai-inline Immersive Floating Orb, Dropdown, Ask Modal, Reader Modal & Toast */}
+      {activeDoc && <ImmersiveInlineQAOverlays qa={qa} />}
+
+      {/* Import / Submit Modal */}
       {importOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
@@ -367,7 +740,7 @@ export function InboxView({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold">导入 HTML / Markdown 报告到收件箱</h3>
+              <h3 className="text-sm font-bold">投稿 / 导入报告到收件箱（审阅后入库）</h3>
               <button
                 type="button"
                 onClick={() => setImportOpen(false)}
@@ -417,7 +790,7 @@ export function InboxView({
               value={importContent}
               onChange={(e) => setImportContent(e.target.value)}
               placeholder="在此粘贴 Markdown 或完整 HTML..."
-              className="w-full rounded-xl border p-3 text-xs font-mono outline-none"
+              className="w-full rounded-xl border p-3 font-mono text-xs outline-none"
               style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
             />
 
@@ -439,7 +812,7 @@ export function InboxView({
                 className="rounded-lg px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                 style={{ backgroundColor: 'var(--wd-accent)' }}
               >
-                {submitting ? '导入中...' : '导入并打开'}
+                {submitting ? '提交中...' : '投稿并打开审阅'}
               </button>
             </div>
           </div>

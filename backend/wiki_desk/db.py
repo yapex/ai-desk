@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import (
+    DEFAULT_FILING_PREFS,
+    FILING_CATEGORIES,
+    FILING_SCAN_MODES,
     LLM_PROTOCOLS,
     LLM_REASONING_EFFORTS,
     LLM_TASK_SLOTS,
@@ -121,7 +124,13 @@ CREATE TABLE IF NOT EXISTS inbox_documents (
     last_opened_at REAL NOT NULL,
     last_asked_at REAL,
     backend TEXT NOT NULL DEFAULT 't3',
-    backend_meta TEXT
+    backend_meta TEXT,
+    review_status TEXT NOT NULL DEFAULT 'pending',
+    ingested_wiki_id TEXT NOT NULL DEFAULT '',
+    ingested_run_id TEXT NOT NULL DEFAULT '',
+    ingested_paths_json TEXT NOT NULL DEFAULT '[]',
+    ingested_at REAL,
+    ingest_meta_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbox_recency
@@ -132,10 +141,14 @@ CREATE TABLE IF NOT EXISTS writeback_runs (
     id TEXT PRIMARY KEY,
     wiki_id TEXT NOT NULL,
     thread_id TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
     intent TEXT NOT NULL DEFAULT 'auto',
+    title TEXT NOT NULL DEFAULT '',
     commit_before TEXT NOT NULL DEFAULT '',
     commit_after TEXT NOT NULL DEFAULT '',
+    revert_commit TEXT NOT NULL DEFAULT '',
     target_paths_json TEXT NOT NULL DEFAULT '[]',
+    draft_json TEXT NOT NULL DEFAULT '{}',
     diff_summary TEXT NOT NULL DEFAULT '',
     lint_report_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending',
@@ -143,6 +156,9 @@ CREATE TABLE IF NOT EXISTS writeback_runs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_writeback_runs_wiki
+ON writeback_runs(wiki_id, created_at DESC);
 
 -- Phase 3 reserved table: sliding-window pre-pass & on-demand AI filing annotations
 CREATE TABLE IF NOT EXISTS filing_annotations (
@@ -158,6 +174,23 @@ CREATE TABLE IF NOT EXISTS filing_annotations (
     echoes_wiki_paths_json TEXT NOT NULL DEFAULT '[]',
     source_mode TEXT NOT NULL DEFAULT 'pre_pass',
     created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_filing_ann_lookup
+ON filing_annotations(wiki_id, filing_path, page_number);
+
+CREATE TABLE IF NOT EXISTS filing_page_scans (
+    wiki_id TEXT NOT NULL,
+    entity_path TEXT NOT NULL DEFAULT '',
+    filing_path TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    source_mode TEXT NOT NULL DEFAULT 'pre_pass',
+    model_label TEXT NOT NULL DEFAULT '',
+    annotation_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok',
+    error_msg TEXT NOT NULL DEFAULT '',
+    scanned_at TEXT NOT NULL,
+    PRIMARY KEY (wiki_id, entity_path, filing_path, page_number)
 );
 """
 
@@ -183,6 +216,39 @@ class DeskStore:
     def _init_db(self) -> None:
         with self._lock, self._conn() as conn:
             conn.executescript(SCHEMA_SQL)
+            existing_wb_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(writeback_runs)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("message_id", "TEXT NOT NULL DEFAULT ''"),
+                ("title", "TEXT NOT NULL DEFAULT ''"),
+                ("draft_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("revert_commit", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in existing_wb_cols:
+                    conn.execute(f"ALTER TABLE writeback_runs ADD COLUMN {col_name} {col_ddl}")
+            existing_fps_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(filing_page_scans)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("status", "TEXT NOT NULL DEFAULT 'ok'"),
+                ("error_msg", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in existing_fps_cols:
+                    conn.execute(f"ALTER TABLE filing_page_scans ADD COLUMN {col_name} {col_ddl}")
+            existing_inbox_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(inbox_documents)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("review_status", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("ingested_wiki_id", "TEXT NOT NULL DEFAULT ''"),
+                ("ingested_run_id", "TEXT NOT NULL DEFAULT ''"),
+                ("ingested_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("ingested_at", "REAL"),
+                ("ingest_meta_json", "TEXT"),
+            ):
+                if col_name not in existing_inbox_cols:
+                    conn.execute(f"ALTER TABLE inbox_documents ADD COLUMN {col_name} {col_ddl}")
             seeded = conn.execute(
                 "SELECT value_json FROM settings_kv WHERE key = 'wikis_seeded'"
             ).fetchone()
@@ -535,6 +601,20 @@ class DeskStore:
                 ),
                 self._normalize_profile_record(
                     {
+                        "id": "builtin-magpie-flash",
+                        "name": "Magpie 极速划线（hy4-flash·免Key）",
+                        "protocol": "openai_compatible",
+                        "template_id": "magpie",
+                        "base_url": "http://127.0.0.1:3425/v1",
+                        "model": "tokenhub/hy4-flash",
+                        "api_key": "",
+                        "requires_api_key": False,
+                        "reasoning_effort": "none",
+                    },
+                    3,
+                ),
+                self._normalize_profile_record(
+                    {
                         "id": "builtin-gemini",
                         "name": "Gemini API 直连",
                         "protocol": "gemini",
@@ -544,7 +624,7 @@ class DeskStore:
                         "api_key": legacy_gem_key,
                         "requires_api_key": True,
                     },
-                    3,
+                    4,
                 ),
             ]
             default_profile_id = "builtin-gemini" if legacy_ai_mode == "gemini_direct" else "builtin-t3"
@@ -554,12 +634,15 @@ class DeskStore:
             default_profile_id = cand_default if cand_default in valid_ids else profiles[0]["id"]
 
         valid_ids = {p["id"] for p in profiles}
-        raw_routes = saved.get("task_routes") if isinstance(saved.get("task_routes"), dict) else {}
+        has_saved_routes = isinstance(saved.get("task_routes"), dict)
+        raw_routes = saved.get("task_routes") if has_saved_routes else {}
         task_routes: dict[str, str | None] = {}
         for slot in LLM_TASK_SLOTS:
             val = raw_routes.get(slot)
             val_str = str(val).strip() if isinstance(val, str) and val.strip() else None
             task_routes[slot] = val_str if (val_str and val_str in valid_ids) else None
+        if not has_saved_routes and "builtin-magpie-flash" in valid_ids:
+            task_routes["annotate"] = "builtin-magpie-flash"
 
         by_id = {p["id"]: p for p in profiles}
         def_prof = by_id[default_profile_id]
@@ -707,6 +790,47 @@ class DeskStore:
         self.set_setting("reader_prefs", merged)
         return merged
 
+    @staticmethod
+    def _sanitize_filing_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
+        base = dict(DEFAULT_FILING_PREFS)
+        if not isinstance(raw, dict):
+            return base
+        mode = str(raw.get("scan_mode") or base["scan_mode"]).strip()
+        base["scan_mode"] = mode if mode in FILING_SCAN_MODES else DEFAULT_FILING_PREFS["scan_mode"]
+        if isinstance(raw.get("auto_prepass"), bool):
+            base["auto_prepass"] = raw["auto_prepass"]
+        if isinstance(raw.get("lookahead_pages"), (int, float)):
+            base["lookahead_pages"] = max(1, min(15, int(raw["lookahead_pages"])))
+        if isinstance(raw.get("include_core_sections"), bool):
+            base["include_core_sections"] = raw["include_core_sections"]
+        if isinstance(raw.get("concurrency"), (int, float)):
+            base["concurrency"] = max(1, min(8, int(raw["concurrency"])))
+        if isinstance(raw.get("max_annotations_per_page"), (int, float)):
+            base["max_annotations_per_page"] = max(1, min(6, int(raw["max_annotations_per_page"])))
+        if isinstance(raw.get("min_page_chars"), (int, float)):
+            base["min_page_chars"] = max(20, min(500, int(raw["min_page_chars"])))
+        raw_cats = raw.get("default_categories")
+        if isinstance(raw_cats, list):
+            cleaned_cats: list[str] = []
+            for item in raw_cats:
+                c = str(item or "").strip()
+                if c in FILING_CATEGORIES and c not in cleaned_cats:
+                    cleaned_cats.append(c)
+            base["default_categories"] = cleaned_cats or list(DEFAULT_FILING_PREFS["default_categories"])
+        return base
+
+    def get_filing_prefs(self) -> dict[str, Any]:
+        saved = self.get_setting("filing_prefs", {})
+        return self._sanitize_filing_prefs(saved if isinstance(saved, dict) else {})
+
+    def save_filing_prefs(self, prefs: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(self.get_filing_prefs())
+        if isinstance(prefs, dict):
+            merged.update(prefs)
+        sanitized = self._sanitize_filing_prefs(merged)
+        self.set_setting("filing_prefs", sanitized)
+        return sanitized
+
     def get_public_settings(self) -> dict[str, Any]:
         ai = self.get_runtime_ai_config()
         prefs = self.get_setting(
@@ -755,6 +879,7 @@ class DeskStore:
             "task_routes": ai["task_routes"],
             "active_qa_profile_needs_key": active_qa_needs_key,
             "reader_prefs": prefs,
+            "filing_prefs": self.get_filing_prefs(),
         }
 
     # ---------- Q&A Threads & Messages ----------
@@ -942,3 +1067,368 @@ class DeskStore:
         with self._lock, self._conn() as conn:
             cur = conn.execute("DELETE FROM qa_threads WHERE id = ?", (tid,))
             return cur.rowcount > 0
+
+    # ---------- Phase 2: Writeback Runs ----------
+
+    @staticmethod
+    def _serialize_writeback_run(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        try:
+            target_paths = json.loads(r.get("target_paths_json") or "[]")
+        except json.JSONDecodeError:
+            target_paths = []
+        try:
+            lint_report = json.loads(r.get("lint_report_json") or "{}")
+        except json.JSONDecodeError:
+            lint_report = {}
+        try:
+            draft = json.loads(r.get("draft_json") or "{}")
+        except json.JSONDecodeError:
+            draft = {}
+        return {
+            "id": r["id"],
+            "wiki_id": r["wiki_id"],
+            "thread_id": r.get("thread_id") or "",
+            "message_id": r.get("message_id") or "",
+            "intent": r.get("intent") or "raw",
+            "title": r.get("title") or "",
+            "commit_before": r.get("commit_before") or "",
+            "commit_after": r.get("commit_after") or "",
+            "revert_commit": r.get("revert_commit") or "",
+            "target_paths": target_paths if isinstance(target_paths, list) else [],
+            "draft": draft if isinstance(draft, dict) else {},
+            "diff_summary": r.get("diff_summary") or "",
+            "lint_report": lint_report if isinstance(lint_report, dict) else {},
+            "status": r.get("status") or "pending",
+            "error": r.get("error"),
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def create_writeback_run(
+        self,
+        *,
+        run_id: str | None = None,
+        wiki_id: str,
+        thread_id: str = "",
+        message_id: str = "",
+        intent: str = "raw",
+        title: str = "",
+        commit_before: str = "",
+        commit_after: str = "",
+        revert_commit: str = "",
+        target_paths: list[str] | None = None,
+        draft: dict[str, Any] | None = None,
+        diff_summary: str = "",
+        lint_report: dict[str, Any] | None = None,
+        status: str = "pending",
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        rid = (run_id or uuid.uuid4().hex[:16]).strip()
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO writeback_runs (
+                    id, wiki_id, thread_id, message_id, intent, title,
+                    commit_before, commit_after, revert_commit,
+                    target_paths_json, draft_json, diff_summary, lint_report_json,
+                    status, error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    wiki_id,
+                    (thread_id or "").strip(),
+                    (message_id or "").strip(),
+                    (intent or "raw").strip(),
+                    (title or "").strip(),
+                    (commit_before or "").strip(),
+                    (commit_after or "").strip(),
+                    (revert_commit or "").strip(),
+                    json.dumps(target_paths or [], ensure_ascii=False),
+                    json.dumps(draft or {}, ensure_ascii=False),
+                    diff_summary or "",
+                    json.dumps(lint_report or {}, ensure_ascii=False),
+                    (status or "pending").strip(),
+                    error,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM writeback_runs WHERE id = ?", (rid,)).fetchone()
+        return self._serialize_writeback_run(row)
+
+    def update_writeback_run(
+        self,
+        run_id: str,
+        *,
+        commit_before: str | None = None,
+        commit_after: str | None = None,
+        revert_commit: str | None = None,
+        target_paths: list[str] | None = None,
+        diff_summary: str | None = None,
+        lint_report: dict[str, Any] | None = None,
+        status: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        updates = ["updated_at = ?"]
+        params: list[Any] = [now]
+        if commit_before is not None:
+            updates.append("commit_before = ?")
+            params.append(commit_before.strip())
+        if commit_after is not None:
+            updates.append("commit_after = ?")
+            params.append(commit_after.strip())
+        if revert_commit is not None:
+            updates.append("revert_commit = ?")
+            params.append(revert_commit.strip())
+        if target_paths is not None:
+            updates.append("target_paths_json = ?")
+            params.append(json.dumps(target_paths, ensure_ascii=False))
+        if diff_summary is not None:
+            updates.append("diff_summary = ?")
+            params.append(diff_summary)
+        if lint_report is not None:
+            updates.append("lint_report_json = ?")
+            params.append(json.dumps(lint_report, ensure_ascii=False))
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status.strip())
+        if error is not None:
+            updates.append("error = ?")
+            params.append(error)
+        params.append(run_id)
+        with self._lock, self._conn() as conn:
+            conn.execute(f"UPDATE writeback_runs SET {', '.join(updates)} WHERE id = ?", params)
+            row = conn.execute("SELECT * FROM writeback_runs WHERE id = ?", (run_id,)).fetchone()
+        return self._serialize_writeback_run(row) if row else None
+
+    def get_writeback_run(self, run_id: str) -> dict[str, Any] | None:
+        rid = (run_id or "").strip()
+        if not rid:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM writeback_runs WHERE id = ?", (rid,)).fetchone()
+        return self._serialize_writeback_run(row) if row else None
+
+    def list_writeback_runs(self, wiki_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        eff_limit = max(1, min(int(limit), 200))
+        with self._lock, self._conn() as conn:
+            if wiki_id and wiki_id.strip():
+                rows = conn.execute(
+                    "SELECT * FROM writeback_runs WHERE wiki_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (wiki_id.strip(), eff_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM writeback_runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (eff_limit,),
+                ).fetchall()
+        return [self._serialize_writeback_run(r) for r in rows]
+
+    # ---------- Phase 3: Filing Annotations & Sliding-Window Scan Ledger ----------
+
+    @staticmethod
+    def _serialize_filing_annotation(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        try:
+            locator = json.loads(r.get("locator_json") or "{}")
+        except json.JSONDecodeError:
+            locator = {}
+        try:
+            echoes = json.loads(r.get("echoes_wiki_paths_json") or "[]")
+        except json.JSONDecodeError:
+            echoes = []
+        return {
+            "id": r["id"],
+            "wiki_id": r["wiki_id"],
+            "entity_path": r.get("entity_path") or "",
+            "filing_path": r["filing_path"],
+            "page_number": int(r["page_number"] or 1),
+            "quote": r.get("quote") or "",
+            "locator": locator if isinstance(locator, dict) else {},
+            "reason": r.get("reason") or "",
+            "category": r.get("category") or "corroborate",
+            "echoes_wiki_paths": echoes if isinstance(echoes, list) else [],
+            "source_mode": r.get("source_mode") or "pre_pass",
+            "created_at": r["created_at"],
+        }
+
+    def list_filing_annotations(
+        self,
+        *,
+        wiki_id: str,
+        filing_path: str,
+        entity_path: str | None = None,
+        page_number: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["wiki_id = ?", "filing_path = ?"]
+        params: list[Any] = [wiki_id.strip(), filing_path.strip()]
+        if entity_path is not None and entity_path.strip():
+            clauses.append("entity_path = ?")
+            params.append(entity_path.strip())
+        if page_number is not None:
+            clauses.append("page_number = ?")
+            params.append(int(page_number))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM filing_annotations WHERE {' AND '.join(clauses)} ORDER BY page_number ASC, created_at ASC, rowid ASC",
+                params,
+            ).fetchall()
+        return [self._serialize_filing_annotation(r) for r in rows]
+
+    def replace_page_filing_annotations(
+        self,
+        *,
+        wiki_id: str,
+        entity_path: str,
+        filing_path: str,
+        page_number: int,
+        annotations: list[dict[str, Any]],
+        source_mode: str,
+    ) -> list[dict[str, Any]]:
+        wid = wiki_id.strip()
+        ep = (entity_path or "").strip()
+        fp = filing_path.strip()
+        pg = int(page_number)
+        now = utc_now_iso()
+        inserted_ids: list[str] = []
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "DELETE FROM filing_annotations WHERE wiki_id = ? AND entity_path = ? AND filing_path = ? AND page_number = ?",
+                (wid, ep, fp, pg),
+            )
+            for item in annotations:
+                aid = str(item.get("id") or uuid.uuid4().hex[:16]).strip()
+                inserted_ids.append(aid)
+                conn.execute(
+                    """
+                    INSERT INTO filing_annotations (
+                        id, wiki_id, entity_path, filing_path, page_number,
+                        quote, locator_json, reason, category, echoes_wiki_paths_json,
+                        source_mode, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        aid,
+                        wid,
+                        ep,
+                        fp,
+                        pg,
+                        str(item.get("quote") or "").strip(),
+                        json.dumps(item.get("locator") or {}, ensure_ascii=False),
+                        str(item.get("reason") or "").strip(),
+                        str(item.get("category") or "corroborate").strip(),
+                        json.dumps(item.get("echoes_wiki_paths") or [], ensure_ascii=False),
+                        str(item.get("source_mode") or source_mode).strip(),
+                        now,
+                    ),
+                )
+            if not inserted_ids:
+                return []
+            placeholders = ",".join("?" for _ in inserted_ids)
+            rows = conn.execute(
+                f"SELECT * FROM filing_annotations WHERE id IN ({placeholders}) ORDER BY rowid ASC",
+                inserted_ids,
+            ).fetchall()
+        return [self._serialize_filing_annotation(r) for r in rows]
+
+    def delete_filing_annotation(self, ann_id: str) -> bool:
+        aid = (ann_id or "").strip()
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("DELETE FROM filing_annotations WHERE id = ?", (aid,))
+            return cur.rowcount > 0
+
+    def get_scanned_filing_pages(
+        self,
+        *,
+        wiki_id: str,
+        entity_path: str,
+        filing_path: str,
+    ) -> list[int]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT page_number FROM filing_page_scans
+                WHERE wiki_id = ? AND entity_path = ? AND filing_path = ? AND status != 'error'
+                ORDER BY page_number ASC
+                """,
+                (wiki_id.strip(), (entity_path or "").strip(), filing_path.strip()),
+            ).fetchall()
+        return [int(r["page_number"]) for r in rows]
+
+    def list_filing_page_scans(
+        self,
+        *,
+        wiki_id: str,
+        entity_path: str,
+        filing_path: str,
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT page_number, source_mode, model_label, annotation_count, status, error_msg, scanned_at
+                FROM filing_page_scans
+                WHERE wiki_id = ? AND entity_path = ? AND filing_path = ?
+                ORDER BY page_number ASC
+                """,
+                (wiki_id.strip(), (entity_path or "").strip(), filing_path.strip()),
+            ).fetchall()
+        return [
+            {
+                "page_number": int(r["page_number"]),
+                "source_mode": r["source_mode"] or "pre_pass",
+                "model_label": r["model_label"] or "",
+                "annotation_count": int(r["annotation_count"] or 0),
+                "status": r["status"] or ("ok" if int(r["annotation_count"] or 0) > 0 else "empty"),
+                "error_msg": r["error_msg"] or "",
+                "scanned_at": r["scanned_at"] or "",
+            }
+            for r in rows
+        ]
+
+    def record_filing_page_scan(
+        self,
+        *,
+        wiki_id: str,
+        entity_path: str,
+        filing_path: str,
+        page_number: int,
+        source_mode: str,
+        model_label: str = "",
+        annotation_count: int = 0,
+        status: str | None = None,
+        error_msg: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        eff_status = (status or ("ok" if int(annotation_count) > 0 else "empty")).strip()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO filing_page_scans (
+                    wiki_id, entity_path, filing_path, page_number,
+                    source_mode, model_label, annotation_count, status, error_msg, scanned_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(wiki_id, entity_path, filing_path, page_number) DO UPDATE SET
+                    source_mode = excluded.source_mode,
+                    model_label = excluded.model_label,
+                    annotation_count = excluded.annotation_count,
+                    status = excluded.status,
+                    error_msg = excluded.error_msg,
+                    scanned_at = excluded.scanned_at
+                """,
+                (
+                    wiki_id.strip(),
+                    (entity_path or "").strip(),
+                    filing_path.strip(),
+                    int(page_number),
+                    (source_mode or "pre_pass").strip(),
+                    (model_label or "").strip(),
+                    int(annotation_count),
+                    eff_status,
+                    (error_msg or "")[:500],
+                    now,
+                ),
+            )

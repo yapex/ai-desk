@@ -15,6 +15,7 @@ import httpx
 from .config import LLM_REASONING_EFFORTS, Settings, filter_supported_options
 from .gemini_dock_bridge import (
     DEFAULT_GEMINI_DOCK_MODEL,
+    ask_via_gemini_dock,
     check_gemini_dock_health,
     detect_gemini_dock_model,
 )
@@ -716,3 +717,133 @@ async def list_remote_models(
         return out
 
     raise LLMAPIError(400, f"不支持的协议：{protocol}")
+
+
+async def complete_llm_prompt(
+    cfg: Settings,
+    profile: dict[str, Any],
+    *,
+    system_instruction: str,
+    prompt: str,
+    title: str = "wiki-desk",
+    model_override: str | None = None,
+    temperature: float = 0.2,
+    max_tokens: int = 4096,
+    transport: httpx.AsyncBaseTransport | None = None,
+    t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+) -> str:
+    """Invoke any configured LLM backend (t3 / gemini_dock / streaming HTTP) and return the full reply text."""
+    protocol = (profile.get("protocol") or "t3").strip()
+    eff_model = (model_override or profile.get("model") or "").strip()
+
+    if protocol == "t3":
+        provider = (profile.get("provider") or cfg.t3_provider).strip()
+        model = eff_model or cfg.t3_model
+        options = filter_supported_options(
+            cfg.t3_model_catalog,
+            provider,
+            model,
+            profile.get("t3_options") if isinstance(profile.get("t3_options"), dict) else {},
+        )
+        full_prompt = f"{system_instruction}\n\n{prompt}" if system_instruction.strip() else prompt
+        if t3_ask_fn is not None:
+            res = await t3_ask_fn(
+                settings=cfg,
+                prompt=full_prompt,
+                title=title,
+                existing_thread_id=None,
+                provider=provider,
+                model=model,
+                options=options,
+            )
+        else:
+            res = await ask_via_t3(
+                cfg,
+                prompt=full_prompt,
+                title=title,
+                existing_thread_id=None,
+                provider=provider,
+                model=model,
+                options=options,
+            )
+        reply = str(res.get("reply") or "").strip()
+        if not reply:
+            raise T3BridgeError("T3 未返回内容")
+        return reply
+
+    if protocol == "gemini_dock":
+        dock_url = (profile.get("base_url") or "").strip() or None
+        if gemini_dock_ask_fn is not None:
+            res = await gemini_dock_ask_fn(
+                settings=cfg,
+                system_instruction=system_instruction,
+                prompt=prompt,
+                title=title,
+                history=[],
+                model=eff_model or DEFAULT_GEMINI_DOCK_MODEL,
+                base_url=dock_url,
+            )
+        else:
+            res = await ask_via_gemini_dock(
+                cfg,
+                system_instruction=system_instruction,
+                prompt=prompt,
+                title=title,
+                history=[],
+                model=eff_model or DEFAULT_GEMINI_DOCK_MODEL,
+                base_url=dock_url,
+                transport=transport,
+            )
+        reply = str(res.get("reply") or "").strip()
+        if not reply:
+            raise LLMAPIError(502, "GeminiDock 未返回正文内容")
+        return reply
+
+    parts: list[str] = []
+    async for delta in stream_llm_reply(
+        profile=profile,
+        system_instruction=system_instruction,
+        history=[{"role": "user", "content": prompt}],
+        model_override=eff_model or None,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=120.0,
+        transport=transport,
+    ):
+        parts.append(delta)
+    reply = "".join(parts).strip()
+    if not reply:
+        raise LLMAPIError(502, "模型未返回正文内容")
+    return reply
+
+
+def extract_json_from_llm(raw_text: str) -> Any:
+    """Strip optional markdown code fences and parse the first balanced JSON object/array."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("LLM 返回为空")
+
+    # Strip ```json ... ``` or ``` ... ``` fences if present
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch in ("{", "["):
+            try:
+                obj, _ = decoder.raw_decode(text[idx:])
+                return obj
+            except json.JSONDecodeError:
+                continue
+    raise ValueError(f"无法从模型输出中解析有效 JSON：{text[:180]}")

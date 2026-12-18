@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  FileSpreadsheet,
   KeyRound,
   Loader2,
   Plus,
@@ -14,8 +15,12 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
+import { CURRENT_APP_BUILD, checkForAppUpdate } from '../utils/pwaUpdate'
 import type {
   AppConfig,
+  FilingAnnotationCategory,
+  FilingPrefs,
+  FilingScanMode,
   LLMProtocol,
   LLMProviderTemplate,
   LLMReasoningEffort,
@@ -35,7 +40,7 @@ import {
 interface SettingsModalProps {
   config: AppConfig
   wikis: WikiProfile[]
-  initialTab?: 'backends' | 'routing' | 'wikis'
+  initialTab?: 'backends' | 'routing' | 'filings' | 'wikis'
   onClose: () => void
   onUpdated: (cfg: AppConfig) => void
   onWikisUpdated: () => Promise<void>
@@ -73,14 +78,54 @@ const TASK_ROUTE_META: { slot: LLMTaskSlot; title: string; desc: string }[] = [
   },
   {
     slot: 'writeback',
-    title: '合规写回与挖掘整理 (Phase 2 预留)',
-    desc: '后续按库 SCHEMA / wiki.py 执行自动落盘与 Diff 审查的后端',
+    title: '合规写回与挖掘整理 (Phase 2)',
+    desc: '按库 SCHEMA / wiki.py 执行自动落盘、Lint 体检与 Diff 审查的后端',
   },
   {
     slot: 'annotate',
-    title: '原始财报 PDF 辅助划线 (Phase 3 预留)',
-    desc: '后续滑动窗口预标财报 PDF 与 Wiki 联动对照卡片的后端',
+    title: '原始财报 PDF 辅助划线 (Phase 3)',
+    desc: '滑动窗口预标与全篇扫描财报 PDF 对照卡片的后端',
   },
+]
+
+const DEFAULT_FILING_PREFS_LOCAL: FilingPrefs = {
+  scan_mode: 'sliding_window',
+  auto_prepass: true,
+  lookahead_pages: 5,
+  include_core_sections: true,
+  concurrency: 4,
+  max_annotations_per_page: 4,
+  min_page_chars: 60,
+  default_categories: ['corroborate', 'falsify', 'drift', 'risk'],
+}
+
+const FILING_SCAN_MODE_OPTIONS: {
+  id: FilingScanMode
+  title: string
+  desc: string
+}[] = [
+  {
+    id: 'sliding_window',
+    title: '滑动窗口提前预标（推荐日常精读）',
+    desc: '打开与翻页时自动从当前页向后提前划线 N 页（默认 5 页），翻到即亮',
+  },
+  {
+    id: 'full_doc_on_open',
+    title: '打开即全篇扫描（测试验收 / 深度研读）',
+    desc: '打开未完备财报后自动并发扫描全篇所有页码，生成完整覆盖热力图',
+  },
+  {
+    id: 'manual',
+    title: '仅手动划线',
+    desc: '不自动预标，仅响应「划本页」或「全篇划线」主动触发',
+  },
+]
+
+const FILING_CATEGORY_OPTIONS: { id: FilingAnnotationCategory; label: string }[] = [
+  { id: 'corroborate', label: '印证' },
+  { id: 'falsify', label: '证伪' },
+  { id: 'drift', label: '口径漂移' },
+  { id: 'risk', label: '风险提示' },
 ]
 
 export function SettingsModal({
@@ -92,12 +137,16 @@ export function SettingsModal({
   onWikisUpdated,
 }: SettingsModalProps) {
   const [initialPartition] = useState(() => partitionSettingsProfiles(config))
-  const [tab, setTab] = useState<'backends' | 'routing' | 'wikis'>(initialTab)
+  const [tab, setTab] = useState<'backends' | 'routing' | 'filings' | 'wikis'>(initialTab)
   const [profiles, setProfiles] = useState<DraftProfile[]>(() => initialPartition.profiles)
   const [defaultProfileId, setDefaultProfileId] = useState<string>(config.default_profile_id)
   const [taskRoutes, setTaskRoutes] = useState<LLMTaskRoutes>(() =>
     sanitizeTaskRoutes(config.task_routes, initialPartition.profiles)
   )
+  const [filingPrefs, setFilingPrefs] = useState<FilingPrefs>(() => ({
+    ...DEFAULT_FILING_PREFS_LOCAL,
+    ...(config.filing_prefs || {}),
+  }))
   const [selectedId, setSelectedId] = useState<string>(
     config.default_profile_id || initialPartition.profiles[0]?.id || ''
   )
@@ -122,6 +171,7 @@ export function SettingsModal({
   const [newWikiEntry, setNewWikiEntry] = useState('index.md')
   const [newWikiSchema, setNewWikiSchema] = useState('SCHEMA.md')
   const [wikiSaving, setWikiSaving] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   useEffect(() => {
     if (!profiles.some((p) => p.id === selectedId) && profiles[0]) {
@@ -174,9 +224,12 @@ export function SettingsModal({
         defaultProfileId,
         taskRoutes,
       })
-      const updated = await api.updateSettings(payload)
+      const updated = await api.updateSettings({
+        ...payload,
+        filing_prefs: filingPrefs,
+      })
       onUpdated(updated)
-      setMessage({ text: '后端配置已保存并跨端同步' })
+      setMessage({ text: '工作台配置已保存并跨端同步' })
     } catch (err) {
       setMessage({ text: err instanceof Error ? err.message : '保存失败', isError: true })
     } finally {
@@ -292,11 +345,12 @@ export function SettingsModal({
             <Cpu className="h-4 w-4 text-amber-500" />
             <span>工作台设置</span>
           </div>
-          <div className="flex items-center gap-1 rounded-xl p-1 text-xs" style={{ backgroundColor: 'rgba(128,128,128,0.1)' }}>
+          <div className="flex flex-wrap items-center gap-1 rounded-xl p-1 text-xs" style={{ backgroundColor: 'rgba(128,128,128,0.1)' }}>
             {(
               [
                 ['backends', '模型后端', Cpu],
                 ['routing', '场景路由', Route],
+                ['filings', '财报划线', FileSpreadsheet],
                 ['wikis', 'Wiki 挂载', Database],
               ] as const
             ).map(([id, label, Icon]) => (
@@ -647,6 +701,241 @@ export function SettingsModal({
             </div>
           )}
 
+          {tab === 'filings' && (
+            <div className="space-y-4">
+              {/* Scan Strategy */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold">财报预标策略</div>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  {FILING_SCAN_MODE_OPTIONS.map((opt) => {
+                    const active = filingPrefs.scan_mode === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          setFilingPrefs((p) => ({
+                            ...p,
+                            scan_mode: opt.id,
+                            auto_prepass: opt.id !== 'manual',
+                          }))
+                        }
+                        className="rounded-xl border p-3 text-left transition-colors"
+                        style={
+                          active
+                            ? {
+                                backgroundColor: 'var(--wd-accent-soft)',
+                                borderColor: 'var(--wd-accent)',
+                                color: 'var(--wd-accent)',
+                              }
+                            : {
+                                backgroundColor: 'var(--wd-surface-soft)',
+                                borderColor: 'var(--wd-border)',
+                              }
+                        }
+                      >
+                        <div className="text-xs font-bold">{opt.title}</div>
+                        <div className="mt-1 text-[11px] opacity-75 leading-relaxed">{opt.desc}</div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Lookahead & Concurrency */}
+              <div
+                className="grid gap-4 rounded-xl border p-4 sm:grid-cols-2"
+                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold">向后提前划线页数（提前量）</span>
+                    <span className="font-mono font-bold" style={{ color: 'var(--wd-accent)' }}>
+                      +{filingPrefs.lookahead_pages} 页（共 {filingPrefs.lookahead_pages + 1} 页窗口）
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={15}
+                    value={filingPrefs.lookahead_pages}
+                    onChange={(e) =>
+                      setFilingPrefs((p) => ({ ...p, lookahead_pages: Number(e.target.value) }))
+                    }
+                    className="w-full accent-amber-600"
+                  />
+                  <div className="text-[11px] opacity-60">
+                    翻到第 P 页时，优先处理第 P 页并自动向后提前划线 P+1 … P+{filingPrefs.lookahead_pages}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold">并发扫描数（1–8 页/批）</span>
+                    <span className="font-mono font-bold" style={{ color: 'var(--wd-accent)' }}>
+                      {filingPrefs.concurrency} 并发
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={8}
+                    value={filingPrefs.concurrency}
+                    onChange={(e) =>
+                      setFilingPrefs((p) => ({ ...p, concurrency: Number(e.target.value) }))
+                    }
+                    className="w-full accent-amber-600"
+                  />
+                  <div className="text-[11px] opacity-60">
+                    全篇扫描推荐 4–6 并发；若第三方 API 限流可下调至 2
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-xs font-semibold">单页最多划线数量（1–6 条）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={6}
+                    value={filingPrefs.max_annotations_per_page}
+                    onChange={(e) =>
+                      setFilingPrefs((p) => ({
+                        ...p,
+                        max_annotations_per_page: Math.max(1, Math.min(6, Number(e.target.value) || 4)),
+                      }))
+                    }
+                    className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-xs font-semibold">空白/封面页跳过阈值（最小字符数）</span>
+                  <input
+                    type="number"
+                    min={20}
+                    max={500}
+                    step={10}
+                    value={filingPrefs.min_page_chars}
+                    onChange={(e) =>
+                      setFilingPrefs((p) => ({
+                        ...p,
+                        min_page_chars: Math.max(20, Math.min(500, Number(e.target.value) || 60)),
+                      }))
+                    }
+                    className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                  />
+                </div>
+              </div>
+
+              {/* Core sections & categories */}
+              <div
+                className="rounded-xl border p-4 space-y-3"
+                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+              >
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={filingPrefs.include_core_sections}
+                    onChange={(e) =>
+                      setFilingPrefs((p) => ({ ...p, include_core_sections: e.target.checked }))
+                    }
+                    className="accent-amber-600"
+                  />
+                  <span>完成当前页 + 向后提前量后，顺带优先预标「核心财报章节」（财务摘要 / MD&A / 现金流）</span>
+                </label>
+
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold">默认启用划线维度（至少保留 1 项）</div>
+                  <div className="flex flex-wrap gap-2">
+                    {FILING_CATEGORY_OPTIONS.map((c) => {
+                      const checked = filingPrefs.default_categories.includes(c.id)
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() =>
+                            setFilingPrefs((p) => {
+                              const exists = p.default_categories.includes(c.id)
+                              if (exists && p.default_categories.length <= 1) return p
+                              const next = exists
+                                ? p.default_categories.filter((x) => x !== c.id)
+                                : [...p.default_categories, c.id]
+                              return { ...p, default_categories: next }
+                            })
+                          }
+                          className="rounded-lg border px-3 py-1 text-xs font-medium"
+                          style={
+                            checked
+                              ? {
+                                  backgroundColor: 'var(--wd-accent-soft)',
+                                  borderColor: 'var(--wd-accent)',
+                                  color: 'var(--wd-accent)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--wd-surface)',
+                                  borderColor: 'var(--wd-border)',
+                                  opacity: 0.65,
+                                }
+                          }
+                        >
+                          {checked ? '✓ ' : ''}
+                          {c.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Dedicated Annotate Backend Route */}
+              {(() => {
+                const effRouteId = taskRoutes.annotate || defaultProfileId
+                const effProf = profiles.find((p) => p.id === effRouteId)
+                const isSlowAgent = effProf?.protocol === 't3' || effProf?.protocol === 'gemini_dock'
+                return (
+                  <div
+                    className="rounded-xl border p-4 space-y-2"
+                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                  >
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <div className="text-xs font-bold">财报批注专用模型路由</div>
+                        <div className="text-[11px] opacity-65 mt-0.5">
+                          同步「场景路由」中的原始财报划线模型，推荐极速直连模型
+                        </div>
+                      </div>
+                      <select
+                        value={taskRoutes.annotate || ''}
+                        onChange={(e) =>
+                          setTaskRoutes((prev) => ({
+                            ...prev,
+                            annotate: e.target.value || null,
+                          }))
+                        }
+                        className="rounded-lg border px-2.5 py-1.5 text-xs outline-none"
+                        style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                      >
+                        <option value="">跟随默认后端</option>
+                        {profiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({p.model || p.protocol})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {isSlowAgent && (
+                      <div className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2 text-[11px] text-amber-800">
+                        当前划线后端（{effProf?.name}）为慢速 Agent 会话模式，整本财报逐页扫描耗时会明显拉长；建议改选「Magpie 极速划线（hy4-flash·免Key）」或 Flash 类直连 API。
+                      </div>
+                    )}
+                  </div>
+                )
+              })()}
+            </div>
+          )}
+
           {tab === 'wikis' && (
             <div className="space-y-5">
               <div className="space-y-2">
@@ -737,10 +1026,34 @@ export function SettingsModal({
 
         {/* Footer */}
         <div
-          className="flex items-center justify-between border-t px-5 py-3"
+          className="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3"
           style={{ borderColor: 'var(--wd-border)' }}
         >
-          <div className="text-xs">
+          <div className="flex items-center gap-2.5 text-xs">
+            <span className="font-mono text-[11px] opacity-50">Build {CURRENT_APP_BUILD}</span>
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={async () => {
+                setCheckingUpdate(true)
+                try {
+                  const res = await checkForAppUpdate({
+                    force: true,
+                    autoReload: true,
+                    onStatus: (m) => m && setMessage({ text: m }),
+                  })
+                  if (!res.hasUpdate) {
+                    setMessage({ text: '当前已是最新版本' })
+                  }
+                } finally {
+                  setCheckingUpdate(false)
+                }
+              }}
+              className="rounded-md border px-2 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-50"
+              style={{ borderColor: 'var(--wd-border)' }}
+            >
+              {checkingUpdate ? '检查中...' : '检查更新'}
+            </button>
             {message && (
               <span className={message.isError ? 'text-red-500' : 'text-emerald-600'}>
                 {message.text}
@@ -764,7 +1077,7 @@ export function SettingsModal({
                 className="rounded-lg px-4 py-1.5 text-xs font-semibold text-white"
                 style={{ backgroundColor: 'var(--wd-accent)' }}
               >
-                {saving ? '保存中...' : '保存后端设置'}
+                {saving ? '保存中...' : '保存工作台设置'}
               </button>
             )}
           </div>

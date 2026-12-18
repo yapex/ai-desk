@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from wiki_desk.config import Settings
 from wiki_desk.llm import _build_client_kwargs, is_loopback_url
 from wiki_desk.server import create_app
+from wiki_desk import t3_bridge
 
 
 def _parse_sse(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
@@ -186,3 +187,107 @@ def test_t3_and_gemini_dock_qa_routing(tmp_path: Path, monkeypatch) -> None:
     evs_gd = _parse_sse(r_gd.text)
     done_gd = next(p for n, p in evs_gd if n == "done")
     assert done_gd["message"]["content"] == "来自 GeminiDock 的回复"
+
+
+def test_settings_creates_env_t3_project_dir(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "state"
+    custom_room = data_dir / "t3-desk-room"
+    monkeypatch.setenv("WIKI_DESK_T3_PROJECT", str(custom_room))
+
+    cfg = Settings(data_dir=data_dir)
+    assert Path(cfg.t3_project) == custom_room.resolve()
+    assert Path(cfg.t3_project).is_dir() is True
+
+
+def test_list_models_returns_http_error_on_llm_api_error(tmp_path: Path, monkeypatch) -> None:
+    data_dir = tmp_path / "state"
+    monkeypatch.setenv("WIKI_DESK_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("WIKI_DESK_WIKIS_JSON", "[]")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(401, json={"error": {"message": "bad key"}})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    app = create_app(Settings(data_dir=data_dir), llm_transport=transport)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    resp = client.post(
+        "/api/llm/models",
+        json={
+            "protocol": "openai_compatible",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "api_key": "bad",
+        },
+    )
+    assert resp.status_code == 401
+
+
+async def test_ask_via_t3_auto_registers_missing_project(tmp_path: Path, monkeypatch) -> None:
+    room = tmp_path / "state" / "t3-desk-room"
+    cfg = Settings(data_dir=tmp_path / "state", t3_project=str(room))
+    calls: list[list[str]] = []
+
+    async def fake_run_t3(t3_bin: str, args: list[str], *, stdin_text: str | None = None, timeout: float = 120.0):
+        calls.append(list(args))
+        if args[:2] == ["thread", "start"] and len(calls) == 1:
+            return (
+                1,
+                "",
+                f"No T3 Code project matches '{room.resolve()}'. Pass a project id or a path inside a project.",
+            )
+        if args[:2] == ["project", "add"]:
+            return (0, f"Added project p_1 (Wiki Desk 伴读) at {room.resolve()}.", "")
+        if args[:2] == ["thread", "start"]:
+            return (0, json.dumps({"threadId": "thr_auto_1", "link": "t3://thr_auto_1", "reply": "已回答"}), "")
+        raise AssertionError(f"Unexpected t3 call: {args}")
+
+    monkeypatch.setattr(t3_bridge, "_run_t3", fake_run_t3)
+    res = await t3_bridge.ask_via_t3(cfg, prompt="你好", title="测试自动注册")
+    assert res["ok"] is True
+    assert res["thread_id"] == "thr_auto_1"
+    assert res["reply"] == "已回答"
+    assert [c[:2] for c in calls] == [["thread", "start"], ["project", "add"], ["thread", "start"]]
+    assert str(room.resolve()) in calls[1]
+
+
+async def test_ask_via_t3_tolerates_project_already_exists_race(tmp_path: Path, monkeypatch) -> None:
+    room = tmp_path / "state" / "t3-desk-room"
+    cfg = Settings(data_dir=tmp_path / "state", t3_project=str(room))
+    calls: list[list[str]] = []
+
+    async def fake_run_t3(t3_bin: str, args: list[str], *, stdin_text: str | None = None, timeout: float = 120.0):
+        calls.append(list(args))
+        if args[:2] == ["thread", "start"] and len(calls) == 1:
+            return (1, "", f"No T3 Code project matches '{room.resolve()}'.")
+        if args[:2] == ["project", "add"]:
+            return (1, "", f"ProjectAlreadyExistsError: An active project already exists for '{room.resolve()}'.")
+        if args[:2] == ["thread", "start"]:
+            return (0, json.dumps({"threadId": "thr_auto_2", "reply": "ok"}), "")
+        raise AssertionError(f"Unexpected t3 call: {args}")
+
+    monkeypatch.setattr(t3_bridge, "_run_t3", fake_run_t3)
+    res = await t3_bridge.ask_via_t3(cfg, prompt="你好", title="并发测试")
+    assert res["thread_id"] == "thr_auto_2"
+    assert res["reply"] == "ok"
+
+
+async def test_ask_via_t3_raises_when_project_add_fails(tmp_path: Path, monkeypatch) -> None:
+    room = tmp_path / "state" / "t3-desk-room"
+    cfg = Settings(data_dir=tmp_path / "state", t3_project=str(room))
+
+    async def fake_run_t3(t3_bin: str, args: list[str], *, stdin_text: str | None = None, timeout: float = 120.0):
+        if args[:2] == ["thread", "start"]:
+            return (1, "", f"No T3 Code project matches '{room.resolve()}'.")
+        if args[:2] == ["project", "add"]:
+            return (1, "", "T3 server not reachable")
+        raise AssertionError(f"Unexpected t3 call: {args}")
+
+    monkeypatch.setattr(t3_bridge, "_run_t3", fake_run_t3)
+    try:
+        await t3_bridge.ask_via_t3(cfg, prompt="你好", title="失败测试")
+        raise AssertionError("Expected T3BridgeError")
+    except t3_bridge.T3BridgeError as exc:
+        assert "T3 server not reachable" in str(exc)
+

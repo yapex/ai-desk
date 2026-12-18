@@ -51,6 +51,19 @@ export interface LLMTaskRoutes {
   annotate: string | null
 }
 
+export type FilingScanMode = 'sliding_window' | 'full_doc_on_open' | 'manual'
+
+export interface FilingPrefs {
+  scan_mode: FilingScanMode
+  auto_prepass: boolean
+  lookahead_pages: number
+  include_core_sections: boolean
+  concurrency: number
+  max_annotations_per_page: number
+  min_page_chars: number
+  default_categories: FilingAnnotationCategory[]
+}
+
 export interface ReaderPrefs {
   theme: ReaderTheme
   font_size: number
@@ -92,6 +105,7 @@ export interface AppConfig {
   task_routes: LLMTaskRoutes
   active_qa_profile_needs_key: boolean
   reader_prefs: ReaderPrefs
+  filing_prefs: FilingPrefs
   llm_provider_templates: LLMProviderTemplate[]
   gemini_model_options: { id: string; label: string }[]
   t3_model_catalog: T3ProviderCatalog[]
@@ -246,7 +260,7 @@ export interface QAMessage {
 
 export interface QAThread {
   id: string
-  scope_type: 'wiki' | 'inbox'
+  scope_type: 'wiki' | 'inbox' | 'filing'
   scope_id: string
   page_path: string
   title: string
@@ -257,6 +271,15 @@ export interface QAThread {
   updated_at: string
   message_count?: number
   messages?: QAMessage[]
+}
+
+export type InboxReviewStatus = 'pending' | 'ingested' | 'rejected'
+
+export interface InboxStatusCounts {
+  all: number
+  pending: number
+  ingested: number
+  rejected: number
 }
 
 export interface InboxDoc {
@@ -275,8 +298,216 @@ export interface InboxDoc {
   last_opened_at: number
   last_asked_at: number | null
   last_interacted_at: number
+  review_status: InboxReviewStatus
+  ingested_wiki_id: string
+  ingested_run_id: string
+  ingested_paths: string[]
+  ingested_at: number | null
+  ingest_meta?: Record<string, unknown> | null
   url_path: string
   raw_url: string
   markdown_content?: string | null
   context_text?: string
+}
+
+export type WritebackIntent = 'raw' | 'update_live' | 'new_topic'
+
+export interface WritebackDraft {
+  title: string
+  intent: WritebackIntent
+  page_type: string
+  category: string
+  company: string
+  target_name: string
+  tags: string[]
+  sources: string[]
+  summary: string
+  markdown: string
+  preview_rel_path: string
+}
+
+export interface WritebackDraftResponse {
+  adapter: string
+  model_label: string
+  draft: WritebackDraft
+  warnings: string[]
+}
+
+export interface WritebackLintDelta {
+  key: string
+  label: string
+  redline: boolean
+  before: number
+  after: number
+  delta: number
+  status: 'ok' | 'improved' | 'regressed'
+}
+
+export interface WritebackLintReport {
+  engine: string
+  total_pages_before: number
+  total_pages_after: number
+  deltas: WritebackLintDelta[]
+  regressed: boolean
+  regressions: WritebackLintDelta[]
+  details_after: Record<string, unknown>
+  after_revert?: Record<string, unknown>
+}
+
+export interface WritebackRun {
+  id: string
+  wiki_id: string
+  thread_id: string
+  message_id: string
+  intent: WritebackIntent | string
+  title: string
+  commit_before: string
+  commit_after: string
+  revert_commit: string
+  target_paths: string[]
+  draft: Partial<WritebackDraft>
+  diff_summary: string
+  lint_report: Partial<WritebackLintReport>
+  status: 'pending' | 'running' | 'committed' | 'reverted' | 'failed' | 'no_changes'
+  error: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type FilingMaterialKind = 'pdf' | 'transcript' | 'report'
+
+export interface FilingMaterialItem {
+  rel_path: string
+  name: string
+  title: string
+  code: string
+  kind: FilingMaterialKind
+  ext: string
+  size_bytes: number
+  mtime: number
+}
+
+export interface PageMaterialsResponse {
+  entity_path: string
+  entity_title: string
+  matched_codes: string[]
+  materials: FilingMaterialItem[]
+}
+
+export interface FilingCatalogCompany {
+  code: string
+  label: string
+  pdf_count: number
+  transcript_count: number
+  report_count: number
+  files: FilingMaterialItem[]
+}
+
+export interface FilingTocItem {
+  level: number
+  title: string
+  page: number
+}
+
+export interface FilingCoreSection {
+  id: string
+  label: string
+  title: string
+  page: number
+}
+
+export interface FilingMetaResponse {
+  path: string
+  kind: FilingMaterialKind
+  matched_entity_path?: string
+  matched_entity_title?: string
+  page_count: number
+  toc: FilingTocItem[]
+  core_sections: FilingCoreSection[]
+  recommended_prepass_pages: number[]
+}
+
+export type FilingAnnotationCategory = 'corroborate' | 'falsify' | 'drift' | 'risk'
+
+export interface FilingHighlightRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface FilingAnnotation {
+  id: string
+  wiki_id: string
+  entity_path: string
+  filing_path: string
+  page_number: number
+  quote: string
+  locator: {
+    matched?: boolean
+    rects?: FilingHighlightRect[]
+  }
+  reason: string
+  category: FilingAnnotationCategory
+  echoes_wiki_paths: string[]
+  source_mode: 'pre_pass' | 'on_demand' | 'full_scan'
+  created_at: string
+}
+
+export interface FilingPageScanRecord {
+  page_number: number
+  source_mode: string
+  model_label: string
+  annotation_count: number
+  status: 'ok' | 'empty' | 'error'
+  error_msg: string
+  scanned_at: string
+}
+
+export interface FilingScanSummary {
+  total_pages: number
+  ok_pages: number
+  empty_pages: number
+  error_pages: number
+  pending_pages: number
+  annotation_count: number
+  coverage_pct: number
+}
+
+export interface FilingScanJob {
+  wiki_id: string
+  entity_path: string
+  filing_path: string
+  total_pages: number
+  target_pages: number
+  completed_pages: number
+  failed_pages: number
+  annotations_added: number
+  running: boolean
+  cancelled: boolean
+  force: boolean
+  retry_failed_only: boolean
+  concurrency: number
+  last_error: string
+  started_at: string
+  finished_at: string | null
+}
+
+export interface FilingAnnotationsResponse {
+  resolved_entity_path?: string
+  total_pages?: number
+  annotations: FilingAnnotation[]
+  scanned_pages: number[]
+  page_scans?: FilingPageScanRecord[]
+  inflight_pages: number[]
+  summary?: FilingScanSummary
+  job?: FilingScanJob | null
+  active_model_label?: string
+  active_protocol?: string
+}
+
+export interface FilingPrepassResponse {
+  queued_pages: number[]
+  inflight_pages: number[]
+  scanned_pages: number[]
 }

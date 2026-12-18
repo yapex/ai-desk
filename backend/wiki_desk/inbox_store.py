@@ -20,6 +20,7 @@ from .config import Settings
 from .inbox_renderer import detect_format, extract_text_from_html, infer_title_from_html, render_markdown_text
 
 DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,47}$")
+VALID_REVIEW_STATUSES = frozenset({"pending", "ingested", "rejected"})
 ALLOWED_ASSET_EXTS = frozenset(
     {
         ".png",
@@ -121,10 +122,29 @@ class InboxStore:
                     last_opened_at REAL NOT NULL,
                     last_asked_at REAL,
                     backend TEXT NOT NULL DEFAULT 't3',
-                    backend_meta TEXT
+                    backend_meta TEXT,
+                    review_status TEXT NOT NULL DEFAULT 'pending',
+                    ingested_wiki_id TEXT NOT NULL DEFAULT '',
+                    ingested_run_id TEXT NOT NULL DEFAULT '',
+                    ingested_paths_json TEXT NOT NULL DEFAULT '[]',
+                    ingested_at REAL,
+                    ingest_meta_json TEXT
                 );
                 """
             )
+            existing_cols = {
+                str(r["name"]) for r in con.execute("PRAGMA table_info(inbox_documents)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("review_status", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("ingested_wiki_id", "TEXT NOT NULL DEFAULT ''"),
+                ("ingested_run_id", "TEXT NOT NULL DEFAULT ''"),
+                ("ingested_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("ingested_at", "REAL"),
+                ("ingest_meta_json", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    con.execute(f"ALTER TABLE inbox_documents ADD COLUMN {col_name} {col_ddl}")
             con.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_inbox_recency
@@ -155,6 +175,16 @@ class InboxStore:
             float(last_asked or 0.0),
             float(r["updated_at"] or 0.0),
         )
+        raw_paths = r.get("ingested_paths_json") or "[]"
+        try:
+            ingested_paths = json.loads(raw_paths)
+        except json.JSONDecodeError:
+            ingested_paths = []
+        if not isinstance(ingested_paths, list):
+            ingested_paths = []
+        review_status = str(r.get("review_status") or "pending").strip() or "pending"
+        if review_status not in VALID_REVIEW_STATUSES:
+            review_status = "pending"
         return {
             "doc_id": doc_id,
             "title": r["title"],
@@ -173,6 +203,12 @@ class InboxStore:
             "last_interacted_at": last_interacted,
             "backend": (r.get("backend") or "t3"),
             "backend_meta": cls._parse_json_dict(r.get("backend_meta")),
+            "review_status": review_status,
+            "ingested_wiki_id": r.get("ingested_wiki_id") or "",
+            "ingested_run_id": r.get("ingested_run_id") or "",
+            "ingested_paths": [str(p) for p in ingested_paths if str(p).strip()],
+            "ingested_at": float(r["ingested_at"]) if r.get("ingested_at") is not None else None,
+            "ingest_meta": cls._parse_json_dict(r.get("ingest_meta_json")),
             "url_path": f"/d/{doc_id}",
             "raw_url": f"/d/{doc_id}/raw",
         }
@@ -279,6 +315,7 @@ class InboxStore:
         reset_thread: bool = False,
         companion_backend: str | None = None,
         geminidock_meta: dict[str, Any] | None = None,
+        ingest_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(content, str) or not content.strip():
             raise InvalidDocumentError("Document content cannot be empty")
@@ -290,6 +327,7 @@ class InboxStore:
         if companion_backend is not None and str(companion_backend).strip():
             norm_backend = str(companion_backend).strip().lower()
         meta_json = json.dumps(geminidock_meta, ensure_ascii=False) if isinstance(geminidock_meta, dict) else None
+        ingest_meta_json = json.dumps(ingest_meta, ensure_ascii=False) if isinstance(ingest_meta, dict) else None
 
         fmt = detect_format(content, format)
         title_clean = (title or "").strip() or None
@@ -332,7 +370,11 @@ class InboxStore:
                         SET title = ?, format = ?, source_hint = ?,
                             thread_id = NULL, thread_link = NULL, question_count = 0,
                             byte_size = ?, updated_at = ?, last_opened_at = ?,
-                            backend = ?, backend_meta = ?
+                            backend = ?, backend_meta = ?,
+                            review_status = 'pending', ingested_wiki_id = '',
+                            ingested_run_id = '', ingested_paths_json = '[]',
+                            ingested_at = NULL,
+                            ingest_meta_json = COALESCE(?, ingest_meta_json)
                         WHERE doc_id = ?
                         """,
                         (
@@ -344,6 +386,7 @@ class InboxStore:
                             now,
                             next_backend,
                             next_meta_json,
+                            ingest_meta_json,
                             doc_id,
                         ),
                     )
@@ -353,7 +396,8 @@ class InboxStore:
                         UPDATE inbox_documents
                         SET title = ?, format = ?, source_hint = COALESCE(?, source_hint),
                             byte_size = ?, updated_at = ?, last_opened_at = ?,
-                            backend = ?, backend_meta = ?
+                            backend = ?, backend_meta = ?,
+                            ingest_meta_json = COALESCE(?, ingest_meta_json)
                         WHERE doc_id = ?
                         """,
                         (
@@ -365,6 +409,7 @@ class InboxStore:
                             now,
                             next_backend,
                             next_meta_json,
+                            ingest_meta_json,
                             doc_id,
                         ),
                     )
@@ -380,8 +425,9 @@ class InboxStore:
                         doc_id, title, format, source_key, source_hint,
                         thread_id, thread_link, question_count, pinned,
                         byte_size, created_at, updated_at, last_opened_at, last_asked_at,
-                        backend, backend_meta
-                    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?, ?, NULL, ?, ?)
+                        backend, backend_meta, review_status, ingested_wiki_id,
+                        ingested_run_id, ingested_paths_json, ingested_at, ingest_meta_json
+                    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?, ?, NULL, ?, ?, 'pending', '', '', '[]', NULL, ?)
                     """,
                     (
                         doc_id,
@@ -395,6 +441,7 @@ class InboxStore:
                         now,
                         eff_backend,
                         meta_json,
+                        ingest_meta_json,
                     ),
                 )
                 pruned_ids = self._prune_overflow_locked(con)
@@ -405,35 +452,60 @@ class InboxStore:
                 shutil.rmtree(self.docs_dir / old_id, ignore_errors=True)
             return self._serialize(row)
 
-    def list_recent(self, *, limit: int | None = None, query: str = "") -> list[dict[str, Any]]:
+    def list_recent(
+        self,
+        *,
+        limit: int | None = None,
+        query: str = "",
+        status: str = "all",
+    ) -> list[dict[str, Any]]:
         eff_limit = self.settings.inbox_history_limit if limit is None else int(limit)
         eff_limit = max(1, min(eff_limit, 200))
         q_norm = (query or "").strip().lower()
+        st_clean = (status or "all").strip().lower()
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if st_clean in VALID_REVIEW_STATUSES:
+            clauses.append("review_status = ?")
+            params.append(st_clean)
+        if q_norm:
+            like = f"%{q_norm}%"
+            clauses.append(
+                "(LOWER(title) LIKE ? OR LOWER(COALESCE(source_hint, '')) LIKE ? OR LOWER(doc_id) LIKE ?)"
+            )
+            params.extend([like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(eff_limit)
 
         with self._lock, self._connect() as con:
-            if q_norm:
-                like = f"%{q_norm}%"
-                rows = con.execute(
-                    """
-                    SELECT * FROM inbox_documents
-                    WHERE LOWER(title) LIKE ?
-                       OR LOWER(COALESCE(source_hint, '')) LIKE ?
-                       OR LOWER(doc_id) LIKE ?
-                    ORDER BY pinned DESC, MAX(last_opened_at, COALESCE(last_asked_at, 0), updated_at) DESC, doc_id DESC
-                    LIMIT ?
-                    """,
-                    (like, like, like, eff_limit),
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    """
-                    SELECT * FROM inbox_documents
-                    ORDER BY pinned DESC, MAX(last_opened_at, COALESCE(last_asked_at, 0), updated_at) DESC, doc_id DESC
-                    LIMIT ?
-                    """,
-                    (eff_limit,),
-                ).fetchall()
+            rows = con.execute(
+                f"""
+                SELECT * FROM inbox_documents
+                {where_sql}
+                ORDER BY pinned DESC, MAX(last_opened_at, COALESCE(last_asked_at, 0), updated_at) DESC, doc_id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
         return [self._serialize(r) for r in rows]
+
+    def count_by_status(self) -> dict[str, int]:
+        counts = {"all": 0, "pending": 0, "ingested": 0, "rejected": 0}
+        with self._lock, self._connect() as con:
+            rows = con.execute(
+                "SELECT review_status, COUNT(*) AS cnt FROM inbox_documents GROUP BY review_status"
+            ).fetchall()
+        for r in rows:
+            st = str(r["review_status"] or "pending").strip()
+            cnt = int(r["cnt"] or 0)
+            counts["all"] += cnt
+            if st in counts:
+                counts[st] += cnt
+            else:
+                counts["pending"] += cnt
+        return counts
 
     def get_doc(self, doc_id: str, *, touch: bool = False) -> dict[str, Any]:
         clean_id = validate_doc_id(doc_id)
@@ -457,6 +529,7 @@ class InboxStore:
         *,
         pinned: bool | None = None,
         title: str | None = None,
+        review_status: str | None = None,
         thread_id: Any = _UNSET,
         thread_link: Any = _UNSET,
     ) -> dict[str, Any]:
@@ -477,6 +550,12 @@ class InboxStore:
                     raise InvalidDocumentError("Document title cannot be empty")
                 updates.append("title = ?")
                 params.append(t_clean[:160])
+            if review_status is not None:
+                rs = review_status.strip().lower()
+                if rs not in VALID_REVIEW_STATUSES:
+                    raise InvalidDocumentError(f"Invalid review_status: {review_status}")
+                updates.append("review_status = ?")
+                params.append(rs)
             cleared_thread = False
             if thread_id is not _UNSET:
                 if thread_id is None or str(thread_id).strip() == "":
@@ -515,6 +594,73 @@ class InboxStore:
                 (now, clean_id),
             )
             con.commit()
+
+    def mark_ingested(
+        self,
+        doc_id: str,
+        *,
+        wiki_id: str,
+        run_id: str,
+        target_paths: list[str],
+    ) -> dict[str, Any]:
+        clean_id = validate_doc_id(doc_id)
+        now = time.time()
+        cleaned_paths = [str(p).strip() for p in target_paths if str(p).strip()]
+        with self._lock, self._connect() as con:
+            row = con.execute("SELECT 1 FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise DocumentNotFoundError(f"Document not found: {clean_id}")
+            con.execute(
+                """
+                UPDATE inbox_documents
+                SET review_status = 'ingested',
+                    ingested_wiki_id = ?,
+                    ingested_run_id = ?,
+                    ingested_paths_json = ?,
+                    ingested_at = ?,
+                    updated_at = ?
+                WHERE doc_id = ?
+                """,
+                (
+                    wiki_id.strip(),
+                    run_id.strip(),
+                    json.dumps(cleaned_paths, ensure_ascii=False),
+                    now,
+                    now,
+                    clean_id,
+                ),
+            )
+            con.commit()
+            updated = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+        return self._serialize(updated)
+
+    def mark_reverted_by_run_id(self, run_id: str) -> list[str]:
+        rid = (run_id or "").strip()
+        if not rid:
+            return []
+        now = time.time()
+        with self._lock, self._connect() as con:
+            rows = con.execute(
+                "SELECT doc_id FROM inbox_documents WHERE ingested_run_id = ?",
+                (rid,),
+            ).fetchall()
+            doc_ids = [str(r["doc_id"]) for r in rows]
+            if doc_ids:
+                con.execute(
+                    """
+                    UPDATE inbox_documents
+                    SET review_status = 'pending',
+                        ingested_wiki_id = '',
+                        ingested_run_id = '',
+                        ingested_paths_json = '[]',
+                        ingested_at = NULL,
+                        updated_at = ?
+                    WHERE ingested_run_id = ?
+                    """,
+                    (now, rid),
+                )
+                con.commit()
+        return doc_ids
 
     def get_raw_html_path(self, doc_id: str) -> Path:
         clean_id = validate_doc_id(doc_id)

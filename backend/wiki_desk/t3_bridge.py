@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 from .config import Settings, filter_supported_options
@@ -16,6 +17,31 @@ SAFE_OPT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 class T3BridgeError(Exception):
     pass
+
+
+def _is_missing_project_error(stderr: str, stdout: str) -> bool:
+    combined = f"{stderr}\n{stdout}".lower()
+    return "no t3 code project matches" in combined
+
+
+async def ensure_t3_project(settings: Settings) -> None:
+    """Register settings.t3_project in T3 Code if not yet added (idempotent)."""
+    raw = (settings.t3_project or "").strip()
+    if not raw:
+        raise T3BridgeError("未配置 T3 工作目录 (t3_project)")
+    room = Path(raw).expanduser().resolve()
+    room.mkdir(parents=True, exist_ok=True)
+    rc, stdout, stderr = await _run_t3(
+        settings.t3_bin,
+        ["project", "add", "--title", "Wiki Desk 伴读", str(room)],
+        timeout=20.0,
+    )
+    if rc == 0:
+        return
+    combined = f"{stderr}\n{stdout}".lower()
+    if "projectalreadyexistserror" in combined or "already exists" in combined:
+        return
+    raise T3BridgeError(stderr.strip() or stdout.strip() or f"t3 project add failed ({rc})")
 
 
 async def _run_t3(
@@ -136,7 +162,7 @@ async def ask_via_t3(
     model: str | None = None,
     options: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Synchronous-wait T3 Code turn isolated in settings.t3_project; self-heals deleted threads."""
+    """Synchronous-wait T3 Code turn isolated in settings.t3_project; self-heals deleted threads and unregistered projects."""
     p = (provider or settings.t3_provider or "").strip()
     m = (model or settings.t3_model or "").strip()
     filtered_opts = filter_supported_options(settings.t3_model_catalog, p, m, options)
@@ -189,6 +215,14 @@ async def ask_via_t3(
         stdin_text=start_prompt,
         timeout=settings.t3_timeout_sec,
     )
+    if rc not in (0, 2) and _is_missing_project_error(stderr, stdout):
+        await ensure_t3_project(settings)
+        rc, stdout, stderr = await _run_t3(
+            settings.t3_bin,
+            args,
+            stdin_text=start_prompt,
+            timeout=settings.t3_timeout_sec,
+        )
     if rc not in (0, 2):
         raise T3BridgeError(stderr.strip() or stdout.strip() or f"t3 thread start failed ({rc})")
 
