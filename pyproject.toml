@@ -1,0 +1,36 @@
+[project]
+name = "wiki-desk"
+version = "0.1.0"
+description = "AI 案头：多 LLM Wiki 精读、双链反链、zg 混合检索、多后端伴读与兼容 ask-ai-inline 的报告工作台"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168.0",
+    "httpx>=0.29.0",
+    "markdown>=3.11.4",
+    "python-multipart>=0.0.34",
+    "pyyaml>=6.0.2",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+wiki-desk = "wiki_desk.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/wiki_desk"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]

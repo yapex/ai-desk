@@ -1,0 +1,944 @@
+"""SQLite WAL persistence layer for wiki-desk (wikis, settings, Q&A threads, inbox, Phase 2/3 tables)."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from .config import (
+    LLM_PROTOCOLS,
+    LLM_REASONING_EFFORTS,
+    LLM_TASK_SLOTS,
+    Settings,
+    default_wiki_profiles,
+    filter_supported_options,
+)
+
+WIKI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def mask_secret(secret: str) -> str:
+    s = (secret or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "•" * len(s)
+    return f"{s[:4]}{'•' * 6}{s[-4:]}"
+
+
+def _clean_str_list(val: Any) -> list[str]:
+    if not isinstance(val, list):
+        return []
+    out: list[str] = []
+    for item in val:
+        s = str(item or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS wiki_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    entry_page TEXT NOT NULL DEFAULT 'index.md',
+    schema_page TEXT NOT NULL DEFAULT 'SCHEMA.md',
+    agents_page TEXT NOT NULL DEFAULT '',
+    log_page TEXT NOT NULL DEFAULT 'log.md',
+    pinned_pages_json TEXT NOT NULL DEFAULT '[]',
+    include_top_json TEXT NOT NULL DEFAULT '[]',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings_kv (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS qa_threads (
+    id TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    page_path TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    backend_id TEXT NOT NULL DEFAULT '',
+    t3_thread_id TEXT,
+    t3_thread_link TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_qa_threads_scope
+ON qa_threads(scope_type, scope_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS qa_messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES qa_threads(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    quote TEXT NOT NULL DEFAULT '',
+    page_path TEXT NOT NULL DEFAULT '',
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    model_label TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'done',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_qa_messages_thread
+ON qa_messages(thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS inbox_documents (
+    doc_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    format TEXT NOT NULL,
+    source_key TEXT UNIQUE,
+    source_hint TEXT,
+    thread_id TEXT,
+    thread_link TEXT,
+    question_count INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    last_opened_at REAL NOT NULL,
+    last_asked_at REAL,
+    backend TEXT NOT NULL DEFAULT 't3',
+    backend_meta TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_recency
+ON inbox_documents(pinned DESC, last_opened_at DESC, updated_at DESC);
+
+-- Phase 2 reserved table: compliant auto writeback runs + diff/lint report + git rollback
+CREATE TABLE IF NOT EXISTS writeback_runs (
+    id TEXT PRIMARY KEY,
+    wiki_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    intent TEXT NOT NULL DEFAULT 'auto',
+    commit_before TEXT NOT NULL DEFAULT '',
+    commit_after TEXT NOT NULL DEFAULT '',
+    target_paths_json TEXT NOT NULL DEFAULT '[]',
+    diff_summary TEXT NOT NULL DEFAULT '',
+    lint_report_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Phase 3 reserved table: sliding-window pre-pass & on-demand AI filing annotations
+CREATE TABLE IF NOT EXISTS filing_annotations (
+    id TEXT PRIMARY KEY,
+    wiki_id TEXT NOT NULL,
+    entity_path TEXT NOT NULL DEFAULT '',
+    filing_path TEXT NOT NULL,
+    page_number INTEGER NOT NULL DEFAULT 1,
+    quote TEXT NOT NULL DEFAULT '',
+    locator_json TEXT NOT NULL DEFAULT '{}',
+    reason TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'evidence',
+    echoes_wiki_paths_json TEXT NOT NULL DEFAULT '[]',
+    source_mode TEXT NOT NULL DEFAULT 'pre_pass',
+    created_at TEXT NOT NULL
+);
+"""
+
+
+class DeskStore:
+    """Thread-safe SQLite WAL store for wiki profiles, AI settings, Q&A history, and Phase 2/3 tables."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._lock = threading.RLock()
+        self._init_db()
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        con = sqlite3.connect(str(self.settings.db_path), timeout=15.0, check_same_thread=False)
+        con.row_factory = sqlite3.Row
+        try:
+            yield con
+            con.commit()
+        finally:
+            con.close()
+
+    def _init_db(self) -> None:
+        with self._lock, self._conn() as conn:
+            conn.executescript(SCHEMA_SQL)
+            seeded = conn.execute(
+                "SELECT value_json FROM settings_kv WHERE key = 'wikis_seeded'"
+            ).fetchone()
+            if not seeded:
+                defaults = default_wiki_profiles()
+                now = utc_now_iso()
+                for idx, item in enumerate(defaults):
+                    wid = str(item.get("id") or f"wiki-{idx + 1}").strip()
+                    if not WIKI_ID_RE.match(wid):
+                        continue
+                    root_path = str(Path(str(item.get("root_path") or "")).expanduser().resolve())
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO wiki_profiles (
+                            id, name, root_path, entry_page, schema_page, agents_page, log_page,
+                            pinned_pages_json, include_top_json, sort_order, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            wid,
+                            str(item.get("name") or wid).strip(),
+                            root_path,
+                            str(item.get("entry_page") or "index.md").strip(),
+                            str(item.get("schema_page") or "SCHEMA.md").strip(),
+                            str(item.get("agents_page") or "").strip(),
+                            str(item.get("log_page") or "log.md").strip(),
+                            json.dumps(_clean_str_list(item.get("pinned_pages")), ensure_ascii=False),
+                            json.dumps(_clean_str_list(item.get("include_top")), ensure_ascii=False),
+                            int(item.get("sort_order", idx)),
+                            now,
+                            now,
+                        ),
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings_kv (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    ("wikis_seeded", "true", now),
+                )
+
+    # ---------- Wiki Profiles ----------
+
+    @staticmethod
+    def _serialize_wiki(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        root_str = str(r["root_path"])
+        root_p = Path(root_str)
+        exists = root_p.is_dir()
+        has_zg = exists and (root_p / ".zvec-grep").is_dir()
+        return {
+            "id": r["id"],
+            "name": r["name"],
+            "root_path": root_str,
+            "entry_page": r["entry_page"],
+            "schema_page": r["schema_page"],
+            "agents_page": r["agents_page"],
+            "log_page": r["log_page"],
+            "pinned_pages": json.loads(r["pinned_pages_json"] or "[]"),
+            "include_top": json.loads(r["include_top_json"] or "[]"),
+            "sort_order": int(r["sort_order"] or 0),
+            "exists": exists,
+            "has_zg_index": has_zg,
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def list_wikis(self) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM wiki_profiles ORDER BY sort_order ASC, created_at ASC"
+            ).fetchall()
+        return [self._serialize_wiki(r) for r in rows]
+
+    def get_wiki(self, wiki_id: str) -> dict[str, Any] | None:
+        wid = (wiki_id or "").strip()
+        if not wid:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM wiki_profiles WHERE id = ?", (wid,)).fetchone()
+        return self._serialize_wiki(row) if row else None
+
+    def upsert_wiki(
+        self,
+        *,
+        wiki_id: str | None = None,
+        name: str,
+        root_path: str,
+        entry_page: str = "index.md",
+        schema_page: str = "SCHEMA.md",
+        agents_page: str = "",
+        log_page: str = "log.md",
+        pinned_pages: list[str] | None = None,
+        include_top: list[str] | None = None,
+        sort_order: int | None = None,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Wiki 名称不能为空")
+        raw_root = (root_path or "").strip()
+        if not raw_root:
+            raise ValueError("Wiki 本地目录不能为空")
+        resolved_root = Path(raw_root).expanduser().resolve()
+        if not resolved_root.is_dir():
+            raise ValueError(f"目录不存在：{resolved_root}")
+
+        if wiki_id:
+            wid = wiki_id.strip()
+            if not WIKI_ID_RE.match(wid):
+                raise ValueError("Wiki ID 仅允许字母、数字、下划线和连字符")
+        else:
+            slug = re.sub(r"[^A-Za-z0-9_-]+", "-", resolved_root.name).strip("-_")
+            wid = (slug or f"wiki-{uuid.uuid4().hex[:6]}")[:48]
+            if not WIKI_ID_RE.match(wid):
+                wid = f"wiki-{uuid.uuid4().hex[:6]}"
+
+        now = utc_now_iso()
+        pins = _clean_str_list(pinned_pages) if pinned_pages is not None else [entry_page or "index.md", schema_page or "SCHEMA.md"]
+        tops = _clean_str_list(include_top) if include_top is not None else []
+
+        with self._lock, self._conn() as conn:
+            existing = conn.execute("SELECT * FROM wiki_profiles WHERE id = ?", (wid,)).fetchone()
+            if existing is None and wiki_id is None:
+                # Ensure unique auto-generated id
+                base = wid
+                n = 2
+                while conn.execute("SELECT 1 FROM wiki_profiles WHERE id = ?", (wid,)).fetchone():
+                    wid = f"{base[:40]}-{n}"
+                    n += 1
+            eff_order = (
+                int(sort_order)
+                if sort_order is not None
+                else (
+                    int(existing["sort_order"])
+                    if existing
+                    else int(conn.execute("SELECT COUNT(*) FROM wiki_profiles").fetchone()[0])
+                )
+            )
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE wiki_profiles
+                    SET name = ?, root_path = ?, entry_page = ?, schema_page = ?,
+                        agents_page = ?, log_page = ?, pinned_pages_json = ?,
+                        include_top_json = ?, sort_order = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_name,
+                        str(resolved_root),
+                        (entry_page or "index.md").strip(),
+                        (schema_page or "").strip(),
+                        (agents_page or "").strip(),
+                        (log_page or "").strip(),
+                        json.dumps(pins, ensure_ascii=False),
+                        json.dumps(tops, ensure_ascii=False),
+                        eff_order,
+                        now,
+                        wid,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO wiki_profiles (
+                        id, name, root_path, entry_page, schema_page, agents_page, log_page,
+                        pinned_pages_json, include_top_json, sort_order, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        wid,
+                        clean_name,
+                        str(resolved_root),
+                        (entry_page or "index.md").strip(),
+                        (schema_page or "").strip(),
+                        (agents_page or "").strip(),
+                        (log_page or "").strip(),
+                        json.dumps(pins, ensure_ascii=False),
+                        json.dumps(tops, ensure_ascii=False),
+                        eff_order,
+                        now,
+                        now,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM wiki_profiles WHERE id = ?", (wid,)).fetchone()
+        return self._serialize_wiki(row)
+
+    def delete_wiki(self, wiki_id: str) -> bool:
+        """Unregister a Wiki profile without touching any file on disk."""
+        wid = (wiki_id or "").strip()
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("DELETE FROM wiki_profiles WHERE id = ?", (wid,))
+            return cur.rowcount > 0
+
+    # ---------- Settings & LLM Config ----------
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT value_json FROM settings_kv WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return default
+            return json.loads(row["value_json"])
+
+    def set_setting(self, key: str, value: Any) -> None:
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings_kv (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), now),
+            )
+
+    def _normalize_profile_record(
+        self,
+        raw: dict[str, Any],
+        idx: int,
+        *,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        pid = str(raw.get("id") or f"prof-{idx + 1}").strip() or f"prof-{idx + 1}"
+        protocol = str(raw.get("protocol") or "openai_compatible").strip()
+        if protocol not in LLM_PROTOCOLS:
+            if strict:
+                raise ValueError(f"不支持的后端协议：{protocol}")
+            protocol = "openai_compatible"
+        name = str(raw.get("name") or pid).strip() or pid
+        model = str(raw.get("model") or "").strip()
+        template_id = str(raw.get("template_id") or ("t3" if protocol == "t3" else "")).strip()
+        if protocol == "t3":
+            provider = str(raw.get("provider") or self.settings.t3_provider).strip()
+            t3_model = model or self.settings.t3_model
+            raw_opts = raw.get("t3_options") if isinstance(raw.get("t3_options"), dict) else {}
+            t3_options = filter_supported_options(
+                self.settings.t3_model_catalog, provider, t3_model, raw_opts
+            )
+            return {
+                "id": pid,
+                "name": name,
+                "protocol": "t3",
+                "template_id": template_id or "t3",
+                "provider": provider,
+                "model": t3_model,
+                "base_url": "",
+                "api_key": "",
+                "requires_api_key": False,
+                "reasoning_effort": "",
+                "t3_options": t3_options,
+            }
+        if protocol == "gemini_dock":
+            return {
+                "id": pid,
+                "name": name,
+                "protocol": "gemini_dock",
+                "template_id": template_id or "gemini_dock",
+                "provider": "gemini_dock",
+                "model": model or "gemini-app-current",
+                "base_url": str(raw.get("base_url") or "").strip().rstrip("/"),
+                "api_key": "",
+                "requires_api_key": False,
+                "reasoning_effort": "",
+                "t3_options": {},
+            }
+        base_url = str(raw.get("base_url") or "").strip().rstrip("/")
+        api_key = str(raw.get("api_key") or "").strip()
+        requires_api_key = bool(
+            raw.get("requires_api_key", protocol in ("anthropic", "gemini", "openai_compatible"))
+        )
+        raw_effort = str(raw.get("reasoning_effort") or "").strip().lower()
+        if raw_effort not in LLM_REASONING_EFFORTS:
+            raw_effort = ""
+        reasoning_effort = raw_effort if protocol == "openai_compatible" else ""
+        return {
+            "id": pid,
+            "name": name,
+            "protocol": protocol,
+            "template_id": template_id,
+            "provider": "",
+            "model": model,
+            "base_url": base_url,
+            "api_key": api_key,
+            "requires_api_key": requires_api_key,
+            "reasoning_effort": reasoning_effort,
+            "t3_options": {},
+        }
+
+    def get_runtime_ai_config(self) -> dict[str, Any]:
+        saved = self.get_setting("ai_config", {}) or {}
+        legacy_ai_mode = (saved.get("ai_mode") or self.settings.ai_mode or "t3").strip()
+        if legacy_ai_mode not in ("t3", "gemini_direct"):
+            legacy_ai_mode = "t3"
+        legacy_gem_key = (saved.get("gemini_api_key") or self.settings.gemini_api_key or "").strip()
+        legacy_gem_model = (saved.get("gemini_model") or self.settings.gemini_model).strip()
+        legacy_gem_base = (saved.get("gemini_base_url") or self.settings.gemini_base_url).strip().rstrip("/")
+        legacy_t3_prov = (saved.get("t3_provider") or self.settings.t3_provider).strip()
+        legacy_t3_model = (saved.get("t3_model") or self.settings.t3_model).strip()
+        legacy_t3_opts = saved.get("t3_options") if isinstance(saved.get("t3_options"), dict) else {}
+
+        raw_profiles = saved.get("llm_profiles")
+        if isinstance(raw_profiles, list) and len(raw_profiles) > 0:
+            profiles = [
+                self._normalize_profile_record(p, i)
+                for i, p in enumerate(raw_profiles)
+                if isinstance(p, dict)
+            ]
+        else:
+            profiles = []
+
+        if not profiles:
+            profiles = [
+                self._normalize_profile_record(
+                    {
+                        "id": "builtin-t3",
+                        "name": "T3 Code（本机免配）",
+                        "protocol": "t3",
+                        "template_id": "t3",
+                        "provider": legacy_t3_prov,
+                        "model": legacy_t3_model,
+                        "t3_options": legacy_t3_opts,
+                        "requires_api_key": False,
+                    },
+                    0,
+                ),
+                self._normalize_profile_record(
+                    {
+                        "id": "builtin-gemini-dock",
+                        "name": "GeminiDock（本机 Gemini.app）",
+                        "protocol": "gemini_dock",
+                        "template_id": "gemini_dock",
+                        "model": "gemini-app-current",
+                        "base_url": "",
+                        "requires_api_key": False,
+                    },
+                    1,
+                ),
+                self._normalize_profile_record(
+                    {
+                        "id": "builtin-magpie",
+                        "name": "Magpie 极速（本机免Key）",
+                        "protocol": "openai_compatible",
+                        "template_id": "magpie",
+                        "base_url": "http://127.0.0.1:3425/v1",
+                        "model": "group/routine",
+                        "api_key": "",
+                        "requires_api_key": False,
+                        "reasoning_effort": "none",
+                    },
+                    2,
+                ),
+                self._normalize_profile_record(
+                    {
+                        "id": "builtin-gemini",
+                        "name": "Gemini API 直连",
+                        "protocol": "gemini",
+                        "template_id": "gemini",
+                        "base_url": legacy_gem_base,
+                        "model": legacy_gem_model,
+                        "api_key": legacy_gem_key,
+                        "requires_api_key": True,
+                    },
+                    3,
+                ),
+            ]
+            default_profile_id = "builtin-gemini" if legacy_ai_mode == "gemini_direct" else "builtin-t3"
+        else:
+            valid_ids = {p["id"] for p in profiles}
+            cand_default = str(saved.get("default_profile_id") or "").strip()
+            default_profile_id = cand_default if cand_default in valid_ids else profiles[0]["id"]
+
+        valid_ids = {p["id"] for p in profiles}
+        raw_routes = saved.get("task_routes") if isinstance(saved.get("task_routes"), dict) else {}
+        task_routes: dict[str, str | None] = {}
+        for slot in LLM_TASK_SLOTS:
+            val = raw_routes.get(slot)
+            val_str = str(val).strip() if isinstance(val, str) and val.strip() else None
+            task_routes[slot] = val_str if (val_str and val_str in valid_ids) else None
+
+        by_id = {p["id"]: p for p in profiles}
+        def_prof = by_id[default_profile_id]
+        t3_prof = def_prof if def_prof["protocol"] == "t3" else next((p for p in profiles if p["protocol"] == "t3"), None)
+        gem_prof = def_prof if def_prof["protocol"] == "gemini" else next((p for p in profiles if p["protocol"] == "gemini"), None)
+
+        return {
+            "ai_mode": "t3" if def_prof["protocol"] == "t3" else "gemini_direct",
+            "gemini_api_key": (gem_prof["api_key"] if gem_prof else legacy_gem_key),
+            "gemini_model": (gem_prof["model"] if gem_prof and gem_prof["model"] else legacy_gem_model),
+            "gemini_base_url": (gem_prof["base_url"] if gem_prof and gem_prof["base_url"] else legacy_gem_base),
+            "t3_provider": (t3_prof["provider"] if t3_prof else legacy_t3_prov),
+            "t3_model": (t3_prof["model"] if t3_prof else legacy_t3_model),
+            "t3_options": (t3_prof["t3_options"] if t3_prof else legacy_t3_opts),
+            "llm_profiles": profiles,
+            "default_profile_id": default_profile_id,
+            "task_routes": task_routes,
+        }
+
+    def resolve_llm_profile(self, task: str = "qa", profile_id_override: str | None = None) -> dict[str, Any]:
+        ai = self.get_runtime_ai_config()
+        profiles = ai["llm_profiles"]
+        by_id = {p["id"]: p for p in profiles}
+        override_id = (profile_id_override or "").strip()
+        if override_id and override_id in by_id:
+            target_id = override_id
+        else:
+            target_id = ai["task_routes"].get(task) or ai["default_profile_id"]
+        prof = dict(by_id.get(target_id) or by_id.get(ai["default_profile_id"]) or profiles[0])
+        if prof["protocol"] == "t3":
+            prov = prof.get("provider") or self.settings.t3_provider
+            mod = prof.get("model") or self.settings.t3_model
+            prof["provider"] = prov
+            prof["model"] = mod
+            prof["t3_options"] = filter_supported_options(
+                self.settings.t3_model_catalog, prov, mod, prof.get("t3_options")
+            )
+        return prof
+
+    def get_profile_by_id(self, profile_id: str) -> dict[str, Any] | None:
+        pid = (profile_id or "").strip()
+        if not pid:
+            return None
+        for prof in self.get_runtime_ai_config()["llm_profiles"]:
+            if prof["id"] == pid:
+                return dict(prof)
+        return None
+
+    def save_llm_config(
+        self,
+        *,
+        profiles: list[dict[str, Any]] | None = None,
+        default_profile_id: str | None = None,
+        task_routes: dict[str, str | None] | None = None,
+    ) -> dict[str, Any]:
+        current = self.get_runtime_ai_config()
+        existing_by_id = {p["id"]: p for p in current["llm_profiles"]}
+
+        source_profiles = profiles if profiles is not None else current["llm_profiles"]
+        if not isinstance(source_profiles, list) or len(source_profiles) == 0:
+            raise ValueError("至少需要保留 1 个后端配置档案")
+
+        normalized: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for idx, raw in enumerate(source_profiles):
+            if not isinstance(raw, dict):
+                raise ValueError("后端配置格式错误")
+            pid = str(raw.get("id") or f"prof-{idx + 1}").strip() or f"prof-{idx + 1}"
+            if pid in seen_ids:
+                raise ValueError(f"配置 ID 重复：{pid}")
+            seen_ids.add(pid)
+            merged_raw = dict(raw)
+            clear_key = bool(raw.get("clear_api_key"))
+            incoming_key = raw.get("api_key")
+            protocol = str(raw.get("protocol") or "openai_compatible").strip()
+            if protocol in ("t3", "gemini_dock") or clear_key:
+                merged_raw["api_key"] = ""
+            elif isinstance(incoming_key, str) and incoming_key.strip():
+                merged_raw["api_key"] = incoming_key.strip()
+            else:
+                merged_raw["api_key"] = existing_by_id.get(pid, {}).get("api_key", "")
+            normalized.append(self._normalize_profile_record(merged_raw, idx, strict=True))
+
+        cand_default = (
+            str(default_profile_id).strip()
+            if default_profile_id is not None
+            else current["default_profile_id"]
+        )
+        final_default = cand_default if cand_default in seen_ids else normalized[0]["id"]
+
+        merged_routes = dict(current["task_routes"])
+        if task_routes is not None:
+            for slot in LLM_TASK_SLOTS:
+                if slot in task_routes:
+                    val = task_routes[slot]
+                    merged_routes[slot] = str(val).strip() if isinstance(val, str) and val.strip() else None
+        final_routes: dict[str, str | None] = {
+            slot: (
+                merged_routes.get(slot)
+                if merged_routes.get(slot) and merged_routes.get(slot) in seen_ids
+                else None
+            )
+            for slot in LLM_TASK_SLOTS
+        }
+
+        def_prof = next(p for p in normalized if p["id"] == final_default)
+        t3_prof = def_prof if def_prof["protocol"] == "t3" else next((p for p in normalized if p["protocol"] == "t3"), None)
+        gem_prof = def_prof if def_prof["protocol"] == "gemini" else next((p for p in normalized if p["protocol"] == "gemini"), None)
+
+        saved = self.get_setting("ai_config", {}) or {}
+        saved["llm_profiles"] = normalized
+        saved["default_profile_id"] = final_default
+        saved["task_routes"] = final_routes
+        saved["ai_mode"] = "t3" if def_prof["protocol"] == "t3" else "gemini_direct"
+        if t3_prof:
+            saved["t3_provider"] = t3_prof["provider"]
+            saved["t3_model"] = t3_prof["model"]
+            saved["t3_options"] = t3_prof["t3_options"]
+        if gem_prof:
+            saved["gemini_api_key"] = gem_prof["api_key"]
+            saved["gemini_model"] = gem_prof["model"]
+            saved["gemini_base_url"] = gem_prof["base_url"]
+        self.set_setting("ai_config", saved)
+        return self.get_runtime_ai_config()
+
+    def save_reader_prefs(self, prefs: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_setting(
+            "reader_prefs",
+            {
+                "theme": "warm",
+                "font_size": 17,
+                "font_family": "sans",
+                "line_height": 1.8,
+            },
+        )
+        merged = dict(current)
+        if prefs.get("theme") in ("warm", "clean", "dark"):
+            merged["theme"] = prefs["theme"]
+        if isinstance(prefs.get("font_size"), (int, float)):
+            merged["font_size"] = max(14, min(22, int(prefs["font_size"])))
+        if prefs.get("font_family") in ("sans", "serif"):
+            merged["font_family"] = prefs["font_family"]
+        if isinstance(prefs.get("line_height"), (int, float)):
+            merged["line_height"] = max(1.5, min(2.2, round(float(prefs["line_height"]), 2)))
+        self.set_setting("reader_prefs", merged)
+        return merged
+
+    def get_public_settings(self) -> dict[str, Any]:
+        ai = self.get_runtime_ai_config()
+        prefs = self.get_setting(
+            "reader_prefs",
+            {
+                "theme": "warm",
+                "font_size": 17,
+                "font_family": "sans",
+                "line_height": 1.8,
+            },
+        )
+        public_profiles = [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "protocol": p["protocol"],
+                "template_id": p["template_id"],
+                "provider": p["provider"],
+                "model": p["model"],
+                "base_url": p["base_url"],
+                "has_api_key": bool(p["api_key"]),
+                "api_key_masked": mask_secret(p["api_key"]),
+                "requires_api_key": p["requires_api_key"],
+                "reasoning_effort": p.get("reasoning_effort", ""),
+                "t3_options": p["t3_options"],
+            }
+            for p in ai["llm_profiles"]
+        ]
+        qa_prof = self.resolve_llm_profile("qa")
+        active_qa_needs_key = bool(
+            qa_prof["protocol"] not in ("t3", "gemini_dock")
+            and qa_prof.get("requires_api_key", True)
+            and not (qa_prof.get("api_key") or "").strip()
+        )
+        return {
+            "ai_mode": ai["ai_mode"],
+            "has_gemini_api_key": bool(ai["gemini_api_key"]),
+            "gemini_api_key_masked": mask_secret(ai["gemini_api_key"]),
+            "gemini_model": ai["gemini_model"],
+            "gemini_base_url": ai["gemini_base_url"],
+            "t3_provider": ai["t3_provider"],
+            "t3_model": ai["t3_model"],
+            "t3_options": ai["t3_options"],
+            "llm_profiles": public_profiles,
+            "default_profile_id": ai["default_profile_id"],
+            "task_routes": ai["task_routes"],
+            "active_qa_profile_needs_key": active_qa_needs_key,
+            "reader_prefs": prefs,
+        }
+
+    # ---------- Q&A Threads & Messages ----------
+
+    @staticmethod
+    def _serialize_thread(row: sqlite3.Row | dict[str, Any], message_count: int | None = None) -> dict[str, Any]:
+        r = dict(row)
+        out = {
+            "id": r["id"],
+            "scope_type": r["scope_type"],
+            "scope_id": r["scope_id"],
+            "page_path": r["page_path"] or "",
+            "title": r["title"],
+            "backend_id": r["backend_id"] or "",
+            "t3_thread_id": r["t3_thread_id"],
+            "t3_thread_link": r["t3_thread_link"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+        if message_count is not None:
+            out["message_count"] = message_count
+        return out
+
+    @staticmethod
+    def _serialize_message(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        try:
+            citations = json.loads(r["citations_json"] or "[]")
+        except json.JSONDecodeError:
+            citations = []
+        return {
+            "id": r["id"],
+            "thread_id": r["thread_id"],
+            "role": r["role"],
+            "content": r["content"],
+            "quote": r["quote"] or "",
+            "page_path": r["page_path"] or "",
+            "citations": citations if isinstance(citations, list) else [],
+            "model_label": r["model_label"] or "",
+            "status": r["status"] or "done",
+            "created_at": r["created_at"],
+        }
+
+    def list_qa_threads(
+        self,
+        *,
+        scope_type: str = "wiki",
+        scope_id: str = "",
+        page_path: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        eff_limit = max(1, min(int(limit), 200))
+        params: list[Any] = [scope_type, scope_id]
+        extra = ""
+        if page_path is not None and page_path.strip():
+            extra = " AND t.page_path = ?"
+            params.append(page_path.strip())
+        params.append(eff_limit)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT t.*, COUNT(m.id) AS msg_count
+                FROM qa_threads t
+                LEFT JOIN qa_messages m ON m.thread_id = t.id
+                WHERE t.scope_type = ? AND t.scope_id = ? {extra}
+                GROUP BY t.id
+                ORDER BY t.updated_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [self._serialize_thread(r, int(r["msg_count"] or 0)) for r in rows]
+
+    def get_qa_thread(self, thread_id: str) -> dict[str, Any] | None:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM qa_threads WHERE id = ?", (tid,)).fetchone()
+            if not row:
+                return None
+            msgs = conn.execute(
+                "SELECT * FROM qa_messages WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC",
+                (tid,),
+            ).fetchall()
+        data = self._serialize_thread(row, len(msgs))
+        data["messages"] = [self._serialize_message(m) for m in msgs]
+        return data
+
+    def create_qa_thread(
+        self,
+        *,
+        scope_type: str,
+        scope_id: str,
+        page_path: str = "",
+        title: str = "新对话",
+        backend_id: str = "",
+    ) -> dict[str, Any]:
+        tid = uuid.uuid4().hex[:16]
+        now = utc_now_iso()
+        clean_title = (title or "新对话").strip()[:120] or "新对话"
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO qa_threads (
+                    id, scope_type, scope_id, page_path, title, backend_id,
+                    t3_thread_id, t3_thread_link, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                """,
+                (tid, scope_type, scope_id, (page_path or "").strip(), clean_title, backend_id, now, now),
+            )
+            row = conn.execute("SELECT * FROM qa_threads WHERE id = ?", (tid,)).fetchone()
+        return self._serialize_thread(row, 0)
+
+    def update_qa_thread(
+        self,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        t3_thread_id: str | None = None,
+        t3_thread_link: str | None = None,
+        backend_id: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        updates = ["updated_at = ?"]
+        params: list[Any] = [now]
+        if title is not None and title.strip():
+            updates.append("title = ?")
+            params.append(title.strip()[:120])
+        if t3_thread_id is not None:
+            updates.append("t3_thread_id = ?")
+            params.append(t3_thread_id.strip() or None)
+        if t3_thread_link is not None:
+            updates.append("t3_thread_link = ?")
+            params.append(t3_thread_link.strip() or None)
+        if backend_id is not None:
+            updates.append("backend_id = ?")
+            params.append(backend_id.strip())
+        params.append(thread_id)
+        with self._lock, self._conn() as conn:
+            conn.execute(f"UPDATE qa_threads SET {', '.join(updates)} WHERE id = ?", params)
+
+    def append_qa_message(
+        self,
+        *,
+        thread_id: str,
+        role: str,
+        content: str,
+        quote: str = "",
+        page_path: str = "",
+        citations: list[dict[str, Any]] | None = None,
+        model_label: str = "",
+        status: str = "done",
+    ) -> dict[str, Any]:
+        mid = uuid.uuid4().hex[:16]
+        now = utc_now_iso()
+        cit_json = json.dumps(citations or [], ensure_ascii=False)
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO qa_messages (
+                    id, thread_id, role, content, quote, page_path,
+                    citations_json, model_label, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    thread_id,
+                    role,
+                    content,
+                    (quote or "").strip(),
+                    (page_path or "").strip(),
+                    cit_json,
+                    (model_label or "").strip(),
+                    status,
+                    now,
+                ),
+            )
+            conn.execute("UPDATE qa_threads SET updated_at = ? WHERE id = ?", (now, thread_id))
+            row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
+        return self._serialize_message(row)
+
+    def delete_qa_thread(self, thread_id: str) -> bool:
+        tid = (thread_id or "").strip()
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("DELETE FROM qa_threads WHERE id = ?", (tid,))
+            return cur.rowcount > 0

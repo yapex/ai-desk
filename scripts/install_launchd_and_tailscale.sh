@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PLIST_SRC="$SCRIPT_DIR/com.yapex.wiki-desk.plist"
+PLIST_DST="$HOME/Library/LaunchAgents/com.yapex.wiki-desk.plist"
+DOMAIN="gui/$(id -u)"
+LABEL="com.yapex.wiki-desk"
+
+"$SCRIPT_DIR/build_macos_app_launcher.sh"
+
+(cd "$ROOT_DIR/frontend" && /opt/homebrew/bin/pnpm build)
+
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+cp "$PLIST_SRC" "$PLIST_DST"
+plutil -lint "$PLIST_DST"
+
+# Always use bootout + bootstrap rather than `launchctl kickstart -k` so WikiDeskServer forwards SIGTERM cleanly.
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+for _ in 1 2 3 4 5; do
+  if ! lsof -nP -iTCP:8785 -sTCP:LISTEN >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+launchctl bootstrap "$DOMAIN" "$PLIST_DST"
+sleep 2
+
+/opt/homebrew/bin/tailscale serve --bg --https=8785 --yes http://127.0.0.1:8785
+
+echo "--- launchctl state ---"
+launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =' || true
+echo "--- tailscale serve status ---"
+/opt/homebrew/bin/tailscale serve status

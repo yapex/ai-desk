@@ -1,0 +1,240 @@
+"""Async HTTP gateway client to local GeminiDock v2.0 daemon (`geminidockd`)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+
+from .config import DEFAULT_GEMINI_DOCK_APP_ID, DEFAULT_GEMINI_DOCK_URL, Settings
+
+DEFAULT_GEMINI_DOCK_MODEL = "gemini-app-current"
+
+_EXIT_MESSAGES: dict[int, str] = {
+    2: "GeminiDock 请求参数或模型校验不匹配",
+    10: "缺少 macOS 辅助功能权限（请打开「系统设置 → 隐私与安全性 → 设备控制与数据访问」勾选 GeminiDock.app 与 gemini-ax-helper）",
+    11: "本机 /Applications/Gemini.app 未运行或无法访问主窗口",
+    12: "Gemini.app 无法新建或切换到任务（Task）模式对话",
+    13: "工作目录未在 Gemini.app 关联或当前无空闲会话槽位",
+    14: "向 Gemini.app 写入或发送任务提示词失败",
+    15: "gemini-ax-helper 辅助程序执行异常",
+    16: "Gemini.app 提前停止且未写出末行 DONE 标记",
+    17: "Gemini.app 停在「需要注意」确认卡（等待超时）",
+    18: "GeminiDock 目标复用会话当前繁忙或不可用",
+    19: "Gemini.app 侧边栏会话失联",
+    124: "Gemini.app 生成结果超时，请稍后重试",
+}
+
+
+class GeminiDockError(Exception):
+    pass
+
+
+def resolve_gemini_dock_url(settings: Settings, override: str | None = None) -> str:
+    raw = (override or "").strip()
+    lower = raw.lower()
+    if lower.startswith("http://") or lower.startswith("https://"):
+        return raw.rstrip("/")
+    configured = (getattr(settings, "gemini_dock_url", "") or DEFAULT_GEMINI_DOCK_URL).strip()
+    return configured.rstrip("/") or DEFAULT_GEMINI_DOCK_URL
+
+
+def _safe_parse_json(resp: httpx.Response) -> dict[str, Any] | None:
+    try:
+        parsed = resp.json()
+    except (ValueError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _format_dock_error(status_code: int, payload: dict[str, Any] | None, raw_text: str) -> str:
+    rc_raw = payload.get("exit_code") if isinstance(payload, dict) else None
+    try:
+        rc = int(rc_raw) if rc_raw is not None else None
+    except (TypeError, ValueError):
+        rc = None
+
+    err_msg = str((payload or {}).get("error") or "").strip()
+    if not err_msg and rc is not None:
+        err_msg = _EXIT_MESSAGES.get(rc, "")
+    if not err_msg:
+        tail = (raw_text or "").strip()[-240:]
+        err_msg = tail or f"GeminiDock 控制面请求失败（HTTP {status_code}）"
+
+    if rc is not None and str(rc) not in err_msg:
+        return f"{err_msg}（exit_code={rc}）"
+    return err_msg
+
+
+def _build_dock_client(
+    url: str,
+    timeout: httpx.Timeout,
+    transport: httpx.AsyncBaseTransport | None,
+) -> httpx.AsyncClient:
+    kwargs: dict[str, Any] = {
+        "base_url": url,
+        "trust_env": False,
+        "timeout": timeout,
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+    return httpx.AsyncClient(**kwargs)
+
+
+async def detect_gemini_dock_model(
+    settings: Settings,
+    *,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    url = resolve_gemini_dock_url(settings, base_url)
+    timeout = httpx.Timeout(20.0, connect=5.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.get("/v1/health")
+    except httpx.ConnectError as exc:
+        return {
+            "ok": False,
+            "model": "",
+            "raw_desc": "",
+            "error": f"无法连接本机 geminidockd 控制面（{url}）：{exc}",
+        }
+    except httpx.TimeoutException:
+        return {
+            "ok": False,
+            "model": "",
+            "raw_desc": "",
+            "error": f"连接 geminidockd 健康检查超时（{url}）",
+        }
+
+    data = _safe_parse_json(resp)
+    if resp.status_code != 200 or not data or data.get("ok") is False:
+        return {
+            "ok": False,
+            "model": "",
+            "raw_desc": "",
+            "error": _format_dock_error(resp.status_code, data, resp.text),
+        }
+
+    model = str(data.get("model") or "").strip()
+    return {
+        "ok": bool(model),
+        "model": model,
+        "raw_desc": model,
+        "error": "" if model else "未检测到当前模型名称",
+    }
+
+
+async def check_gemini_dock_health(
+    settings: Settings,
+    *,
+    base_url: str | None = None,
+    work_dir: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    url = resolve_gemini_dock_url(settings, base_url or work_dir)
+    timeout = httpx.Timeout(20.0, connect=5.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.get("/v1/health")
+    except httpx.ConnectError as exc:
+        raise GeminiDockError(
+            f"无法连接本机 geminidockd 控制面（{url}），请确认 GeminiDock 常驻服务已启动"
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise GeminiDockError(f"连接 geminidockd 健康检查超时（{url}）") from exc
+
+    data = _safe_parse_json(resp)
+    if resp.status_code != 200 or not data or data.get("ok") is False:
+        raise GeminiDockError(_format_dock_error(resp.status_code, data, resp.text))
+
+    daemon_info = data.get("daemon") if isinstance(data.get("daemon"), dict) else {}
+    daemon_ver = str(daemon_info.get("version") or "2.0").strip()
+    model = str(data.get("model") or "").strip()
+    return {
+        "ok": True,
+        "model": model or DEFAULT_GEMINI_DOCK_MODEL,
+        "daemon_url": url,
+        "mount_dir": str(data.get("mount_dir") or ""),
+        "pool": data.get("pool") if isinstance(data.get("pool"), dict) else {},
+        "scheduler": data.get("scheduler") if isinstance(data.get("scheduler"), dict) else {},
+        "reply_preview": f"GeminiDock v{daemon_ver} 就绪（模型：{model or '当前所选'}）",
+    }
+
+
+async def ask_via_gemini_dock(
+    settings: Settings,
+    *,
+    system_instruction: str,
+    prompt: str,
+    title: str = "",
+    history: list[dict[str, str]] | None = None,
+    model: str = "",
+    base_url: str | None = None,
+    timeout_min: float | None = None,
+    isolation: str = "lane_reusable",
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    url = resolve_gemini_dock_url(settings, base_url)
+    t_min = float(timeout_min if timeout_min is not None else settings.gemini_dock_timeout_min)
+
+    raw_model = (model or "").strip()
+    req_model = "" if raw_model in ("", DEFAULT_GEMINI_DOCK_MODEL) else raw_model
+
+    clean_history: list[dict[str, str]] = []
+    if history:
+        for turn in history:
+            if not isinstance(turn, dict):
+                continue
+            role = str(turn.get("role") or "").strip()
+            content = str(turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                clean_history.append({"role": role, "content": content})
+
+    payload: dict[str, Any] = {
+        "app_id": DEFAULT_GEMINI_DOCK_APP_ID,
+        "lane": DEFAULT_GEMINI_DOCK_APP_ID,
+        "isolation": isolation,
+        "priority": 0,
+        "system": (system_instruction or "").strip(),
+        "prompt": (prompt or "").strip(),
+        "history": clean_history,
+        "model": req_model,
+        "require_model": False,
+        "allow_model_switch": bool(req_model),
+        "timeout_min": t_min,
+        "max_turns": 8,
+        "reserve_sec": float(settings.gemini_dock_reserve_sec),
+        "title": (title or DEFAULT_GEMINI_DOCK_APP_ID).strip()[:80],
+    }
+
+    timeout = httpx.Timeout(t_min * 60.0 + 60.0, connect=10.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.post("/v1/prompts/run", json=payload)
+    except httpx.ConnectError as exc:
+        raise GeminiDockError(
+            f"无法连接本机 geminidockd 控制面（{url}），请确认 GeminiDock 常驻服务已启动"
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise GeminiDockError(f"GeminiDock 请求超时（{t_min:.0f} 分钟）") from exc
+
+    data = _safe_parse_json(resp)
+    if resp.status_code != 200 or not data or data.get("ok") is False:
+        raise GeminiDockError(_format_dock_error(resp.status_code, data, resp.text))
+
+    reply = str(data.get("reply") or "").strip()
+    if not reply:
+        raise GeminiDockError("GeminiDock 返回的 reply 为空")
+
+    resp_model = str(data.get("model") or req_model or DEFAULT_GEMINI_DOCK_MODEL).strip()
+    return {
+        "ok": True,
+        "reply": reply,
+        "model": resp_model,
+        "job_id": str(data.get("job_id") or ""),
+        "conv_id": str(data.get("conv_id") or ""),
+        "reused_slot": bool(data.get("reused_slot", False)),
+        "lane": str(data.get("lane") or DEFAULT_GEMINI_DOCK_APP_ID),
+    }

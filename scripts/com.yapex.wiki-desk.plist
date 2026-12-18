@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.yapex.wiki-desk</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/yapex/Applications/WikiDeskServer.app/Contents/MacOS/WikiDeskServer</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>8785</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/yapex/workspace/wiki-desk</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/yapex</string>
+    <key>PATH</key>
+    <string>/Users/yapex/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>WIKI_DESK_BIN</key>
+    <string>/Users/yapex/workspace/wiki-desk/.venv/bin/wiki-desk</string>
+    <key>WIKI_DESK_T3_PROJECT</key>
+    <string>/Users/yapex/.local/state/wiki-desk/t3-desk-room</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/yapex/Library/Logs/wiki-desk.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/yapex/Library/Logs/wiki-desk.stderr.log</string>
+</dict>
+</plist>

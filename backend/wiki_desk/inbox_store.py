@@ -1,0 +1,551 @@
+"""SQLite + filesystem inbox document store (compatible with ask-ai-inline /api/docs and /d/{doc_id})."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from .config import Settings
+from .inbox_renderer import detect_format, extract_text_from_html, infer_title_from_html, render_markdown_text
+
+DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,47}$")
+ALLOWED_ASSET_EXTS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".svg",
+        ".ico",
+        ".bmp",
+        ".css",
+        ".js",
+        ".mjs",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".json",
+    }
+)
+_UNSET = object()
+
+
+class DocumentNotFoundError(Exception):
+    pass
+
+
+class InvalidDocumentError(ValueError):
+    pass
+
+
+class AccessDeniedError(Exception):
+    pass
+
+
+class PayloadTooLargeError(Exception):
+    pass
+
+
+def validate_doc_id(doc_id: str) -> str:
+    cleaned = (doc_id or "").strip()
+    if not DOC_ID_RE.match(cleaned):
+        raise DocumentNotFoundError(f"Unknown or invalid document id: {doc_id!r}")
+    return cleaned
+
+
+def _safe_asset_relpath(raw_rel: str, *, strip_assets_prefix: bool = False) -> Path:
+    if not raw_rel or "\x00" in raw_rel:
+        raise AccessDeniedError("Empty or invalid asset path")
+    decoded = unquote(raw_rel).replace("\\", "/")
+    if "\x00" in decoded or decoded.startswith("/"):
+        raise AccessDeniedError("Absolute or invalid asset path is forbidden")
+    if strip_assets_prefix and decoded.startswith("assets/"):
+        decoded = decoded[len("assets/") :]
+    parts = [p for p in decoded.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise AccessDeniedError("Path traversal in asset path is forbidden")
+    rel = Path(*parts)
+    ext = rel.suffix.lower()
+    if ext not in ALLOWED_ASSET_EXTS:
+        raise AccessDeniedError(f"Asset extension not permitted: {ext or '(none)'}")
+    return rel
+
+
+class InboxStore:
+    """Stores submitted HTML/Markdown report snapshots in wiki_desk.sqlite and inbox_docs/."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.docs_dir = settings.inbox_docs_dir
+        self.db_path = settings.db_path
+        self._lock = threading.Lock()
+        self._init_storage()
+
+    def _connect(self) -> sqlite3.Connection:
+        con = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        con.row_factory = sqlite3.Row
+        return con
+
+    def _init_storage(self) -> None:
+        self.docs_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._connect() as con:
+            con.execute("PRAGMA journal_mode=WAL;")
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inbox_documents (
+                    doc_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    source_key TEXT UNIQUE,
+                    source_hint TEXT,
+                    thread_id TEXT,
+                    thread_link TEXT,
+                    question_count INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    last_opened_at REAL NOT NULL,
+                    last_asked_at REAL,
+                    backend TEXT NOT NULL DEFAULT 't3',
+                    backend_meta TEXT
+                );
+                """
+            )
+            con.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_inbox_recency
+                ON inbox_documents(pinned DESC, last_opened_at DESC, updated_at DESC);
+                """
+            )
+            con.commit()
+
+    @staticmethod
+    def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
+        if isinstance(raw, dict):
+            return raw
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @classmethod
+    def _serialize(cls, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        doc_id = r["doc_id"]
+        last_asked = r["last_asked_at"]
+        last_interacted = max(
+            float(r["last_opened_at"] or 0.0),
+            float(last_asked or 0.0),
+            float(r["updated_at"] or 0.0),
+        )
+        return {
+            "doc_id": doc_id,
+            "title": r["title"],
+            "format": r["format"],
+            "source_key": r["source_key"],
+            "source_hint": r["source_hint"],
+            "thread_id": r["thread_id"],
+            "thread_link": r["thread_link"],
+            "question_count": int(r["question_count"] or 0),
+            "pinned": bool(r["pinned"]),
+            "byte_size": int(r["byte_size"] or 0),
+            "created_at": float(r["created_at"]),
+            "updated_at": float(r["updated_at"]),
+            "last_opened_at": float(r["last_opened_at"]),
+            "last_asked_at": float(last_asked) if last_asked is not None else None,
+            "last_interacted_at": last_interacted,
+            "backend": (r.get("backend") or "t3"),
+            "backend_meta": cls._parse_json_dict(r.get("backend_meta")),
+            "url_path": f"/d/{doc_id}",
+            "raw_url": f"/d/{doc_id}/raw",
+        }
+
+    def _decode_assets(self, assets: dict[str, str] | None, html_bytes_len: int) -> list[tuple[Path, bytes]]:
+        if not assets:
+            return []
+        if not isinstance(assets, dict):
+            raise InvalidDocumentError("assets must be a mapping of relative path -> base64 data")
+
+        decoded: list[tuple[Path, bytes]] = []
+        total_bytes = html_bytes_len
+        for raw_key, b64_val in assets.items():
+            rel = _safe_asset_relpath(str(raw_key), strip_assets_prefix=True)
+            if not isinstance(b64_val, str) or not b64_val.strip():
+                raise InvalidDocumentError(f"Asset {raw_key!r} must be a non-empty base64 string")
+            payload_str = b64_val.strip()
+            if payload_str.startswith("data:") and "," in payload_str:
+                payload_str = payload_str.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(payload_str, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise InvalidDocumentError(f"Invalid base64 data for asset {raw_key!r}: {exc}") from exc
+            total_bytes += len(raw_bytes)
+            if total_bytes > self.settings.inbox_max_content_bytes:
+                raise PayloadTooLargeError("Submitted document and assets exceed max_content_bytes")
+            decoded.append((rel, raw_bytes))
+        return decoded
+
+    def _write_doc_files(
+        self,
+        doc_id: str,
+        rendered_html: str,
+        context_text: str,
+        raw_markdown: str | None,
+        assets: list[tuple[Path, bytes]],
+    ) -> int:
+        doc_dir = self.docs_dir / doc_id
+        staging_dir = self.docs_dir / f".staging-{doc_id}-{os.getpid()}-{threading.get_ident()}"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            html_bytes = rendered_html.encode("utf-8")
+            ctx_bytes = context_text.encode("utf-8")
+            (staging_dir / "index.html").write_bytes(html_bytes)
+            (staging_dir / "context.txt").write_bytes(ctx_bytes)
+            if raw_markdown is not None:
+                (staging_dir / "source.md").write_text(raw_markdown, encoding="utf-8")
+
+            assets_root = staging_dir / "assets"
+            total_asset_bytes = 0
+            for rel, data in assets:
+                target = assets_root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                total_asset_bytes += len(data)
+
+            if doc_dir.exists():
+                backup_dir = self.docs_dir / f".backup-{doc_id}-{os.getpid()}"
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                os.replace(doc_dir, backup_dir)
+                try:
+                    os.replace(staging_dir, doc_dir)
+                except Exception:
+                    os.replace(backup_dir, doc_dir)
+                    raise
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            else:
+                os.replace(staging_dir, doc_dir)
+            return len(html_bytes) + total_asset_bytes
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _prune_overflow_locked(self, con: sqlite3.Connection) -> list[str]:
+        keep = max(1, int(self.settings.inbox_retention_limit))
+        rows = con.execute(
+            """
+            SELECT doc_id FROM inbox_documents
+            WHERE pinned = 0
+            ORDER BY MAX(last_opened_at, COALESCE(last_asked_at, 0), updated_at) DESC, doc_id DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (keep,),
+        ).fetchall()
+        pruned_ids: list[str] = []
+        for r in rows:
+            old_id = r["doc_id"]
+            con.execute("DELETE FROM inbox_documents WHERE doc_id = ?", (old_id,))
+            pruned_ids.append(old_id)
+        return pruned_ids
+
+    def submit_document(
+        self,
+        *,
+        content: str,
+        format: str = "auto",
+        title: str | None = None,
+        source_key: str | None = None,
+        source_hint: str | None = None,
+        assets: dict[str, str] | None = None,
+        reset_thread: bool = False,
+        companion_backend: str | None = None,
+        geminidock_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(content, str) or not content.strip():
+            raise InvalidDocumentError("Document content cannot be empty")
+        raw_bytes_len = len(content.encode("utf-8"))
+        if raw_bytes_len > self.settings.inbox_max_content_bytes:
+            raise PayloadTooLargeError("Document content exceeds max_content_bytes")
+
+        norm_backend: str | None = None
+        if companion_backend is not None and str(companion_backend).strip():
+            norm_backend = str(companion_backend).strip().lower()
+        meta_json = json.dumps(geminidock_meta, ensure_ascii=False) if isinstance(geminidock_meta, dict) else None
+
+        fmt = detect_format(content, format)
+        title_clean = (title or "").strip() or None
+        raw_md: str | None = None
+        if fmt == "markdown":
+            rendered_html, resolved_title = render_markdown_text(content, title=title_clean)
+            context_text = content.strip()
+            raw_md = content.lstrip("\ufeff")
+        else:
+            rendered_html = content
+            resolved_title = title_clean or infer_title_from_html(content)
+            context_text = extract_text_from_html(content) or content.strip()
+        resolved_title = resolved_title[:160]
+
+        decoded_assets = self._decode_assets(assets, raw_bytes_len)
+
+        src_key = (source_key or "").strip() or None
+        src_hint = (source_hint or "").strip() or None
+        now = time.time()
+        pruned_ids: list[str] = []
+
+        with self._lock, self._connect() as con:
+            existing = None
+            if src_key:
+                existing = con.execute(
+                    "SELECT * FROM inbox_documents WHERE source_key = ?",
+                    (src_key,),
+                ).fetchone()
+
+            if existing is not None:
+                doc_id = existing["doc_id"]
+                byte_size = self._write_doc_files(doc_id, rendered_html, context_text, raw_md, decoded_assets)
+                existing_backend = existing["backend"] or "t3"
+                next_backend = norm_backend or existing_backend
+                next_meta_json = meta_json if geminidock_meta is not None else existing["backend_meta"]
+                if reset_thread:
+                    con.execute(
+                        """
+                        UPDATE inbox_documents
+                        SET title = ?, format = ?, source_hint = ?,
+                            thread_id = NULL, thread_link = NULL, question_count = 0,
+                            byte_size = ?, updated_at = ?, last_opened_at = ?,
+                            backend = ?, backend_meta = ?
+                        WHERE doc_id = ?
+                        """,
+                        (
+                            resolved_title,
+                            fmt,
+                            src_hint or existing["source_hint"],
+                            byte_size,
+                            now,
+                            now,
+                            next_backend,
+                            next_meta_json,
+                            doc_id,
+                        ),
+                    )
+                else:
+                    con.execute(
+                        """
+                        UPDATE inbox_documents
+                        SET title = ?, format = ?, source_hint = COALESCE(?, source_hint),
+                            byte_size = ?, updated_at = ?, last_opened_at = ?,
+                            backend = ?, backend_meta = ?
+                        WHERE doc_id = ?
+                        """,
+                        (
+                            resolved_title,
+                            fmt,
+                            src_hint,
+                            byte_size,
+                            now,
+                            now,
+                            next_backend,
+                            next_meta_json,
+                            doc_id,
+                        ),
+                    )
+            else:
+                doc_id = secrets.token_hex(5)
+                while con.execute("SELECT 1 FROM inbox_documents WHERE doc_id = ?", (doc_id,)).fetchone():
+                    doc_id = secrets.token_hex(5)
+                byte_size = self._write_doc_files(doc_id, rendered_html, context_text, raw_md, decoded_assets)
+                eff_backend = norm_backend or "t3"
+                con.execute(
+                    """
+                    INSERT INTO inbox_documents (
+                        doc_id, title, format, source_key, source_hint,
+                        thread_id, thread_link, question_count, pinned,
+                        byte_size, created_at, updated_at, last_opened_at, last_asked_at,
+                        backend, backend_meta
+                    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?, ?, NULL, ?, ?)
+                    """,
+                    (
+                        doc_id,
+                        resolved_title,
+                        fmt,
+                        src_key,
+                        src_hint,
+                        byte_size,
+                        now,
+                        now,
+                        now,
+                        eff_backend,
+                        meta_json,
+                    ),
+                )
+                pruned_ids = self._prune_overflow_locked(con)
+
+            row = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (doc_id,)).fetchone()
+            con.commit()
+            for old_id in pruned_ids:
+                shutil.rmtree(self.docs_dir / old_id, ignore_errors=True)
+            return self._serialize(row)
+
+    def list_recent(self, *, limit: int | None = None, query: str = "") -> list[dict[str, Any]]:
+        eff_limit = self.settings.inbox_history_limit if limit is None else int(limit)
+        eff_limit = max(1, min(eff_limit, 200))
+        q_norm = (query or "").strip().lower()
+
+        with self._lock, self._connect() as con:
+            if q_norm:
+                like = f"%{q_norm}%"
+                rows = con.execute(
+                    """
+                    SELECT * FROM inbox_documents
+                    WHERE LOWER(title) LIKE ?
+                       OR LOWER(COALESCE(source_hint, '')) LIKE ?
+                       OR LOWER(doc_id) LIKE ?
+                    ORDER BY pinned DESC, MAX(last_opened_at, COALESCE(last_asked_at, 0), updated_at) DESC, doc_id DESC
+                    LIMIT ?
+                    """,
+                    (like, like, like, eff_limit),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    """
+                    SELECT * FROM inbox_documents
+                    ORDER BY pinned DESC, MAX(last_opened_at, COALESCE(last_asked_at, 0), updated_at) DESC, doc_id DESC
+                    LIMIT ?
+                    """,
+                    (eff_limit,),
+                ).fetchall()
+        return [self._serialize(r) for r in rows]
+
+    def get_doc(self, doc_id: str, *, touch: bool = False) -> dict[str, Any]:
+        clean_id = validate_doc_id(doc_id)
+        with self._lock, self._connect() as con:
+            row = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise DocumentNotFoundError(f"Document not found: {clean_id}")
+            if touch:
+                now = time.time()
+                con.execute(
+                    "UPDATE inbox_documents SET last_opened_at = ? WHERE doc_id = ?",
+                    (now, clean_id),
+                )
+                con.commit()
+                row = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+        return self._serialize(row)
+
+    def update_doc(
+        self,
+        doc_id: str,
+        *,
+        pinned: bool | None = None,
+        title: str | None = None,
+        thread_id: Any = _UNSET,
+        thread_link: Any = _UNSET,
+    ) -> dict[str, Any]:
+        clean_id = validate_doc_id(doc_id)
+        with self._lock, self._connect() as con:
+            row = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise DocumentNotFoundError(f"Document not found: {clean_id}")
+
+            updates: list[str] = []
+            params: list[Any] = []
+            if pinned is not None:
+                updates.append("pinned = ?")
+                params.append(1 if pinned else 0)
+            if title is not None:
+                t_clean = title.strip()
+                if not t_clean:
+                    raise InvalidDocumentError("Document title cannot be empty")
+                updates.append("title = ?")
+                params.append(t_clean[:160])
+            cleared_thread = False
+            if thread_id is not _UNSET:
+                if thread_id is None or str(thread_id).strip() == "":
+                    cleared_thread = True
+                    updates.extend(["thread_id = NULL", "thread_link = NULL", "question_count = 0"])
+                else:
+                    updates.append("thread_id = ?")
+                    params.append(str(thread_id).strip())
+            if thread_link is not _UNSET and not cleared_thread:
+                link_clean = str(thread_link).strip() if thread_link else None
+                updates.append("thread_link = ?")
+                params.append(link_clean)
+
+            if updates:
+                params.append(clean_id)
+                con.execute(f"UPDATE inbox_documents SET {', '.join(updates)} WHERE doc_id = ?", params)
+                con.commit()
+                row = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+        return self._serialize(row)
+
+    def delete_doc(self, doc_id: str) -> None:
+        clean_id = validate_doc_id(doc_id)
+        with self._lock, self._connect() as con:
+            cur = con.execute("DELETE FROM inbox_documents WHERE doc_id = ?", (clean_id,))
+            if cur.rowcount == 0:
+                raise DocumentNotFoundError(f"Document not found: {clean_id}")
+            con.commit()
+        shutil.rmtree(self.docs_dir / clean_id, ignore_errors=True)
+
+    def record_question(self, doc_id: str) -> None:
+        clean_id = validate_doc_id(doc_id)
+        now = time.time()
+        with self._lock, self._connect() as con:
+            con.execute(
+                "UPDATE inbox_documents SET question_count = question_count + 1, last_asked_at = ? WHERE doc_id = ?",
+                (now, clean_id),
+            )
+            con.commit()
+
+    def get_raw_html_path(self, doc_id: str) -> Path:
+        clean_id = validate_doc_id(doc_id)
+        self.get_doc(clean_id, touch=False)
+        html_path = self.docs_dir / clean_id / "index.html"
+        if not html_path.is_file():
+            raise DocumentNotFoundError(f"Rendered HTML missing for document: {clean_id}")
+        return html_path
+
+    def read_source_markdown(self, doc_id: str) -> str | None:
+        clean_id = validate_doc_id(doc_id)
+        md_path = self.docs_dir / clean_id / "source.md"
+        if md_path.is_file():
+            return md_path.read_text(encoding="utf-8", errors="replace")
+        return None
+
+    def read_context_text(self, doc_id: str) -> str:
+        clean_id = validate_doc_id(doc_id)
+        ctx_path = self.docs_dir / clean_id / "context.txt"
+        if ctx_path.is_file():
+            return ctx_path.read_text(encoding="utf-8", errors="replace")
+        return ""
+
+    def get_asset_path(self, doc_id: str, rel_path: str) -> Path:
+        clean_id = validate_doc_id(doc_id)
+        self.get_doc(clean_id, touch=False)
+        rel = _safe_asset_relpath(rel_path, strip_assets_prefix=False)
+        assets_root = (self.docs_dir / clean_id / "assets").resolve()
+        candidate = (assets_root / rel).resolve()
+        if not candidate.is_relative_to(assets_root):
+            raise AccessDeniedError("Asset path escapes document directory")
+        if not candidate.is_file():
+            raise DocumentNotFoundError(f"Asset not found: {rel_path}")
+        return candidate

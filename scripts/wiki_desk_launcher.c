@@ -1,0 +1,86 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static volatile sig_atomic_t g_child_pid = -1;
+
+static void forward_signal(int sig) {
+    pid_t pid = (pid_t)g_child_pid;
+    if (pid > 0) {
+        kill(pid, sig);
+    }
+}
+
+int main(int argc, char *argv[]) {
+    const char *target = getenv("WIKI_DESK_BIN");
+    if (!target || !target[0]) {
+        target = "/Users/yapex/workspace/wiki-desk/.venv/bin/wiki-desk";
+    }
+
+    char **spawn_argv = calloc((size_t)argc + 1, sizeof(char *));
+    if (!spawn_argv) {
+        perror("WikiDeskServer: calloc");
+        return 1;
+    }
+    spawn_argv[0] = (char *)target;
+    for (int i = 1; i < argc; i++) {
+        spawn_argv[i] = argv[i];
+    }
+    spawn_argv[argc] = NULL;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = forward_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    sigset_t block_set, old_set;
+    sigemptyset(&block_set);
+    sigaddset(&block_set, SIGTERM);
+    sigaddset(&block_set, SIGINT);
+    sigaddset(&block_set, SIGHUP);
+    sigprocmask(SIG_BLOCK, &block_set, &old_set);
+
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, target, NULL, NULL, spawn_argv, environ);
+    if (rc != 0) {
+        sigprocmask(SIG_SETMASK, &old_set, NULL);
+        fprintf(stderr, "WikiDeskServer: posix_spawn(%s) failed: %s\n", target, strerror(rc));
+        free(spawn_argv);
+        return 127;
+    }
+    g_child_pid = (sig_atomic_t)pid;
+    sigprocmask(SIG_SETMASK, &old_set, NULL);
+
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+
+    int wait_err = errno;
+    free(spawn_argv);
+
+    if (waited == -1) {
+        fprintf(stderr, "WikiDeskServer: waitpid failed: %s\n", strerror(wait_err));
+        return 1;
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}

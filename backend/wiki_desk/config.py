@@ -1,0 +1,446 @@
+"""Runtime configuration, LLM provider catalog, and default local Wiki discovery for wiki-desk."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8785
+DEFAULT_AI_MODE = "t3"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_T3_PROVIDER = "antigravity"
+DEFAULT_T3_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_DOCK_URL = "http://127.0.0.1:8790"
+DEFAULT_GEMINI_DOCK_APP_ID = "wiki_desk"
+
+GEMINI_MODEL_OPTIONS: list[dict[str, str]] = [
+    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash（快）"},
+    {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro（深度）"},
+    {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash Lite（极速）"},
+    {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview"},
+    {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro Preview"},
+]
+
+LLM_PROTOCOLS: tuple[str, ...] = ("t3", "gemini_dock", "openai_compatible", "anthropic", "gemini")
+LLM_TASK_SLOTS: tuple[str, ...] = ("qa", "writeback", "annotate")
+LLM_REASONING_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high")
+
+LLM_PROVIDER_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "id": "t3",
+        "label": "T3 Code（本机免配）",
+        "protocol": "t3",
+        "base_url": "",
+        "default_model": DEFAULT_T3_MODEL,
+        "requires_api_key": False,
+        "suggested_models": [DEFAULT_T3_MODEL, "gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5"],
+        "hint": "直接调用本机 T3 Code，无需 API Key",
+    },
+    {
+        "id": "gemini_dock",
+        "label": "GeminiDock（本机 Gemini.app 免配）",
+        "protocol": "gemini_dock",
+        "base_url": "",
+        "default_model": "gemini-app-current",
+        "requires_api_key": False,
+        "suggested_models": ["gemini-app-current", "Hydrogen"],
+        "hint": "经本机 geminidockd 控制面（127.0.0.1:8790）调用 Gemini.app，P0 交互泳道防串台、零 API 费",
+    },
+    {
+        "id": "magpie",
+        "label": "Magpie（本机高速网关·免Key）",
+        "protocol": "openai_compatible",
+        "base_url": "http://127.0.0.1:3425/v1",
+        "default_model": "group/routine",
+        "requires_api_key": False,
+        "reasoning_effort": "none",
+        "suggested_models": [
+            "group/routine",
+            "auto/deepseek-flash",
+            "zhipu/glm-5.3-flash",
+            "tokenhub/hy4-flash",
+            "zhipu/glm-5.4",
+        ],
+        "hint": "本机 3425 端口免 Key 流式网关，关闭思考可实现极速首字响应",
+    },
+    {
+        "id": "openai",
+        "label": "OpenAI 官方",
+        "protocol": "openai_compatible",
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4o-mini",
+        "requires_api_key": True,
+        "suggested_models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1", "o3-mini"],
+        "hint": "OpenAI Chat Completions 接口",
+    },
+    {
+        "id": "anthropic",
+        "label": "Anthropic Claude",
+        "protocol": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "default_model": "claude-sonnet-4-20250514",
+        "requires_api_key": True,
+        "suggested_models": [
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet-latest",
+            "claude-3-5-haiku-latest",
+        ],
+        "hint": "原生 Anthropic Messages 协议（x-api-key）",
+    },
+    {
+        "id": "gemini",
+        "label": "Google Gemini 原生",
+        "protocol": "gemini",
+        "base_url": DEFAULT_GEMINI_BASE_URL,
+        "default_model": DEFAULT_GEMINI_MODEL,
+        "requires_api_key": True,
+        "suggested_models": [m["id"] for m in GEMINI_MODEL_OPTIONS],
+        "hint": "Google Gemini SSE 流式直连",
+    },
+    {
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "protocol": "openai_compatible",
+        "base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+        "requires_api_key": True,
+        "suggested_models": ["deepseek-chat", "deepseek-reasoner"],
+        "hint": "DeepSeek V3 / R1，适合长文精读与推理",
+    },
+    {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "protocol": "openai_compatible",
+        "base_url": "https://openrouter.ai/api/v1",
+        "default_model": "google/gemini-2.5-flash",
+        "requires_api_key": True,
+        "suggested_models": [
+            "google/gemini-2.5-flash",
+            "anthropic/claude-sonnet-4",
+            "openai/gpt-4o-mini",
+            "deepseek/deepseek-chat-v3-0324",
+        ],
+        "hint": "一个 Key 路由多家大模型",
+    },
+    {
+        "id": "dashscope",
+        "label": "通义千问 (DashScope)",
+        "protocol": "openai_compatible",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "default_model": "qwen-plus",
+        "requires_api_key": True,
+        "suggested_models": ["qwen-plus", "qwen-max", "qwen-turbo"],
+        "hint": "阿里云百炼 OpenAI 兼容模式",
+    },
+    {
+        "id": "moonshot",
+        "label": "Kimi (Moonshot)",
+        "protocol": "openai_compatible",
+        "base_url": "https://api.moonshot.cn/v1",
+        "default_model": "moonshot-v1-8k",
+        "requires_api_key": True,
+        "suggested_models": ["moonshot-v1-8k", "moonshot-v1-32k", "kimi-k2-0711-preview"],
+        "hint": "Moonshot 长上下文对话模型",
+    },
+    {
+        "id": "ollama",
+        "label": "Ollama 本机模型",
+        "protocol": "openai_compatible",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "default_model": "qwen2.5:14b",
+        "requires_api_key": False,
+        "suggested_models": ["qwen2.5:14b", "llama3.3", "gemma3"],
+        "hint": "本机局域网推理，无需 API Key",
+    },
+    {
+        "id": "custom_openai",
+        "label": "自定义兼容网关",
+        "protocol": "openai_compatible",
+        "base_url": "",
+        "default_model": "",
+        "requires_api_key": False,
+        "suggested_models": [],
+        "hint": "任意自建 vLLM / LiteLLM / OneAPI / NewAPI 等兼容端点",
+    },
+]
+
+
+def default_t3_model_catalog() -> list[dict[str, Any]]:
+    return [
+        {
+            "provider": "antigravity",
+            "label": "Antigravity · Google Gemini（免配置）",
+            "models": [
+                {
+                    "id": "gemini-4-hydrogen",
+                    "label": "Gemini 4 Hydrogen（默认）",
+                    "option_key": None,
+                    "options": [],
+                    "default_option": None,
+                },
+                {
+                    "id": "gemini-4-neon",
+                    "label": "Gemini 4 Neon",
+                    "option_key": "thought_level",
+                    "options": ["low", "medium", "high", "xhigh"],
+                    "default_option": "high",
+                },
+                {
+                    "id": "gemini-4-carbon",
+                    "label": "Gemini 4 Carbon",
+                    "option_key": None,
+                    "options": [],
+                    "default_option": None,
+                },
+                {
+                    "id": "gemini-pro-orchestrator-neon",
+                    "label": "Orchestrator (Neon)",
+                    "option_key": None,
+                    "options": [],
+                    "default_option": None,
+                },
+                {
+                    "id": "claude-sonnet-5-5",
+                    "label": "Claude Sonnet 5.5",
+                    "option_key": None,
+                    "options": [],
+                    "default_option": None,
+                },
+            ],
+        },
+        {
+            "provider": "pi",
+            "label": "Pi 路由组",
+            "models": [
+                {
+                    "id": "magpie/group/routine",
+                    "label": "routine · routing group",
+                    "option_key": "thinking",
+                    "options": ["high"],
+                    "default_option": "high",
+                },
+                {
+                    "id": "magpie/group/senior",
+                    "label": "senior · routing group",
+                    "option_key": "thinking",
+                    "options": ["low", "high", "max"],
+                    "default_option": "high",
+                },
+            ],
+        },
+    ]
+
+
+def filter_supported_options(
+    model_catalog: list[dict[str, Any]],
+    provider: str | None,
+    model: str | None,
+    options: dict[str, str] | None,
+) -> dict[str, str]:
+    raw = {k: str(v) for k, v in (options or {}).items() if str(v).strip()}
+    if not raw or not provider or not model:
+        return raw
+    for prov in model_catalog:
+        if prov.get("provider") != provider:
+            continue
+        for mod in prov.get("models") or []:
+            if mod.get("id") != model:
+                continue
+            allowed_key = mod.get("option_key")
+            if not allowed_key:
+                return {}
+            allowed_vals = mod.get("options") or []
+            return {
+                k: v
+                for k, v in raw.items()
+                if k == allowed_key and (not allowed_vals or v in allowed_vals)
+            }
+    return raw
+
+
+def load_t3_model_catalog() -> list[dict[str, Any]]:
+    override_path = os.environ.get("WIKI_DESK_MODELS_FILE", "").strip()
+    if override_path:
+        p = Path(os.path.expanduser(override_path))
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, list) and data:
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+    return default_t3_model_catalog()
+
+
+def default_wiki_profiles() -> list[dict[str, Any]]:
+    """Discover default local LLM Wiki profiles unless overridden by WIKI_DESK_WIKIS_JSON."""
+    env_raw = os.environ.get("WIKI_DESK_WIKIS_JSON")
+    if env_raw is not None:
+        raw_str = env_raw.strip()
+        if not raw_str:
+            return []
+        try:
+            parsed = json.loads(raw_str)
+            if isinstance(parsed, list):
+                return [item for item in parsed if isinstance(item, dict)]
+        except json.JSONDecodeError:
+            return []
+
+    profiles: list[dict[str, Any]] = []
+    workspace = Path.home() / "workspace"
+
+    yapex_dir = workspace / "yapex_ob"
+    if yapex_dir.is_dir():
+        profiles.append(
+            {
+                "id": "yapex_ob",
+                "name": "投研与认知库 (yapex_ob)",
+                "root_path": str(yapex_dir.resolve()),
+                "entry_page": "index.md",
+                "schema_page": "SCHEMA.md",
+                "agents_page": "AGENTS.md",
+                "log_page": "log.md",
+                "pinned_pages": ["index.md", "追踪台账.md", "定时任务台账.md", "SCHEMA.md", "log.md"],
+                "include_top": [],
+                "sort_order": 0,
+            }
+        )
+
+    buffett_dir = workspace / "warren_buffett_wiki"
+    if buffett_dir.is_dir():
+        profiles.append(
+            {
+                "id": "warren_buffett_wiki",
+                "name": "巴菲特知识库 (Buffett Wiki)",
+                "root_path": str(buffett_dir.resolve()),
+                "entry_page": "index.md",
+                "schema_page": "SCHEMA.md",
+                "agents_page": "",
+                "log_page": "wiki/log.md",
+                "pinned_pages": ["index.md", "SCHEMA.md", "wiki/log.md", "README.md"],
+                "include_top": ["index.md", "SCHEMA.md", "README.md", "log.md", "wiki", "raw", "docs"],
+                "sort_order": 1,
+            }
+        )
+
+    return profiles
+
+
+def _default_data_dir() -> Path:
+    env_dir = os.environ.get("WIKI_DESK_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".local" / "state" / "wiki-desk").resolve()
+
+
+def _default_t3_bin() -> str:
+    env_bin = os.environ.get("WIKI_DESK_T3_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("t3")
+    if found:
+        return found
+    return str(Path.home() / ".local" / "bin" / "t3")
+
+
+def _default_zg_bin() -> str:
+    env_bin = os.environ.get("WIKI_DESK_ZG_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("zg")
+    if found:
+        return found
+    return str(Path.home() / ".local" / "bin" / "zg")
+
+
+def _default_frontend_dist() -> Path:
+    repo_root = Path(__file__).resolve().parents[2]
+    return repo_root / "frontend" / "dist"
+
+
+def _default_gemini_dock_url() -> str:
+    for key in ("WIKI_DESK_GEMINI_DOCK_URL", "GEMINIDOCK_DAEMON_URL"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val.rstrip("/")
+    return DEFAULT_GEMINI_DOCK_URL
+
+
+@dataclass
+class Settings:
+    data_dir: Path = field(default_factory=_default_data_dir)
+    host: str = field(default_factory=lambda: os.environ.get("WIKI_DESK_HOST", DEFAULT_HOST))
+    port: int = field(default_factory=lambda: int(os.environ.get("WIKI_DESK_PORT", str(DEFAULT_PORT))))
+    ai_mode: str = field(default_factory=lambda: os.environ.get("WIKI_DESK_AI_MODE", DEFAULT_AI_MODE))
+    gemini_api_key: str = field(
+        default_factory=lambda: os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("GOOGLE_API_KEY")
+        or ""
+    )
+    gemini_model: str = field(
+        default_factory=lambda: os.environ.get("WIKI_DESK_GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    )
+    gemini_base_url: str = field(
+        default_factory=lambda: os.environ.get("WIKI_DESK_GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL)
+    )
+    t3_bin: str = field(default_factory=_default_t3_bin)
+    t3_project: str = field(default="")
+    t3_provider: str = field(
+        default_factory=lambda: os.environ.get("WIKI_DESK_T3_PROVIDER", DEFAULT_T3_PROVIDER)
+    )
+    t3_model: str = field(
+        default_factory=lambda: os.environ.get("WIKI_DESK_T3_MODEL", DEFAULT_T3_MODEL)
+    )
+    t3_model_catalog: list[dict[str, Any]] = field(default_factory=load_t3_model_catalog)
+    t3_timeout_sec: float = 240.0
+    zg_bin: str = field(default_factory=_default_zg_bin)
+    gemini_dock_url: str = field(default_factory=_default_gemini_dock_url)
+    gemini_dock_reserve_sec: float = field(
+        default_factory=lambda: float(os.environ.get("WIKI_DESK_GEMINI_DOCK_RESERVE_SEC", "0.0"))
+    )
+    gemini_dock_timeout_min: float = field(
+        default_factory=lambda: float(os.environ.get("WIKI_DESK_GEMINI_DOCK_TIMEOUT_MIN", "6.0"))
+    )
+    frontend_dist_dir: Path = field(default_factory=_default_frontend_dist)
+    inbox_history_limit: int = field(
+        default_factory=lambda: int(os.environ.get("WIKI_DESK_INBOX_HISTORY_LIMIT", "20"))
+    )
+    inbox_retention_limit: int = field(
+        default_factory=lambda: int(os.environ.get("WIKI_DESK_INBOX_RETENTION_LIMIT", "50"))
+    )
+    inbox_max_content_bytes: int = field(
+        default_factory=lambda: int(os.environ.get("WIKI_DESK_INBOX_MAX_BYTES", str(20 * 1024 * 1024)))
+    )
+
+    def __post_init__(self) -> None:
+        self.data_dir = Path(self.data_dir).expanduser().resolve()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        if not (self.t3_project or "").strip():
+            env_t3_proj = (
+                os.environ.get("WIKI_DESK_T3_PROJECT")
+                or os.environ.get("WIKI_DESK_PROJECT")
+                or ""
+            ).strip()
+            if env_t3_proj:
+                self.t3_project = str(Path(env_t3_proj).expanduser().resolve())
+            else:
+                room = (self.data_dir / "t3-desk-room").resolve()
+                room.mkdir(parents=True, exist_ok=True)
+                self.t3_project = str(room)
+        else:
+            self.t3_project = str(Path(self.t3_project).expanduser().resolve())
+        self.inbox_docs_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "wiki_desk.sqlite"
+
+    @property
+    def inbox_docs_dir(self) -> Path:
+        return self.data_dir / "inbox_docs"
