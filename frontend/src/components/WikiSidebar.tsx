@@ -524,7 +524,9 @@ export function WikiSidebar({
                               }
                             >
                               <span className="truncate">{f.name}</span>
-                              <span className="shrink-0 text-[10px] opacity-45 uppercase">{f.kind}</span>
+                              <span className="shrink-0 text-[10px] opacity-45 uppercase">
+                                {f.kind === 'pdf' && f.has_markdown ? 'PDF·MD' : f.kind}
+                              </span>
                             </button>
                           )
                         })}

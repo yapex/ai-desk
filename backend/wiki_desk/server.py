@@ -45,8 +45,9 @@ from .filings import (
     read_text_filing,
     require_existing_filing_path,
     resolve_entity_materials,
+    resolve_pdf_qa_excerpt,
 )
-from .mineru_client import get_mineru_queue_status, locate_quote_in_markdown
+from .mineru_client import get_mineru_queue_status
 from .gemini_dock_bridge import DEFAULT_GEMINI_DOCK_MODEL, GeminiDockError, ask_via_gemini_dock
 from .inbox_ingest import execute_inbox_ingest, plan_inbox_ingest
 from .inbox_store import (
@@ -846,32 +847,13 @@ def create_app(
             filing_fs = require_existing_filing_path(cfg, filing_rel)
             effective_page_path = filing_rel
             if filing_fs.suffix.lower() == ".pdf":
-                located: tuple[int | None, str] | None = None
-                sibling_md = filing_fs.with_suffix(".md")
-                if (
-                    req.quote
-                    and req.quote.strip()
-                    and (not req.page_number or req.page_number <= 0)
-                    and sibling_md.is_file()
-                    and sibling_md.stat().st_size > 0
-                ):
-                    def _locate_md() -> tuple[int | None, str] | None:
-                        md_text = sibling_md.read_text(encoding="utf-8", errors="replace")
-                        return locate_quote_in_markdown(md_text, req.quote)
-
-                    located = await _asyncio.to_thread(_locate_md)
-
-                if located is not None:
-                    pg_num, page_text = located
-                else:
-                    info = await _asyncio.to_thread(
-                        extract_pdf_page_text_prefer_md,
-                        cfg,
-                        filing_fs,
-                        req.page_number or 1,
-                    )
-                    page_text = info["text"]
-                    pg_num = info["page_number"]
+                pg_num, page_text = await _asyncio.to_thread(
+                    resolve_pdf_qa_excerpt,
+                    cfg,
+                    filing_fs,
+                    page_number=req.page_number,
+                    quote=req.quote,
+                )
             else:
                 page_text = await _asyncio.to_thread(read_text_filing, filing_fs, 16000)
                 pg_num = None

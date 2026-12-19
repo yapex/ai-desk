@@ -20,6 +20,80 @@ _DEFERRED_SECTION_RE = re.compile(
     r'^<!--\s*section-deferred:\s*id="([^"]+)"\s+pages="([^"]+)"\s+title="([^"]*)"\s+tier="([ABC])"\s*-->\s*$',
     re.MULTILINE,
 )
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_BASE64_MD_IMG_RE = re.compile(
+    r"!\[[^\]]*\]\(\s*data:image/[^)\s]+(?:\s+[^)]*)?\)",
+    re.IGNORECASE,
+)
+_BASE64_HTML_IMG_RE = re.compile(
+    r"<img\b[^>]*\bsrc\s*=\s*['\"]data:image/[^'\"]+['\"][^>]*/?>",
+    re.IGNORECASE,
+)
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+
+
+def normalize_filing_markdown(text: str) -> str:
+    """Apply canonical filing Markdown normalization (NFC, LF, strip inline base64, trim blanks)."""
+    if not text:
+        return ""
+    out = text.replace("\r\n", "\n").replace("\r", "\n")
+    out = unicodedata.normalize("NFC", out)
+    if "data:image/" in out.lower():
+        out = _BASE64_MD_IMG_RE.sub("", out)
+        out = _BASE64_HTML_IMG_RE.sub("", out)
+    lines = [line.rstrip() for line in out.split("\n")]
+    joined = _MULTI_BLANK_RE.sub("\n\n", "\n".join(lines)).strip()
+    return (joined + "\n") if joined else ""
+
+
+def has_meaningful_markdown_content(md_text: str) -> bool:
+    """Return True when Markdown contains non-whitespace content outside HTML comments."""
+    if not md_text:
+        return False
+    stripped = _HTML_COMMENT_RE.sub("", md_text).strip()
+    return bool(stripped)
+
+
+def has_page_markers(md_text: str) -> bool:
+    """Return True when Markdown contains at least one `<!-- page: N -->` marker."""
+    return bool(md_text and _PAGE_MARKER_RE.search(md_text))
+
+
+def has_unfinished_auto_sections(md_text: str) -> bool:
+    """Return True when progressive Markdown still has unconverted Tier A or Tier B sections."""
+    return any(sec.get("tier") in ("A", "B") for sec in parse_deferred_sections(md_text))
+
+
+def parse_page_range_spec(page_range: str, page_count: int = 0) -> list[int]:
+    """Expand a page range like '1-3, 5' into sorted 1-based page numbers."""
+    raw = (page_range or "").strip()
+    if not raw:
+        return []
+    pages: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            bounds = tok.split("-", 1)
+            try:
+                start = int(bounds[0].strip())
+                end = int(bounds[1].strip())
+            except ValueError:
+                continue
+            if end < start:
+                start, end = end, start
+            for pno in range(max(1, start), end + 1):
+                if page_count <= 0 or pno <= page_count:
+                    pages.add(pno)
+        else:
+            try:
+                pno = int(tok)
+            except ValueError:
+                continue
+            if pno >= 1 and (page_count <= 0 or pno <= page_count):
+                pages.add(pno)
+    return sorted(pages)
 
 
 def parse_deferred_sections(md_text: str) -> list[dict[str, str]]:
@@ -35,6 +109,131 @@ def parse_deferred_sections(md_text: str) -> list[dict[str, str]]:
         }
         for m in _DEFERRED_SECTION_RE.finditer(md_text)
     ]
+
+
+def find_deferred_section_for_page(md_text: str, page_number: int) -> dict[str, str] | None:
+    """Return the deferred section dict covering `page_number`, or None."""
+    target = int(page_number)
+    for sec in parse_deferred_sections(md_text):
+        if target in parse_page_range_spec(sec.get("pages") or ""):
+            return sec
+    return None
+
+
+def _parse_existing_pages(md_text: str) -> dict[int, str]:
+    pages: dict[int, str] = {}
+    if not md_text:
+        return pages
+    matches = list(_PAGE_MARKER_RE.finditer(md_text))
+    for idx, m in enumerate(matches):
+        pno = int(m.group(1))
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(md_text)
+        chunk = _DEFERRED_SECTION_RE.sub("", md_text[start:end]).strip()
+        pages[pno] = chunk
+    return pages
+
+
+def _escape_deferred_attr(value: str) -> str:
+    return (value or "").replace('"', "'").replace("-->", "—").replace("\n", " ").strip()
+
+
+def merge_pages_into_progressive_markdown(
+    existing_md: str,
+    new_pages: Sequence[dict[str, Any]],
+    *,
+    page_count: int,
+    fallback_md: str = "",
+) -> str:
+    """Merge newly converted pages into page-marked Markdown in strictly ascending page order."""
+    merged = _parse_existing_pages(existing_md)
+    deferred_meta: dict[int, tuple[str, str, str]] = {}
+    for sec in parse_deferred_sections(existing_md):
+        sec_id = sec.get("id") or ""
+        title = sec.get("title") or ""
+        tier = sec.get("tier") or "B"
+        if tier not in ("A", "B", "C"):
+            tier = "B"
+        for pno in parse_page_range_spec(sec.get("pages") or ""):
+            deferred_meta[pno] = (sec_id, title, tier)
+
+    has_numbered_new = False
+    for p in new_pages:
+        pno = p.get("page_number")
+        if pno is None:
+            continue
+        has_numbered_new = True
+        merged[int(pno)] = str(p.get("markdown") or "").strip()
+
+    if not has_numbered_new and not merged:
+        cleaned = normalize_filing_markdown(fallback_md)
+        return cleaned
+
+    total_pages = max([int(page_count or 0), *merged.keys(), *deferred_meta.keys()], default=0)
+    if total_pages <= 0:
+        return join_pages_markdown(new_pages, fallback_md)
+
+    orig_ranges_by_id: dict[str, set[int]] = {}
+    for pno, (sec_id, _t, _tier) in deferred_meta.items():
+        if sec_id:
+            orig_ranges_by_id.setdefault(sec_id, set()).add(pno)
+
+    parts: list[str] = []
+    missing_run: list[int] = []
+
+    def _flush_missing() -> None:
+        if not missing_run:
+            return
+        groups: list[tuple[int, int, str, str, str]] = []
+        run_start = run_end = missing_run[0]
+        cur_meta = deferred_meta.get(run_start)
+        for pno in missing_run[1:]:
+            meta = deferred_meta.get(pno)
+            if pno == run_end + 1 and meta == cur_meta:
+                run_end = pno
+                continue
+            rs, re_ = run_start, run_end
+            rng_str = f"{rs}-{re_}" if rs != re_ else str(rs)
+            if cur_meta is not None:
+                orig_id, title, tier = cur_meta
+                orig_set = orig_ranges_by_id.get(orig_id, set())
+                sec_id = orig_id if (orig_id and orig_set == set(range(rs, re_ + 1))) else f"{orig_id}-{rs}"
+            else:
+                sec_id = f"sec-deferred-{rng_str}"
+                title = f"待转换页 (p.{rng_str})"
+                tier = "B"
+            groups.append((rs, re_, sec_id, title, tier))
+            run_start = run_end = pno
+            cur_meta = meta
+        rs, re_ = run_start, run_end
+        rng_str = f"{rs}-{re_}" if rs != re_ else str(rs)
+        if cur_meta is not None:
+            orig_id, title, tier = cur_meta
+            orig_set = orig_ranges_by_id.get(orig_id, set())
+            sec_id = orig_id if (orig_id and orig_set == set(range(rs, re_ + 1))) else f"{orig_id}-{rs}"
+        else:
+            sec_id = f"sec-deferred-{rng_str}"
+            title = f"待转换页 (p.{rng_str})"
+            tier = "B"
+        groups.append((rs, re_, sec_id, title, tier))
+        for g_s, g_e, g_id, g_title, g_tier in groups:
+            g_rng = f"{g_s}-{g_e}" if g_s != g_e else str(g_s)
+            parts.append(
+                f'<!-- section-deferred: id="{_escape_deferred_attr(g_id)}" '
+                f'pages="{g_rng}" title="{_escape_deferred_attr(g_title)}" tier="{g_tier}" -->'
+            )
+        missing_run.clear()
+
+    for pno in range(1, total_pages + 1):
+        if pno in merged:
+            _flush_missing()
+            body = merged[pno]
+            parts.append(f"<!-- page: {pno} -->\n\n{body}" if body else f"<!-- page: {pno} -->")
+        else:
+            missing_run.append(pno)
+    _flush_missing()
+
+    return normalize_filing_markdown("\n\n".join(parts))
 
 
 def splice_deferred_section(
@@ -53,8 +252,15 @@ def splice_deferred_section(
         re.MULTILINE,
     )
     if target_pat.search(md_text):
-        return target_pat.sub(lambda _m: replacement, md_text, count=1).strip() + "\n"
-    return (md_text.rstrip() + "\n\n" + replacement + "\n") if md_text.strip() else (replacement + "\n")
+        return normalize_filing_markdown(target_pat.sub(lambda _m: replacement, md_text, count=1))
+    if has_page_markers(md_text) and any(p.get("page_number") is not None for p in pages):
+        return merge_pages_into_progressive_markdown(
+            md_text,
+            pages,
+            page_count=0,
+            fallback_md=fallback_md,
+        )
+    return normalize_filing_markdown((md_text.rstrip() + "\n\n" + replacement) if md_text.strip() else replacement)
 
 
 def get_mineru_queue_status(
@@ -141,19 +347,24 @@ def prioritize_pdf_in_mineru(
 
 
 def join_pages_markdown(pages: Sequence[dict[str, Any]], fallback_md: str = "") -> str:
-    """Join per-page Markdown with stable `<!-- page: N -->` markers for instant page slicing."""
-    parts: list[str] = []
+    """Join per-page Markdown with stable ascending `<!-- page: N -->` markers and canonical normalization."""
+    numbered: dict[int, str] = {}
+    unnumbered: list[str] = []
     for p in pages:
         pno = p.get("page_number")
         md = str(p.get("markdown") or "").strip()
         if pno is not None:
-            parts.append(f"<!-- page: {int(pno)} -->\n\n{md}" if md else f"<!-- page: {int(pno)} -->")
+            numbered[int(pno)] = md
         elif md:
-            parts.append(md)
+            unnumbered.append(md)
+    parts: list[str] = []
+    for pno in sorted(numbered):
+        md = numbered[pno]
+        parts.append(f"<!-- page: {pno} -->\n\n{md}" if md else f"<!-- page: {pno} -->")
+    parts.extend(unnumbered)
     if parts:
-        return unicodedata.normalize("NFC", "\n\n".join(parts)).strip() + "\n"
-    cleaned = unicodedata.normalize("NFC", (fallback_md or "").strip())
-    return (cleaned + "\n") if cleaned else ""
+        return normalize_filing_markdown("\n\n".join(parts))
+    return normalize_filing_markdown(fallback_md)
 
 
 def slice_markdown_page(md_text: str, page_number: int) -> str | None:

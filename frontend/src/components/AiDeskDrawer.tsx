@@ -17,10 +17,23 @@ import type { QACitation, QAMessage, QAThread, WikiPreset } from '../types'
 import { linkifyAiWikilinks } from '../utils/markdown'
 import { MarkdownArticle } from './MarkdownArticle'
 
+const DEFAULT_FILING_PROMPTS = [
+  '对照 Wiki 既有判断，这条披露是否构成印证或证伪？',
+  '拆解本页关键数据、会计口径变化与同比/环比驱动。',
+  '本页是否有管理层叙事漂移、指引收窄或潜在现金流风险？',
+]
+
+const DEFAULT_INBOX_PROMPTS = [
+  '对照当前 Wiki 判断，这份稿件是否值得入库，有没有冲突？',
+  '提炼本稿件的核心结论、关键数据依据与潜在反证风险。',
+  '哪些内容适合消化进既有公司活页，哪些更适合新开专题或留存 raw？',
+]
+
 interface AiDeskDrawerProps {
   open: boolean
   scopeType: 'wiki' | 'inbox' | 'filing'
   scopeId: string
+  wikiId?: string
   scopeLabel: string
   currentPagePath: string
   currentPageTitle: string
@@ -31,17 +44,20 @@ interface AiDeskDrawerProps {
     title?: string
   }
   pendingQuote: string
+  pendingQuestion?: string
   presets: WikiPreset[]
   activeThread: QAThread | null
   threads: QAThread[]
   activeBackendLabel: string
   onClearQuote: () => void
+  onClearPendingQuestion?: () => void
   onSelectThread: (threadId: string | null) => void
   onDeleteThread: (threadId: string) => void
   onThreadUpdated: (threadId: string) => Promise<void>
   onNavigateWikilink: (relPath: string) => void
   onResolveWikilink: (rawTarget: string) => void
   onOpenWriteback?: (msg: QAMessage) => void
+  onOpenRoutingSettings?: () => void
   onClose: () => void
   focusTrigger: number
 }
@@ -50,22 +66,26 @@ export function AiDeskDrawer({
   open,
   scopeType,
   scopeId,
+  wikiId,
   scopeLabel,
   currentPagePath,
   currentPageTitle,
   filingContext,
   pendingQuote,
+  pendingQuestion,
   presets,
   activeThread,
   threads,
   activeBackendLabel,
   onClearQuote,
+  onClearPendingQuestion,
   onSelectThread,
   onDeleteThread,
   onThreadUpdated,
   onNavigateWikilink,
   onResolveWikilink,
   onOpenWriteback,
+  onOpenRoutingSettings,
   onClose,
   focusTrigger,
 }: AiDeskDrawerProps) {
@@ -81,12 +101,52 @@ export function AiDeskDrawer({
   const abortRef = useRef<AbortController | null>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const listEndRef = useRef<HTMLDivElement>(null)
+  const scopeKey = `${scopeType}::${scopeId}::${filingContext?.filingPath || ''}`
+  const scopeKeyRef = useRef(scopeKey)
+  scopeKeyRef.current = scopeKey
+
+  useEffect(() => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setStreaming(false)
+    setStreamText('')
+    setStreamCitations([])
+    setStreamError(null)
+    setOptimisticUserMsg(null)
+    return () => {
+      abortRef.current?.abort()
+      abortRef.current = null
+    }
+  }, [scopeKey])
 
   useEffect(() => {
     if (open) {
       window.setTimeout(() => inputRef.current?.focus(), 60)
     }
   }, [open, focusTrigger])
+
+  useEffect(() => {
+    if (pendingQuestion) {
+      setInput(pendingQuestion)
+      onClearPendingQuestion?.()
+      window.setTimeout(() => inputRef.current?.focus(), 60)
+    }
+  }, [pendingQuestion, onClearPendingQuestion])
+
+  const hasRunningAssistant =
+    !streaming &&
+    Boolean(
+      activeThread?.messages?.some((m) => m.role === 'assistant' && m.status === 'running')
+    )
+
+  useEffect(() => {
+    if (!hasRunningAssistant || !activeThread?.id) return
+    const threadId = activeThread.id
+    const timer = window.setInterval(() => {
+      void onThreadUpdated(threadId)
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [hasRunningAssistant, activeThread?.id, onThreadUpdated])
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -99,6 +159,7 @@ export function AiDeskDrawer({
     if (!qText && !presetId) return
     if (streaming || !scopeId) return
 
+    const scopeKeySnap = scopeKeyRef.current
     const displayQ =
       qText || presets.find((p) => p.id === presetId)?.label || '执行分析'
     const usedQuote = pendingQuote.trim()
@@ -130,45 +191,60 @@ export function AiDeskDrawer({
         {
           scope_type: scopeType,
           scope_id: scopeId,
+          wiki_id: scopeType === 'inbox' ? wikiId || undefined : undefined,
           page_path: currentPagePath,
           quote: usedQuote,
           question: qText || undefined,
           preset: presetId,
-          include_current_page: includeCurrentPage,
+          include_current_page: scopeType === 'wiki' ? includeCurrentPage : undefined,
           thread_id: activeThread?.id || null,
           filing_path: scopeType === 'filing' ? filingContext?.filingPath : undefined,
-          page_number: scopeType === 'filing' ? filingContext?.pageNumber : undefined,
-          entity_path: scopeType === 'filing' ? filingContext?.entityPath : undefined,
+          page_number:
+            scopeType === 'filing' && filingContext?.pageNumber && filingContext.pageNumber > 0
+              ? filingContext.pageNumber
+              : undefined,
+          entity_path: scopeType === 'filing' ? filingContext?.entityPath || undefined : undefined,
         },
         {
           onMeta: (meta) => {
+            if (scopeKeyRef.current !== scopeKeySnap) return
             resolvedTid = meta.thread_id
             setStreamCitations(meta.citations || [])
           },
           onDelta: (delta) => {
+            if (scopeKeyRef.current !== scopeKeySnap) return
             setStreamText((prev) => prev + delta)
           },
           onDone: (done) => {
+            if (scopeKeyRef.current !== scopeKeySnap) return
             resolvedTid = done.thread_id
           },
           onError: (err) => {
+            if (scopeKeyRef.current !== scopeKeySnap) return
             setStreamError(err)
           },
         },
         ctrl.signal
       )
-      if (resolvedTid) {
+      if (resolvedTid && scopeKeyRef.current === scopeKeySnap) {
         await onThreadUpdated(resolvedTid)
       }
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if ((err as Error).name !== 'AbortError' && scopeKeyRef.current === scopeKeySnap) {
         setStreamError(err instanceof Error ? err.message : '请求失败')
+        if (resolvedTid) {
+          await onThreadUpdated(resolvedTid).catch(() => {})
+        }
       }
     } finally {
-      abortRef.current = null
-      setStreaming(false)
-      setStreamText('')
-      setOptimisticUserMsg(null)
+      if (abortRef.current === ctrl) {
+        abortRef.current = null
+      }
+      if (scopeKeyRef.current === scopeKeySnap) {
+        setStreaming(false)
+        setStreamText('')
+        setOptimisticUserMsg(null)
+      }
     }
   }
 
@@ -197,7 +273,23 @@ export function AiDeskDrawer({
             <span>AI 案头伴读</span>
           </div>
           <div className="truncate text-[11px] opacity-60">
-            {scopeLabel} · {activeBackendLabel}
+            <span>{scopeLabel}</span>
+            {scopeType === 'filing' && filingContext?.pageNumber ? (
+              <span> · p.{filingContext.pageNumber}</span>
+            ) : null}
+            <span> · </span>
+            {onOpenRoutingSettings ? (
+              <button
+                type="button"
+                onClick={onOpenRoutingSettings}
+                title="点击切换问答后端路由"
+                className="hover:underline"
+              >
+                {activeBackendLabel}
+              </button>
+            ) : (
+              <span>{activeBackendLabel}</span>
+            )}
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -277,7 +369,15 @@ export function AiDeskDrawer({
         {displayMessages.length === 0 && !streaming && (
           <div className="space-y-3 py-4">
             <div className="text-xs opacity-65 leading-relaxed">
-              可直接划选正文片段发问，或全库联动检索提问（自动携带当前库内 Top-6 相关笔记）。
+              {scopeType === 'filing'
+                ? filingContext?.pageNumber
+                  ? `可直接划选正文片段发问，或围绕当前第 ${filingContext.pageNumber} 页与关联 Wiki 判断交叉核验。`
+                  : '可直接划选正文片段发问，或结合关联 Wiki 判断对整份财报/纪要交叉核验。'
+                : scopeType === 'inbox'
+                  ? wikiId
+                    ? '可直接划选稿件片段发问，自动携带报告全文与当前知识库关联笔记进行审稿对照。'
+                    : '可直接划选稿件片段发问，围绕当前报告正文提炼与核查。'
+                  : '可直接划选正文片段发问，或全库联动检索提问（自动携带当前库内 Top-6 相关笔记）。'}
             </div>
             {scopeType === 'wiki' && presets.length > 0 && (
               <div className="space-y-1.5">
@@ -295,6 +395,72 @@ export function AiDeskDrawer({
                       }}
                     >
                       ✦ {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {scopeType === 'filing' && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold opacity-55">财报精读快捷提问</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {DEFAULT_FILING_PROMPTS.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => void sendQuestion(p)}
+                      className="rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium transition-colors hover:border-blue-400"
+                      style={{
+                        backgroundColor: 'var(--wd-surface-soft)',
+                        borderColor: 'var(--wd-border)',
+                      }}
+                    >
+                      ✦ {p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {scopeType === 'inbox' && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold opacity-55">收件箱审稿快捷提问</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {DEFAULT_INBOX_PROMPTS.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => void sendQuestion(p)}
+                      className="rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium transition-colors hover:border-blue-400"
+                      style={{
+                        backgroundColor: 'var(--wd-surface-soft)',
+                        borderColor: 'var(--wd-border)',
+                      }}
+                    >
+                      ✦ {p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {threads.length > 0 && !activeThread && (
+              <div className="space-y-1.5 pt-2 border-t" style={{ borderColor: 'var(--wd-border)' }}>
+                <div className="text-[11px] font-semibold opacity-55">
+                  历史对话（{threads.length}）
+                </div>
+                <div className="space-y-1">
+                  {threads.slice(0, 5).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => onSelectThread(t.id)}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs hover:border-blue-400"
+                      style={{
+                        backgroundColor: 'var(--wd-surface-soft)',
+                        borderColor: 'var(--wd-border)',
+                      }}
+                    >
+                      <span className="truncate">{t.title}</span>
+                      <span className="shrink-0 text-[10px] opacity-55">{t.message_count || 0}</span>
                     </button>
                   ))}
                 </div>
@@ -377,17 +543,36 @@ export function AiDeskDrawer({
                 </div>
               )}
 
-              <div className="ai-reply-prose">
-                <MarkdownArticle
-                  markdown={linkifyAiWikilinks(msg.content)}
-                  onNavigateWikilink={(p) => onNavigateWikilink(p)}
-                  onResolveWikilink={onResolveWikilink}
-                />
-              </div>
+              {msg.status === 'error' ? (
+                <div className="rounded-lg border border-red-300 bg-red-50/80 p-2.5 text-xs text-red-700">
+                  {msg.content || '模型请求失败'}
+                </div>
+              ) : msg.status === 'running' && !msg.content ? (
+                <div className="flex items-center gap-2 text-xs opacity-65">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                  后台仍在回答中，稍后自动刷新结果…
+                </div>
+              ) : (
+                <>
+                  <div className="ai-reply-prose">
+                    <MarkdownArticle
+                      markdown={linkifyAiWikilinks(msg.content)}
+                      onNavigateWikilink={(p) => onNavigateWikilink(p)}
+                      onResolveWikilink={onResolveWikilink}
+                    />
+                  </div>
+                  {msg.status === 'running' && (
+                    <div className="flex items-center gap-1.5 text-[11px] text-amber-700">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      后台仍在回答中，稍后自动刷新结果…
+                    </div>
+                  )}
+                </>
+              )}
 
-              {(msg.model_label || (onOpenWriteback && msg.status !== 'error' && msg.content)) && (
+              {(msg.model_label || (onOpenWriteback && msg.status !== 'error' && msg.status !== 'running' && msg.content)) && (
                 <div className="flex items-center justify-between gap-2 pt-1 border-t" style={{ borderColor: 'var(--wd-border)' }}>
-                  {onOpenWriteback && msg.status !== 'error' && msg.content ? (
+                  {onOpenWriteback && msg.status !== 'error' && msg.status !== 'running' && msg.content ? (
                     <button
                       type="button"
                       onClick={() => onOpenWriteback(msg)}
@@ -509,7 +694,13 @@ export function AiDeskDrawer({
                 void sendQuestion()
               }
             }}
-            placeholder="提问当前页、串联全库或挖掘新概念... (Enter 发送)"
+            placeholder={
+              scopeType === 'filing'
+                ? '结合财报与 Wiki 判断提问... (Enter 发送)'
+                : scopeType === 'inbox'
+                  ? '围绕当前稿件与 Wiki 审稿提问... (Enter 发送)'
+                  : '提问当前页、串联全库或挖掘新概念... (Enter 发送)'
+            }
             className="flex-1 resize-none bg-transparent text-xs outline-none leading-relaxed"
           />
           {streaming ? (

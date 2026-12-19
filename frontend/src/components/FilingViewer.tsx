@@ -31,12 +31,6 @@ import type {
   FilingScanSummary,
   ReaderPrefs,
 } from '../types'
-import {
-  ImmersiveInlineQAOverlays,
-  ImmersiveQATopPill,
-  useImmersiveInlineQA,
-  type WritebackSeedPayload,
-} from './ImmersiveInlineQA'
 import { MarkdownArticle } from './MarkdownArticle'
 import { FilingAnnotationPopover } from './filing/FilingAnnotationPopover'
 import { FilingScanOverviewModal } from './filing/FilingScanOverviewModal'
@@ -51,14 +45,17 @@ interface FilingViewerProps {
   loadingMeta: boolean
   prefs: ReaderPrefs
   filingPrefs: FilingPrefs
-  activeQaBackendLabel: string
+  aiOpen: boolean
   onBackToEntity: () => void
   onToggleSidebar: () => void
+  onToggleAi: () => void
   onJumpToWikiPage: (relPath: string) => void
-  onResolveWikilink: (rawTarget: string) => void
-  onOpenWriteback: (seed: WritebackSeedPayload) => void
+  onAskSelection: (quote: string, pageNumber: number) => void
+  onAskAnnotation: (ann: FilingAnnotation) => void
+  onPageChange?: (pageNumber: number) => void
+  onSelectionChangeCoarse?: (quote: string, pageNumber: number) => void
   onOpenFilingSettings: () => void
-  onOpenRoutingSettings: () => void
+  onMarkdownReady?: (relPath: string) => void
   onRegisterSwipeDocument?: (doc: Document) => () => void
 }
 
@@ -105,14 +102,17 @@ export function FilingViewer({
   loadingMeta,
   prefs,
   filingPrefs,
-  activeQaBackendLabel,
+  aiOpen,
   onBackToEntity,
   onToggleSidebar,
+  onToggleAi,
   onJumpToWikiPage,
-  onResolveWikilink,
-  onOpenWriteback,
+  onAskSelection,
+  onAskAnnotation,
+  onPageChange,
+  onSelectionChangeCoarse,
   onOpenFilingSettings,
-  onOpenRoutingSettings,
+  onMarkdownReady,
   onRegisterSwipeDocument,
 }: FilingViewerProps) {
   const [pdfDoc, setPdfDoc] = useState<any>(null)
@@ -141,7 +141,6 @@ export function FilingViewer({
   const [sectionsOpen, setSectionsOpen] = useState(false)
   const [showHighlights, setShowHighlights] = useState(true)
 
-  const [resolvedEntityPath, setResolvedEntityPath] = useState(entityPath)
   const [annotations, setAnnotations] = useState<FilingAnnotation[]>([])
   const [pageScans, setPageScans] = useState<FilingPageScanRecord[]>([])
   const [inflightPages, setInflightPages] = useState<number[]>([])
@@ -169,10 +168,10 @@ export function FilingViewer({
     x: number
     y: number
   } | null>(null)
-  const [coarseSelection, setCoarseSelection] = useState('')
 
   const visibleRatiosRef = useRef<Record<number, number>>({})
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const mdArticleRef = useRef<HTMLDivElement>(null)
   const prepassDebounceRef = useRef<number | null>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const iframeCleanupRef = useRef<(() => void) | null>(null)
@@ -180,6 +179,10 @@ export function FilingViewer({
   const pdfLoadedPathRef = useRef<string | null>(null)
   const mdReqSeqRef = useRef(0)
   const mdLoadedPathRef = useRef<string | null>(null)
+  const onMarkdownReadyRef = useRef(onMarkdownReady)
+  onMarkdownReadyRef.current = onMarkdownReady
+  const onSelectionChangeCoarseRef = useRef(onSelectionChangeCoarse)
+  onSelectionChangeCoarseRef.current = onSelectionChangeCoarse
 
   const pageCount = scanSummary?.total_pages || meta?.page_count || pdfDoc?.numPages || 1
 
@@ -194,29 +197,14 @@ export function FilingViewer({
     [pageCount]
   )
 
-  const qa = useImmersiveInlineQA({
-    scopeType: 'filing',
-    scopeId: wikiId,
-    filingPath: material.rel_path,
-    entityPath: resolvedEntityPath || entityPath,
-    currentPage: viewMode === 'pdf' ? currentPage : 0,
-    activeBackendLabel: activeQaBackendLabel,
-    coarseSelection,
-    onClearCoarseSelection: () => setCoarseSelection(''),
-    onJumpToPage: scrollToPage,
-    onJumpToWikiPage,
-    onResolveWikilink,
-    onOpenWriteback,
-    onOpenModelRouting: onOpenRoutingSettings,
-  })
+  useEffect(() => {
+    onPageChange?.(material.kind === 'pdf' && viewMode === 'pdf' ? currentPage : 0)
+  }, [material.kind, viewMode, currentPage, onPageChange])
 
   const refreshAnnotations = useCallback(async () => {
     if (!wikiId || material.kind !== 'pdf') return null
     try {
       const res = await api.getFilingAnnotations(wikiId, material.rel_path, entityPath)
-      if (res.resolved_entity_path !== undefined) {
-        setResolvedEntityPath(res.resolved_entity_path || entityPath)
-      }
       setAnnotations(res.annotations || [])
       setPageScans(res.page_scans || [])
       setInflightPages(res.inflight_pages || [])
@@ -251,6 +239,9 @@ export function FilingViewer({
         })
         setQueueProgress(res.queue_progress ?? null)
         mdLoadedPathRef.current = material.rel_path
+        if (res.md_path) {
+          onMarkdownReadyRef.current?.(material.rel_path)
+        }
       } catch (err) {
         if (mdReqSeqRef.current !== seq) return
         if (!silent) {
@@ -284,6 +275,9 @@ export function FilingViewer({
           page_count: res.page_count,
           deferred_count: res.deferred_sections?.length ?? 0,
         })
+        if (res.md_path) {
+          onMarkdownReadyRef.current?.(material.rel_path)
+        }
       } catch (err) {
         setPdfError(err instanceof Error ? err.message : '章节按需转换失败')
       } finally {
@@ -295,6 +289,7 @@ export function FilingViewer({
 
   const mdSegments = useMemo(() => splitDeferredSegments(textContent), [textContent])
 
+  // Reset document content/readers only when the filing path itself changes (not when entityPath resolves later).
   useEffect(() => {
     if (pdfTaskRef.current) {
       void pdfTaskRef.current.destroy()
@@ -312,7 +307,15 @@ export function FilingViewer({
     setViewMode('markdown')
     setCurrentPage(1)
     setPageInput('1')
-    setResolvedEntityPath(entityPath)
+    setSelectionPopup(null)
+    onSelectionChangeCoarseRef.current?.('', 0)
+    visibleRatiosRef.current = {}
+    iframeCleanupRef.current?.()
+    iframeCleanupRef.current = null
+  }, [material.rel_path])
+
+  // Reset wiki-linked annotation state when either filing path or resolved entity changes.
+  useEffect(() => {
     setAnnotations([])
     setPageScans([])
     setInflightPages([])
@@ -320,11 +323,6 @@ export function FilingViewer({
     setScanJob(null)
     setAnnotateErr(null)
     setActivePopover(null)
-    setSelectionPopup(null)
-    setCoarseSelection('')
-    visibleRatiosRef.current = {}
-    iframeCleanupRef.current?.()
-    iframeCleanupRef.current = null
   }, [material.rel_path, entityPath])
 
   useEffect(() => {
@@ -606,7 +604,7 @@ export function FilingViewer({
       typeof window !== 'undefined' &&
       window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
     if (isCoarse) {
-      setCoarseSelection(quote)
+      onSelectionChangeCoarseRef.current?.(quote, pg)
       setSelectionPopup(null)
     } else if (rect && (rect.width > 0 || rect.height > 0)) {
       setSelectionPopup({
@@ -617,6 +615,37 @@ export function FilingViewer({
       })
     }
   }, [])
+
+  const isMarkdownOrTextMode =
+    (material.kind === 'pdf' && viewMode === 'markdown') ||
+    material.kind === 'transcript' ||
+    material.ext === '.md' ||
+    material.ext === '.txt'
+
+  useEffect(() => {
+    if (!isMarkdownOrTextMode) return
+    const onSelectionChange = () => {
+      const container = mdArticleRef.current
+      if (!container) return
+      const isCoarse = window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
+      const sel = window.getSelection()
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        if (isCoarse) onSelectionChangeCoarseRef.current?.('', 0)
+        else setSelectionPopup(null)
+        return
+      }
+      if (!isCoarse) return
+      if (!container.contains(sel.getRangeAt(0).commonAncestorContainer)) return
+      const text = sel.toString().trim()
+      if (text.length < 2) {
+        onSelectionChangeCoarseRef.current?.('', 0)
+        return
+      }
+      onSelectionChangeCoarseRef.current?.(text.slice(0, 1200), 0)
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => document.removeEventListener('selectionchange', onSelectionChange)
+  }, [isMarkdownOrTextMode])
 
   const openAnnotationPopover = useCallback(
     (ann: FilingAnnotation, rect: DOMRect | null) => {
@@ -639,6 +668,7 @@ export function FilingViewer({
 
   useEffect(() => {
     return () => {
+      onSelectionChangeCoarseRef.current?.('', 0)
       iframeCleanupRef.current?.()
       iframeCleanupRef.current = null
     }
@@ -647,21 +677,56 @@ export function FilingViewer({
   const bindIframeSelection = () => {
     iframeCleanupRef.current?.()
     iframeCleanupRef.current = null
-    const doc = iframeRef.current?.contentDocument
-    if (!doc) return
+    const iframeEl = iframeRef.current
+    const doc = iframeEl?.contentDocument
+    if (!iframeEl || !doc) return
     const check = () => {
       const sel = doc.getSelection()
-      const text = sel ? sel.toString().trim() : ''
-      if (text.length >= 2) {
-        setCoarseSelection(text.slice(0, 1200))
+      const isCoarse = window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setSelectionPopup(null)
+        onSelectionChangeCoarseRef.current?.('', 0)
+        return
+      }
+      const text = sel.toString().trim()
+      if (text.length < 2) {
+        setSelectionPopup(null)
+        onSelectionChangeCoarseRef.current?.('', 0)
+        return
+      }
+      const clipped = text.slice(0, 1200)
+      if (isCoarse) {
+        onSelectionChangeCoarseRef.current?.(clipped, 0)
+        setSelectionPopup(null)
+        return
+      }
+      const rangeRect = sel.getRangeAt(0).getBoundingClientRect()
+      if (rangeRect.width > 0 || rangeRect.height > 0) {
+        const frameRect = iframeEl.getBoundingClientRect()
+        setSelectionPopup({
+          quote: clipped,
+          pageNumber: 0,
+          x: Math.min(
+            window.innerWidth - 110,
+            Math.max(90, frameRect.left + rangeRect.left + rangeRect.width / 2)
+          ),
+          y: Math.max(62, frameRect.top + rangeRect.top - 10),
+        })
+      }
+    }
+    const handleSelChange = () => {
+      if (window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches) {
+        check()
       }
     }
     doc.addEventListener('mouseup', check)
-    doc.addEventListener('selectionchange', check)
+    doc.addEventListener('touchend', check)
+    doc.addEventListener('selectionchange', handleSelChange)
     const detachSwipe = onRegisterSwipeDocument?.(doc)
     iframeCleanupRef.current = () => {
       doc.removeEventListener('mouseup', check)
-      doc.removeEventListener('selectionchange', check)
+      doc.removeEventListener('touchend', check)
+      doc.removeEventListener('selectionchange', handleSelChange)
       detachSwipe?.()
     }
   }
@@ -698,11 +763,9 @@ export function FilingViewer({
   const isComplete = pageCount > 0 && donePages >= pageCount && errorPages === 0
 
   const handleAskFromAnnotation = (ann: FilingAnnotation) => {
-    qa.openComposer({
-      quote: ann.quote,
-      pageNumber: ann.page_number,
-      questionSeed: `结合 AI 划线判断（「${ann.reason}」），进一步核实这条披露对投资判断的影响。`,
-    })
+    setActivePopover(null)
+    setOverviewOpen(false)
+    onAskAnnotation(ann)
   }
 
   return (
@@ -973,7 +1036,19 @@ export function FilingViewer({
             </>
           )}
 
-          <ImmersiveQATopPill qa={qa} />
+          <button
+            type="button"
+            onClick={onToggleAi}
+            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors"
+            style={
+              aiOpen
+                ? { backgroundColor: 'var(--wd-accent)', color: '#fff' }
+                : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
+            }
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>AI 案头</span>
+          </button>
         </div>
       </header>
 
@@ -1122,6 +1197,7 @@ export function FilingViewer({
           material.ext === '.md' ||
           material.ext === '.txt') && (
           <div
+            ref={mdArticleRef}
             className="mx-auto max-w-[820px] rounded-2xl border px-5 py-6 shadow-xs sm:px-10 sm:py-9"
             style={{
               backgroundColor: 'var(--wd-surface)',
@@ -1131,9 +1207,15 @@ export function FilingViewer({
             }}
             onMouseUp={() => {
               const sel = window.getSelection()
-              if (!sel || sel.isCollapsed || sel.rangeCount === 0) return
+              if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+                setSelectionPopup(null)
+                return
+              }
               const txt = sel.toString().trim()
-              if (txt.length < 2) return
+              if (txt.length < 2) {
+                setSelectionPopup(null)
+                return
+              }
               const rect = sel.getRangeAt(0).getBoundingClientRect()
               handlePdfTextSelected(txt.slice(0, 1200), 0, rect)
             }}
@@ -1257,7 +1339,12 @@ export function FilingViewer({
               const { quote, pageNumber } = selectionPopup
               setSelectionPopup(null)
               window.getSelection()?.removeAllRanges()
-              qa.openComposer({ quote, pageNumber })
+              try {
+                iframeRef.current?.contentDocument?.getSelection()?.removeAllRanges()
+              } catch {
+                // ignore
+              }
+              onAskSelection(quote, pageNumber)
             }}
             className="flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold text-white"
             style={{ backgroundColor: 'var(--wd-accent)' }}
@@ -1309,8 +1396,6 @@ export function FilingViewer({
           onAskFromAnnotation={handleAskFromAnnotation}
         />
       )}
-
-      <ImmersiveInlineQAOverlays qa={qa} />
     </div>
   )
 }

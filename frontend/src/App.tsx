@@ -9,6 +9,12 @@ import { WikiSidebar } from './components/WikiSidebar'
 import type { WritebackInboxDocInfo } from './components/WritebackModal'
 import { initPwaAutoUpdate } from './utils/pwaUpdate'
 import { useEdgeSwipeBack } from './utils/useEdgeSwipeBack'
+import {
+  formatCoarseSelectionFabLabel,
+  getInitialAiDeskOpen,
+  resolveAiDeskContext,
+  resolveAiDeskPresentation,
+} from './utils/aiDeskLayout'
 
 const FilingViewer = lazy(() =>
   import('./components/FilingViewer').then((m) => ({ default: m.FilingViewer }))
@@ -27,6 +33,7 @@ const WritebackModal = lazy(() =>
 )
 import type {
   AppConfig,
+  FilingAnnotation,
   FilingCatalogCompany,
   FilingMaterialItem,
   FilingMetaResponse,
@@ -87,6 +94,7 @@ export default function App() {
   } | null>(null)
   const [filingMeta, setFilingMeta] = useState<FilingMetaResponse | null>(null)
   const [loadingFilingMeta, setLoadingFilingMeta] = useState(false)
+  const [filingPageNumber, setFilingPageNumber] = useState(0)
 
   const [writebackOpen, setWritebackOpen] = useState(false)
   const [writebackMode, setWritebackMode] = useState<'create' | 'history'>('create')
@@ -127,9 +135,10 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   )
   const [aiOpen, setAiOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1280 : false
+    typeof window !== 'undefined' ? getInitialAiDeskOpen(window.innerWidth) : false
   )
   const [pendingQuote, setPendingQuote] = useState('')
+  const [pendingQuestion, setPendingQuestion] = useState('')
   const [coarseSelection, setCoarseSelection] = useState('')
   const [focusAiCounter, setFocusAiCounter] = useState(0)
 
@@ -208,13 +217,13 @@ export default function App() {
   )
 
   const loadThreads = useCallback(
-    async (scopeType: 'wiki' | 'inbox' | 'filing', scopeId: string) => {
+    async (scopeType: 'wiki' | 'inbox' | 'filing', scopeId: string, pagePath?: string) => {
       if (!scopeId) {
         setThreads([])
         return
       }
       try {
-        const res = await api.listQAThreads(scopeType, scopeId)
+        const res = await api.listQAThreads(scopeType, scopeId, pagePath)
         setThreads(res.threads || [])
       } catch (err) {
         console.warn('加载问答会话列表失败', err)
@@ -236,6 +245,43 @@ export default function App() {
       setLoadingFilings(false)
     }
   }, [reportError])
+
+  const handleFilingMarkdownReady = useCallback((relPath: string) => {
+    setFilingCatalog((prev) => {
+      let changed = false
+      const next = prev.map((comp) => {
+        let compChanged = false
+        const files = comp.files.map((f) => {
+          if (f.rel_path === relPath && !f.has_markdown) {
+            changed = true
+            compChanged = true
+            return { ...f, has_markdown: true }
+          }
+          return f
+        })
+        return compChanged ? { ...comp, files } : comp
+      })
+      return changed ? next : prev
+    })
+    setPageMaterials((prev) => {
+      if (!prev) return prev
+      let changed = false
+      const materials = prev.materials.map((m) => {
+        if (m.rel_path === relPath && !m.has_markdown) {
+          changed = true
+          return { ...m, has_markdown: true }
+        }
+        return m
+      })
+      return changed ? { ...prev, materials } : prev
+    })
+    setActiveFiling((prev) => {
+      if (!prev || prev.material.rel_path !== relPath || prev.material.has_markdown) {
+        return prev
+      }
+      return { ...prev, material: { ...prev.material, has_markdown: true } }
+    })
+  }, [])
 
   const openWikiPage = useCallback(
     async (
@@ -330,6 +376,9 @@ export default function App() {
         const doc = await api.getInboxDoc(docId, true, true)
         setActiveInboxDoc(doc)
         setActiveTab('inbox')
+        setPendingQuote('')
+        setPendingQuestion('')
+        setCoarseSelection('')
         window.history.replaceState(null, '', `/d/${encodeURIComponent(doc.doc_id)}`)
         await loadThreads('inbox', doc.doc_id)
         setActiveThread(null)
@@ -400,6 +449,8 @@ export default function App() {
     setActiveWikiId(wikiId)
     setActiveThread(null)
     setPendingQuote('')
+    setPendingQuestion('')
+    setCoarseSelection('')
     await loadWikiTreeAndEntry(wikiId)
     if (window.innerWidth < 1024) setSidebarOpen(false)
   }
@@ -407,6 +458,8 @@ export default function App() {
   const handleSelectTab = async (tab: 'wiki' | 'inbox' | 'filings') => {
     setActiveTab(tab)
     setPendingQuote('')
+    setPendingQuestion('')
+    setCoarseSelection('')
     setActiveThread(null)
     if (tab === 'inbox') {
       await loadInboxList()
@@ -420,7 +473,7 @@ export default function App() {
         void loadFilingCatalog()
       }
       if (activeFiling && activeWikiId) {
-        await loadThreads('filing', activeWikiId)
+        await loadThreads('filing', activeWikiId, activeFiling.material.rel_path)
       } else {
         setThreads([])
       }
@@ -439,13 +492,15 @@ export default function App() {
     const eTitle = entityTitleOverride ?? (activeTab === 'wiki' ? pageData?.title || '' : '')
     setActiveFiling({ material: item, entityPath: ePath, entityTitle: eTitle })
     setActiveTab('filings')
+    setFilingPageNumber(0)
     setFilingMeta(null)
     setLoadingFilingMeta(true)
     setActiveThread(null)
     setPendingQuote('')
+    setPendingQuestion('')
     setCoarseSelection('')
     if (activeWikiId) {
-      void loadThreads('filing', activeWikiId)
+      void loadThreads('filing', activeWikiId, item.rel_path)
     }
     if (window.innerWidth < 1024) setSidebarOpen(false)
     try {
@@ -477,6 +532,7 @@ export default function App() {
   const handleSelectPage = async (path: string, anchor?: string) => {
     setActiveTab('wiki')
     setActiveFiling(null)
+    setPendingQuestion('')
     setCoarseSelection('')
     await openWikiPage(activeWikiId, path, { pushHistory: true, anchor })
     if (window.innerWidth < 1024) setSidebarOpen(false)
@@ -512,6 +568,9 @@ export default function App() {
     setActiveInboxDoc(null)
     setThreads([])
     setActiveThread(null)
+    setPendingQuote('')
+    setPendingQuestion('')
+    setCoarseSelection('')
     window.history.replaceState(null, '', '/')
   }
 
@@ -520,6 +579,10 @@ export default function App() {
     const targetEnt = activeFiling.entityPath
     setActiveFiling(null)
     setActiveTab('wiki')
+    setFilingPageNumber(0)
+    setPendingQuote('')
+    setPendingQuestion('')
+    setCoarseSelection('')
     if (activeWikiId) void loadThreads('wiki', activeWikiId)
     if (targetEnt) void handleSelectPage(targetEnt)
   }
@@ -574,32 +637,54 @@ export default function App() {
     }
   }
 
-  const qaScopeType: 'wiki' | 'inbox' | 'filing' =
-    activeTab === 'filings' && activeFiling
-      ? 'filing'
-      : activeTab === 'inbox'
-        ? 'inbox'
-        : 'wiki'
+  const activeWiki = wikis.find((w) => w.id === activeWikiId)
+  const qaProfId = config?.task_routes?.qa || config?.default_profile_id
+  const qaProf = config?.llm_profiles?.find((p) => p.id === qaProfId) || config?.llm_profiles?.[0]
+  const activeBackendLabel = qaProf ? `${qaProf.name}` : '未配置后端'
+
+  const pageThreads = threads.filter((t) => t.page_path === currentPath)
+
+  const aiDeskCtx = resolveAiDeskContext({
+    activeTab,
+    activeWikiId,
+    activeWikiName: activeWiki?.name,
+    currentPath,
+    pageTitle: pageData?.title,
+    activeInboxDoc,
+    activeFiling,
+    filingPageNumber,
+  })
 
   const handleDeleteThread = async (threadId: string) => {
     try {
       await api.deleteQAThread(threadId)
       if (activeThread?.id === threadId) setActiveThread(null)
-      const scopeId = qaScopeType === 'inbox' ? activeInboxDoc?.doc_id || '' : activeWikiId
-      await loadThreads(qaScopeType, scopeId)
+      await loadThreads(aiDeskCtx.scopeType, aiDeskCtx.scopeId, aiDeskCtx.threadListPagePath)
     } catch (err) {
       reportError('删除对话失败', err)
     }
   }
 
-  const handleThreadUpdated = async (threadId: string) => {
-    const scopeId = qaScopeType === 'inbox' ? activeInboxDoc?.doc_id || '' : activeWikiId
-    const [full] = await Promise.all([
-      api.getQAThread(threadId),
-      loadThreads(qaScopeType, scopeId),
-    ])
-    setActiveThread(full)
-  }
+  const handleThreadUpdated = useCallback(
+    async (threadId: string) => {
+      const [full] = await Promise.all([
+        api.getQAThread(threadId),
+        loadThreads(aiDeskCtx.scopeType, aiDeskCtx.scopeId, aiDeskCtx.threadListPagePath),
+      ])
+      setActiveThread(full)
+      if (aiDeskCtx.scopeType === 'inbox') {
+        void loadInboxList('', inboxStatusFilter)
+      }
+    },
+    [
+      aiDeskCtx.scopeType,
+      aiDeskCtx.scopeId,
+      aiDeskCtx.threadListPagePath,
+      loadThreads,
+      loadInboxList,
+      inboxStatusFilter,
+    ]
+  )
 
   const handleOpenWritebackFromMessage = (msg: QAMessage) => {
     const msgs = activeThread?.messages || []
@@ -730,26 +815,17 @@ export default function App() {
     }
   }
 
-  const activeWiki = wikis.find((w) => w.id === activeWikiId)
-  const qaProfId = config?.task_routes?.qa || config?.default_profile_id
-  const qaProf = config?.llm_profiles?.find((p) => p.id === qaProfId) || config?.llm_profiles?.[0]
-  const activeBackendLabel = qaProf ? `${qaProf.name}` : '未配置后端'
-
-  const pageThreads = threads.filter((t) => t.page_path === currentPath)
-
-  const scopeId = qaScopeType === 'inbox' ? activeInboxDoc?.doc_id || '' : activeWikiId
-  const scopeLabel =
-    qaScopeType === 'filing'
-      ? activeFiling?.material.name || '原始财报'
-      : qaScopeType === 'wiki'
-        ? activeWiki?.name || '知识库'
-        : activeInboxDoc?.title || '报告收件箱'
-
   const { gesture: swipeGesture, registerIframeDocument } = useEdgeSwipeBack({
     getMainOriginX: () => mainRef.current?.getBoundingClientRect().left ?? 0,
     getTarget: () => {
       if (sidebarOpen && window.innerWidth < 1024) return null
-      if (aiOpen && qaScopeType === 'wiki' && window.innerWidth < 1024) {
+      const aiPresentation = resolveAiDeskPresentation({
+        available: aiDeskCtx.available,
+        aiOpen,
+        viewportWidth: window.innerWidth,
+        coarseSelection,
+      })
+      if (aiPresentation.swipeClosesAiDrawer) {
         return { label: '返回正文', run: () => setAiOpen(false) }
       }
       if (activeTab === 'inbox') {
@@ -952,26 +1028,35 @@ export default function App() {
                   }
                 }
                 filingPrefs={config?.filing_prefs || DEFAULT_FILING_PREFS}
-                activeQaBackendLabel={activeBackendLabel}
+                aiOpen={aiOpen}
                 onBackToEntity={handleBackFromFiling}
                 onToggleSidebar={() => setSidebarOpen((v) => !v)}
+                onToggleAi={() => setAiOpen((v) => !v)}
                 onJumpToWikiPage={(relPath) => void handleSelectPage(relPath)}
-                onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
-                onOpenWriteback={(seed) => {
-                  setWritebackInboxDoc(null)
-                  setWritebackInitialRunId(null)
-                  setWritebackSeed(seed)
-                  setWritebackMode('create')
-                  setWritebackOpen(true)
+                onAskSelection={(quote, pg) => {
+                  setFilingPageNumber(pg)
+                  handleAskSelection(quote)
+                }}
+                onAskAnnotation={(ann: FilingAnnotation) => {
+                  setFilingPageNumber(ann.page_number)
+                  setPendingQuote(ann.quote)
+                  setPendingQuestion(
+                    `结合 AI 划线判断（「${ann.reason}」），进一步核实这条披露对投资判断的影响。`
+                  )
+                  setCoarseSelection('')
+                  setAiOpen(true)
+                  setFocusAiCounter((c) => c + 1)
+                }}
+                onPageChange={setFilingPageNumber}
+                onSelectionChangeCoarse={(quote, pg) => {
+                  setFilingPageNumber(pg)
+                  setCoarseSelection(quote)
                 }}
                 onOpenFilingSettings={() => {
                   setSettingsTab('filings')
                   setSettingsOpen(true)
                 }}
-                onOpenRoutingSettings={() => {
-                  setSettingsTab('routing')
-                  setSettingsOpen(true)
-                }}
+                onMarkdownReady={handleFilingMarkdownReady}
                 onRegisterSwipeDocument={registerIframeDocument}
               />
             </Suspense>
@@ -1008,66 +1093,73 @@ export default function App() {
                 line_height: 1.8,
               }
             }
-            activeQaBackendLabel={activeBackendLabel}
+            aiOpen={aiOpen}
+            qaThreadCount={threads.length}
             onChangeStatusFilter={(st) => setInboxStatusFilter(st)}
             onRefreshList={loadInboxList}
             onSelectDoc={(id) => void openInboxDoc(id)}
             onCloseDoc={handleCloseInboxDoc}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
+            onToggleAi={() => setAiOpen((v) => !v)}
+            onOpenAi={() => {
+              setAiOpen(true)
+              setFocusAiCounter((c) => c + 1)
+            }}
+            onAskSelection={handleAskSelection}
+            onSelectionChangeCoarse={setCoarseSelection}
             onReviewStatusChange={handleReviewStatusChange}
             onApproveIngest={handleApproveInboxIngest}
             onOpenIngestReport={handleOpenIngestReport}
             onJumpToWikiPage={(wid, rel) => void handleNavigateFromWriteback(wid, rel)}
-            onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
-            onOpenWritebackFromAnswer={(seed) => {
-              setWritebackInboxDoc(null)
-              setWritebackInitialRunId(null)
-              setWritebackSeed(seed)
-              setWritebackMode('create')
-              setWritebackOpen(true)
-            }}
-            onOpenRoutingSettings={() => {
-              setSettingsTab('routing')
-              setSettingsOpen(true)
-            }}
-            onQuestionCompleted={() => {
-              void loadInboxList('', inboxStatusFilter)
-            }}
             onRegisterSwipeDocument={registerIframeDocument}
           />
         )}
       </main>
 
-      {/* Right AI Desk Drawer (hidden during immersive PDF & Inbox reading) */}
-      {aiOpen && qaScopeType !== 'filing' && qaScopeType !== 'inbox' && (
-        <div className="fixed inset-y-0 right-0 z-40 w-full max-w-[410px] shadow-2xl lg:static lg:z-auto lg:shadow-none">
-          <AiDeskDrawer
-            open={aiOpen}
-            scopeType={qaScopeType}
-            scopeId={scopeId}
-            scopeLabel={scopeLabel}
-            currentPagePath={currentPath}
-            currentPageTitle={pageData?.title || ''}
-            pendingQuote={pendingQuote}
-            presets={config?.wiki_presets || []}
-            activeThread={activeThread}
-            threads={threads}
-            activeBackendLabel={activeBackendLabel}
-            onClearQuote={() => setPendingQuote('')}
-            onSelectThread={(tid) => void handleSelectThread(tid)}
-            onDeleteThread={(tid) => void handleDeleteThread(tid)}
-            onThreadUpdated={handleThreadUpdated}
-            onNavigateWikilink={(p) => void handleSelectPage(p)}
-            onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
-            onOpenWriteback={handleOpenWritebackFromMessage}
-            onClose={() => setAiOpen(false)}
-            focusTrigger={focusAiCounter}
+      {/* Right AI Desk Drawer (Desktop docked >= 1024px, Mobile overlay < 1024px) */}
+      {aiOpen && aiDeskCtx.available && (
+        <>
+          <div
+            className="fixed inset-0 z-30 bg-black/25 lg:hidden"
+            onClick={() => setAiOpen(false)}
           />
-        </div>
+          <div className="fixed inset-y-0 right-0 z-40 w-full max-w-[410px] shadow-2xl lg:static lg:z-auto lg:shadow-none">
+            <AiDeskDrawer
+              open={aiOpen}
+              scopeType={aiDeskCtx.scopeType}
+              scopeId={aiDeskCtx.scopeId}
+              wikiId={aiDeskCtx.wikiIdForCrossCheck}
+              scopeLabel={aiDeskCtx.scopeLabel}
+              currentPagePath={aiDeskCtx.currentPagePath}
+              currentPageTitle={aiDeskCtx.currentPageTitle}
+              filingContext={aiDeskCtx.filingContext}
+              pendingQuote={pendingQuote}
+              pendingQuestion={pendingQuestion}
+              presets={config?.wiki_presets || []}
+              activeThread={activeThread}
+              threads={threads}
+              activeBackendLabel={activeBackendLabel}
+              onClearQuote={() => setPendingQuote('')}
+              onClearPendingQuestion={() => setPendingQuestion('')}
+              onSelectThread={(tid) => void handleSelectThread(tid)}
+              onDeleteThread={(tid) => void handleDeleteThread(tid)}
+              onThreadUpdated={handleThreadUpdated}
+              onNavigateWikilink={(p) => void handleSelectPage(p)}
+              onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
+              onOpenWriteback={handleOpenWritebackFromMessage}
+              onOpenRoutingSettings={() => {
+                setSettingsTab('routing')
+                setSettingsOpen(true)
+              }}
+              onClose={() => setAiOpen(false)}
+              focusTrigger={focusAiCounter}
+            />
+          </div>
+        </>
       )}
 
-      {/* Floating Ask AI FAB (Wiki tab only; PDF & Inbox own ask-ai-inline FABs) */}
-      {qaScopeType === 'wiki' && (!aiOpen || coarseSelection) && (
+      {/* Mobile Floating Ask AI FAB (< 1024px across wiki, inbox doc, and open filing) */}
+      {aiDeskCtx.available && (!aiOpen || coarseSelection) && (
         <button
           type="button"
           onClick={() => {
@@ -1084,9 +1176,11 @@ export default function App() {
           }}
         >
           <Sparkles className="h-4 w-4" />
-          {coarseSelection
-            ? `引用选中提问 (${coarseSelection.length}字)`
-            : '问 AI'}
+          {formatCoarseSelectionFabLabel(
+            coarseSelection,
+            aiDeskCtx.scopeType,
+            filingPageNumber
+          )}
         </button>
       )}
 
@@ -1142,9 +1236,9 @@ export default function App() {
             activeWikiId={activeWikiId}
             tree={tree}
             currentPagePath={
-              qaScopeType === 'filing'
+              aiDeskCtx.scopeType === 'filing'
                 ? activeFiling?.entityPath || ''
-                : qaScopeType === 'wiki'
+                : aiDeskCtx.scopeType === 'wiki'
                   ? currentPath
                   : ''
             }

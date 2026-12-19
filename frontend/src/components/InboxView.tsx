@@ -26,12 +26,6 @@ import type {
   WikiProfile,
 } from '../types'
 import { stripFrontmatter } from '../utils/markdown'
-import {
-  ImmersiveInlineQAOverlays,
-  ImmersiveQATopPill,
-  useImmersiveInlineQA,
-  type WritebackSeedPayload,
-} from './ImmersiveInlineQA'
 import { MarkdownArticle } from './MarkdownArticle'
 
 interface InboxViewProps {
@@ -43,20 +37,21 @@ interface InboxViewProps {
   wikis: WikiProfile[]
   listError?: string | null
   prefs: ReaderPrefs
-  activeQaBackendLabel: string
+  aiOpen: boolean
+  qaThreadCount: number
   onChangeStatusFilter: (status: 'all' | InboxReviewStatus) => void
   onRefreshList: (q?: string, status?: 'all' | InboxReviewStatus) => Promise<void>
   onSelectDoc: (docId: string) => void
   onCloseDoc: () => void
   onToggleSidebar: () => void
+  onToggleAi: () => void
+  onOpenAi: () => void
+  onAskSelection: (quote: string) => void
+  onSelectionChangeCoarse: (quote: string) => void
   onReviewStatusChange: (docId: string, status: InboxReviewStatus) => Promise<void>
   onApproveIngest: (doc: InboxDoc, hasQANotes: boolean) => void
   onOpenIngestReport: (runId: string) => void
   onJumpToWikiPage: (wikiId: string, relPath: string) => void
-  onResolveWikilink: (rawTarget: string) => void
-  onOpenWritebackFromAnswer: (seed: WritebackSeedPayload) => void
-  onOpenRoutingSettings: () => void
-  onQuestionCompleted: (docId: string) => void
   onRegisterSwipeDocument?: (doc: Document) => () => void
 }
 
@@ -90,20 +85,21 @@ export function InboxView({
   wikis,
   listError = null,
   prefs,
-  activeQaBackendLabel,
+  aiOpen,
+  qaThreadCount,
   onChangeStatusFilter,
   onRefreshList,
   onSelectDoc,
   onCloseDoc,
   onToggleSidebar,
+  onToggleAi,
+  onOpenAi,
+  onAskSelection,
+  onSelectionChangeCoarse,
   onReviewStatusChange,
   onApproveIngest,
   onOpenIngestReport,
   onJumpToWikiPage,
-  onResolveWikilink,
-  onOpenWritebackFromAnswer,
-  onOpenRoutingSettings,
-  onQuestionCompleted,
   onRegisterSwipeDocument,
 }: InboxViewProps) {
   const [searchQ, setSearchQ] = useState('')
@@ -116,7 +112,6 @@ export function InboxView({
   const [actionErr, setActionErr] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
 
-  const [coarseSelection, setCoarseSelection] = useState('')
   const [selectionPopup, setSelectionPopup] = useState<{
     quote: string
     x: number
@@ -126,23 +121,8 @@ export function InboxView({
   const mdRef = useRef<HTMLDivElement>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const iframeCleanupRef = useRef<(() => void) | null>(null)
-
-  const qa = useImmersiveInlineQA({
-    scopeType: 'inbox',
-    scopeId: activeDoc?.doc_id || '',
-    wikiId: activeWikiId,
-    docTitle: activeDoc?.title || '',
-    activeBackendLabel: activeQaBackendLabel,
-    coarseSelection,
-    onClearCoarseSelection: () => setCoarseSelection(''),
-    onJumpToWikiPage: (relPath) => onJumpToWikiPage(activeWikiId, relPath),
-    onResolveWikilink,
-    onOpenWriteback: onOpenWritebackFromAnswer,
-    onOpenModelRouting: onOpenRoutingSettings,
-    onQuestionCompleted: () => {
-      if (activeDoc?.doc_id) onQuestionCompleted(activeDoc.doc_id)
-    },
-  })
+  const onSelectionChangeCoarseRef = useRef(onSelectionChangeCoarse)
+  onSelectionChangeCoarseRef.current = onSelectionChangeCoarse
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -153,10 +133,11 @@ export function InboxView({
 
   useEffect(() => {
     setSelectionPopup(null)
-    setCoarseSelection('')
+    onSelectionChangeCoarseRef.current('')
     iframeCleanupRef.current?.()
     iframeCleanupRef.current = null
     return () => {
+      onSelectionChangeCoarseRef.current('')
       iframeCleanupRef.current?.()
       iframeCleanupRef.current = null
     }
@@ -169,7 +150,7 @@ export function InboxView({
   ) => {
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       setSelectionPopup(null)
-      setCoarseSelection('')
+      onSelectionChangeCoarseRef.current('')
       return
     }
     const range = sel.getRangeAt(0)
@@ -179,7 +160,7 @@ export function InboxView({
     const text = sel.toString().trim()
     if (text.length < 2) {
       setSelectionPopup(null)
-      setCoarseSelection('')
+      onSelectionChangeCoarseRef.current('')
       return
     }
     const clipped = text.slice(0, 1200)
@@ -188,7 +169,7 @@ export function InboxView({
       typeof window !== 'undefined' &&
       window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
     if (isCoarse) {
-      setCoarseSelection(clipped)
+      onSelectionChangeCoarseRef.current(clipped)
       setSelectionPopup(null)
     } else if (rangeRect.width > 0 || rangeRect.height > 0) {
       const baseLeft = offsetRect ? offsetRect.left : 0
@@ -403,7 +384,12 @@ export function InboxView({
                   )}
                   <button
                     type="button"
-                    onClick={() => onApproveIngest(activeDoc, qa.allTurns.length > 0)}
+                    onClick={() =>
+                      onApproveIngest(
+                        activeDoc,
+                        qaThreadCount > 0 || (activeDoc.question_count || 0) > 0
+                      )
+                    }
                     className="rounded-lg border px-2 py-1 text-xs font-medium hover:bg-black/5"
                     style={{ borderColor: 'var(--wd-border)' }}
                   >
@@ -414,7 +400,12 @@ export function InboxView({
                 <>
                   <button
                     type="button"
-                    onClick={() => onApproveIngest(activeDoc, qa.allTurns.length > 0)}
+                    onClick={() =>
+                      onApproveIngest(
+                        activeDoc,
+                        qaThreadCount > 0 || (activeDoc.question_count || 0) > 0
+                      )
+                    }
                     className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
                     title="审阅通过：将本篇稿件合规落盘并提交进 Wiki"
                   >
@@ -457,8 +448,19 @@ export function InboxView({
                 </a>
               )}
 
-              {/* ask-ai-inline Style Top-Right Q&A Pill */}
-              <ImmersiveQATopPill qa={qa} />
+              <button
+                type="button"
+                onClick={onToggleAi}
+                className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors"
+                style={
+                  aiOpen
+                    ? { backgroundColor: 'var(--wd-accent)', color: '#fff' }
+                    : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
+                }
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>AI 案头</span>
+              </button>
             </>
           ) : (
             <button
@@ -510,7 +512,7 @@ export function InboxView({
                 </div>
                 <button
                   type="button"
-                  onClick={() => qa.openComposer({ quote: '' })}
+                  onClick={onOpenAi}
                   className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium"
                   style={{ backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }}
                 >
@@ -781,7 +783,7 @@ export function InboxView({
               } catch {
                 // ignore
               }
-              qa.openComposer({ quote })
+              onAskSelection(quote)
             }}
             className="flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold text-white"
             style={{ backgroundColor: 'var(--wd-accent)' }}
@@ -791,9 +793,6 @@ export function InboxView({
           </button>
         </div>
       )}
-
-      {/* ask-ai-inline Immersive Floating Orb, Dropdown, Ask Modal, Reader Modal & Toast */}
-      {activeDoc && <ImmersiveInlineQAOverlays qa={qa} />}
 
       {/* Import / Submit Modal */}
       {importOpen && (

@@ -456,7 +456,9 @@ export function PageView({
                             <span className="truncate font-medium">{mat.name}</span>
                             <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-black/5">
                               {mat.kind === 'pdf'
-                                ? 'PDF 原件'
+                                ? mat.has_markdown
+                                  ? 'PDF · 已转MD'
+                                  : 'PDF 原件'
                                 : mat.kind === 'transcript'
                                   ? '电话会'
                                   : '拆解/HTML'}
