@@ -52,8 +52,21 @@ int main(int argc, char *argv[]) {
     sigaddset(&block_set, SIGHUP);
     sigprocmask(SIG_BLOCK, &block_set, &old_set);
 
+    posix_spawnattr_t attr;
+    int attr_rc = posix_spawnattr_init(&attr);
+    if (attr_rc != 0) {
+        sigprocmask(SIG_SETMASK, &old_set, NULL);
+        fprintf(stderr, "WikiDeskServer: posix_spawnattr_init failed: %s\n", strerror(attr_rc));
+        free(spawn_argv);
+        return 1;
+    }
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    posix_spawnattr_setsigmask(&attr, &old_set);
+    posix_spawnattr_setsigdefault(&attr, &block_set);
+
     pid_t pid = -1;
-    int rc = posix_spawn(&pid, target, NULL, NULL, spawn_argv, environ);
+    int rc = posix_spawn(&pid, target, NULL, &attr, spawn_argv, environ);
+    posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         sigprocmask(SIG_SETMASK, &old_set, NULL);
         fprintf(stderr, "WikiDeskServer: posix_spawn(%s) failed: %s\n", target, strerror(rc));

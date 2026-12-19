@@ -98,6 +98,20 @@ async def _http_client(
     yield client
 
 
+async def close_pooled_clients() -> None:
+    """Close pooled httpx AsyncClients bound to the current event loop."""
+    loop = asyncio.get_running_loop()
+    per_loop = _CLIENT_POOL.pop(loop, None)
+    if not per_loop:
+        return
+    for client in per_loop.values():
+        if not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+
 def _parse_http_error(provider_label: str, status_code: int, raw_err: str) -> str:
     msg = raw_err[:400]
     try:

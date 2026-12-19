@@ -312,6 +312,89 @@ export interface InboxDoc {
 
 export type WritebackIntent = 'raw' | 'update_live' | 'new_topic'
 
+export interface InboxIngestOverrides {
+  intent?: WritebackIntent
+  page_type?: string
+  category?: string
+  company?: string
+  title?: string
+  target_name?: string
+  tags?: string[]
+  summary?: string
+}
+
+export interface InboxIngestArchiveItem {
+  kind: string
+  source_rel_path: string
+  archive_rel_path: string
+  method: string
+  new_rel_path: string
+}
+
+export interface InboxIngestWriteItem {
+  action: string
+  kind?: string
+  intent?: string
+  page_type?: string
+  category?: string
+  company?: string
+  target_name?: string
+  fixed_name?: string
+  title: string
+  target_rel_path: string
+  description: string
+  tags: string[]
+}
+
+export interface InboxIngestSkippedItem {
+  label: string
+  reason: string
+}
+
+export interface InboxIngestSelectableItem {
+  id: string
+  label: string
+  title: string
+  kind: string
+  default_selected: boolean
+  selectable: boolean
+  target_rel_path: string
+  archive_from_path: string
+  archive_to_path: string
+  reason: string
+  char_count: number
+}
+
+export interface InboxIngestPlan {
+  doc_id: string
+  wiki_id: string
+  wiki_name: string
+  adapter: string
+  strategy: 'declared_manifest' | 'invest_workup_bundle' | 'html_multipage_auto' | 'single_doc_auto' | string
+  strategy_label: string
+  mode: 'new_company' | 'update_existing' | 'manifest' | 'multipage_html' | 'single_doc' | string
+  company: string
+  symbol?: string
+  period?: string
+  as_of?: string
+  summary_text: string
+  can_customize_single: boolean
+  items: InboxIngestSelectableItem[]
+  to_archive: InboxIngestArchiveItem[]
+  to_write: InboxIngestWriteItem[]
+  skipped_items: InboxIngestSkippedItem[]
+  single_defaults?: {
+    intent: WritebackIntent
+    page_type: string
+    category: string
+    company: string
+    title: string
+    target_name: string
+    tags: string[]
+    summary: string
+  }
+}
+
 export interface WritebackDraft {
   title: string
   intent: WritebackIntent

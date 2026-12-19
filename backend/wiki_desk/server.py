@@ -43,6 +43,7 @@ from .filings import (
     resolve_entity_materials,
 )
 from .gemini_dock_bridge import DEFAULT_GEMINI_DOCK_MODEL, GeminiDockError, ask_via_gemini_dock
+from .inbox_ingest import execute_inbox_ingest, plan_inbox_ingest
 from .inbox_store import (
     AccessDeniedError,
     DocumentNotFoundError,
@@ -50,7 +51,7 @@ from .inbox_store import (
     InvalidDocumentError,
     PayloadTooLargeError,
 )
-from .llm import LLMAPIError, list_remote_models, stream_llm_reply, test_llm_profile
+from .llm import LLMAPIError, close_pooled_clients, list_remote_models, stream_llm_reply, test_llm_profile
 from .rag_context import (
     WIKI_PRESETS,
     build_filing_qa_context,
@@ -215,6 +216,30 @@ class UpdateDocRequest(BaseModel):
     thread_link: str | None = None
 
 
+class InboxIngestOverrides(BaseModel):
+    intent: str | None = None
+    page_type: str | None = None
+    category: str | None = None
+    company: str | None = None
+    title: str | None = None
+    target_name: str | None = None
+    tags: list[str] | None = None
+    summary: str | None = None
+
+
+class InboxIngestPlanRequest(BaseModel):
+    wiki_id: str | None = None
+    include_qa_notes: bool = False
+    overrides: InboxIngestOverrides | None = None
+
+
+class InboxIngestExecuteRequest(BaseModel):
+    wiki_id: str | None = None
+    include_qa_notes: bool = False
+    overrides: InboxIngestOverrides | None = None
+    selected_item_ids: list[str] | None = None
+
+
 class InboxIngestDraftRequest(BaseModel):
     wiki_id: str
     intent: str = "raw"
@@ -343,6 +368,7 @@ def create_app(
             if inflight_qa_tasks:
                 await asyncio.gather(*inflight_qa_tasks, return_exceptions=True)
             await annotator.shutdown()
+            await close_pooled_clients()
 
     app = FastAPI(title="wiki-desk", docs_url="/api/docs-swagger", redoc_url=None, lifespan=_lifespan)
     app.state.settings = cfg
@@ -353,8 +379,9 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
+        allow_origins=list(cfg.cors_origins),
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -1012,6 +1039,14 @@ def create_app(
                         },
                     )
                 )
+            except asyncio.CancelledError:
+                store.update_qa_message(
+                    pending_msg["id"],
+                    content="服务重启或请求已中止，请重新发送",
+                    model_label=model_label,
+                    status="error",
+                )
+                raise
             except (T3BridgeError, GeminiDockError, LLMAPIError, Exception) as exc:
                 err_msg = getattr(exc, "message", None) or str(exc) or "问答请求失败"
                 store.update_qa_message(
@@ -1116,6 +1151,39 @@ def create_app(
         inbox.delete_doc(doc_id)
         return {"ok": True, "deleted_id": doc_id}
 
+    @app.post("/api/docs/{doc_id}/ingest/plan")
+    async def plan_inbox_ingest_endpoint(doc_id: str, req: InboxIngestPlanRequest) -> dict[str, Any]:
+        if req.wiki_id and req.wiki_id.strip():
+            _require_wiki(req.wiki_id.strip())
+        ov_dict = req.overrides.model_dump(exclude_none=True) if req.overrides else None
+        return await plan_inbox_ingest(
+            cfg,
+            store,
+            inbox,
+            index_mgr,
+            doc_id=doc_id,
+            wiki_id=req.wiki_id,
+            include_qa_notes=req.include_qa_notes,
+            overrides=ov_dict,
+        )
+
+    @app.post("/api/docs/{doc_id}/ingest/execute")
+    async def execute_inbox_ingest_endpoint(doc_id: str, req: InboxIngestExecuteRequest) -> dict[str, Any]:
+        if req.wiki_id and req.wiki_id.strip():
+            _require_wiki(req.wiki_id.strip())
+        ov_dict = req.overrides.model_dump(exclude_none=True) if req.overrides else None
+        return await execute_inbox_ingest(
+            cfg,
+            store,
+            inbox,
+            index_mgr,
+            doc_id=doc_id,
+            wiki_id=req.wiki_id,
+            include_qa_notes=req.include_qa_notes,
+            overrides=ov_dict,
+            selected_item_ids=req.selected_item_ids,
+        )
+
     @app.post("/api/docs/{doc_id}/ingest/draft")
     async def draft_inbox_ingest(doc_id: str, req: InboxIngestDraftRequest) -> dict[str, Any]:
         _require_wiki(req.wiki_id)
@@ -1170,11 +1238,11 @@ def create_app(
         if req.sources:
             eff_sources = [s for s in req.sources if str(s).strip()]
         else:
-            eff_sources = [f"收件箱:{doc_id}"]
+            eff_sources = [f"会话:wiki-desk/inbox/{doc_id}"]
             if doc.get("source_hint"):
                 hint_clean = str(doc["source_hint"]).replace(",", " ").strip()
                 if hint_clean:
-                    eff_sources.append(hint_clean)
+                    eff_sources.append(f"文章:{hint_clean[:60]}")
 
         run = await apply_writeback(
             cfg,
@@ -1598,23 +1666,17 @@ def create_app(
     @app.get("/{full_path:path}")
     async def spa_fallback(full_path: str) -> Response:
         if full_path.startswith("api/") or full_path == "api":
-            raise HTTPException_not_found()
+            raise HTTPException(status_code=404, detail="Not found")
         target = (dist_dir / full_path).resolve()
         if dist_dir.is_dir() and target.is_relative_to(dist_dir.resolve()) and target.is_file():
             if target.name in ("index.html", "sw.js", "manifest.webmanifest"):
                 return FileResponse(path=str(target), headers=dict(_NO_STORE_HEADERS))
             return FileResponse(path=str(target))
         if full_path.startswith(("assets/", "pdfjs/")) or full_path in ("assets", "pdfjs"):
-            raise HTTPException_not_found()
+            raise HTTPException(status_code=404, detail="Not found")
         return _serve_spa_or_fallback()
 
     return app
-
-
-def HTTPException_not_found():
-    from fastapi import HTTPException
-
-    return HTTPException(status_code=404, detail="Not found")
 
 
 def main() -> None:

@@ -23,6 +23,7 @@ from .config import (
     default_wiki_profiles,
     filter_supported_options,
 )
+from .migrations import apply_schema_migrations
 
 WIKI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -207,48 +208,20 @@ class DeskStore:
     def _conn(self) -> Iterator[sqlite3.Connection]:
         con = sqlite3.connect(str(self.settings.db_path), timeout=15.0, check_same_thread=False)
         con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys = ON")
         try:
             yield con
             con.commit()
+        except Exception:
+            con.rollback()
+            raise
         finally:
             con.close()
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as conn:
             conn.executescript(SCHEMA_SQL)
-            existing_wb_cols = {
-                str(r["name"]) for r in conn.execute("PRAGMA table_info(writeback_runs)").fetchall()
-            }
-            for col_name, col_ddl in (
-                ("message_id", "TEXT NOT NULL DEFAULT ''"),
-                ("title", "TEXT NOT NULL DEFAULT ''"),
-                ("draft_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("revert_commit", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if col_name not in existing_wb_cols:
-                    conn.execute(f"ALTER TABLE writeback_runs ADD COLUMN {col_name} {col_ddl}")
-            existing_fps_cols = {
-                str(r["name"]) for r in conn.execute("PRAGMA table_info(filing_page_scans)").fetchall()
-            }
-            for col_name, col_ddl in (
-                ("status", "TEXT NOT NULL DEFAULT 'ok'"),
-                ("error_msg", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if col_name not in existing_fps_cols:
-                    conn.execute(f"ALTER TABLE filing_page_scans ADD COLUMN {col_name} {col_ddl}")
-            existing_inbox_cols = {
-                str(r["name"]) for r in conn.execute("PRAGMA table_info(inbox_documents)").fetchall()
-            }
-            for col_name, col_ddl in (
-                ("review_status", "TEXT NOT NULL DEFAULT 'pending'"),
-                ("ingested_wiki_id", "TEXT NOT NULL DEFAULT ''"),
-                ("ingested_run_id", "TEXT NOT NULL DEFAULT ''"),
-                ("ingested_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
-                ("ingested_at", "REAL"),
-                ("ingest_meta_json", "TEXT"),
-            ):
-                if col_name not in existing_inbox_cols:
-                    conn.execute(f"ALTER TABLE inbox_documents ADD COLUMN {col_name} {col_ddl}")
+            apply_schema_migrations(conn, utc_now_iso())
             seeded = conn.execute(
                 "SELECT value_json FROM settings_kv WHERE key = 'wikis_seeded'"
             ).fetchone()

@@ -8,6 +8,8 @@ import type {
   FilingPrepassResponse,
   FilingScanJob,
   InboxDoc,
+  InboxIngestOverrides,
+  InboxIngestPlan,
   InboxReviewStatus,
   InboxStatusCounts,
   LLMProfileInput,
@@ -289,6 +291,38 @@ export const api = {
     reqJson<{ ok: boolean }>(`/api/docs/${encodeURIComponent(docId)}`, {
       method: 'DELETE',
     }),
+
+  planInboxIngest: (
+    docId: string,
+    payload: {
+      wiki_id?: string
+      include_qa_notes?: boolean
+      overrides?: InboxIngestOverrides
+    }
+  ) =>
+    reqJson<InboxIngestPlan>(`/api/docs/${encodeURIComponent(docId)}/ingest/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  executeInboxIngest: (
+    docId: string,
+    payload: {
+      wiki_id?: string
+      include_qa_notes?: boolean
+      overrides?: InboxIngestOverrides
+      selected_item_ids?: string[]
+    }
+  ) =>
+    reqJson<{ doc: InboxDoc; run: WritebackRun; plan: InboxIngestPlan }>(
+      `/api/docs/${encodeURIComponent(docId)}/ingest/execute`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
 
   draftInboxIngest: (
     docId: string,

@@ -1,24 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import * as pdfjsLib from 'pdfjs-dist'
 import {
   AlertTriangle,
   ArrowLeft,
-  BookOpen,
   CheckCircle2,
   Eye,
   EyeOff,
   FileSpreadsheet,
   Layers,
   Loader2,
-  MessageSquarePlus,
   PanelLeft,
   Play,
   RotateCcw,
   Settings2,
   Sparkles,
   Square,
-  Trash2,
-  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
@@ -41,11 +36,9 @@ import {
   type WritebackSeedPayload,
 } from './ImmersiveInlineQA'
 import { MarkdownArticle } from './MarkdownArticle'
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
-  import.meta.url
-).toString()
+import { FilingAnnotationPopover } from './filing/FilingAnnotationPopover'
+import { FilingScanOverviewModal } from './filing/FilingScanOverviewModal'
+import { PdfPageCanvas, pdfjsLib } from './filing/PdfPageCanvas'
 
 interface FilingViewerProps {
   wikiId: string
@@ -64,243 +57,7 @@ interface FilingViewerProps {
   onOpenWriteback: (seed: WritebackSeedPayload) => void
   onOpenFilingSettings: () => void
   onOpenRoutingSettings: () => void
-}
-
-const CAT_META: Record<
-  FilingAnnotationCategory,
-  { label: string; bg: string; border: string; badgeBg: string; badgeText: string }
-> = {
-  corroborate: {
-    label: '印证',
-    bg: 'rgba(16, 185, 129, 0.24)',
-    border: 'rgba(16, 185, 129, 0.85)',
-    badgeBg: 'rgba(16, 185, 129, 0.16)',
-    badgeText: '#047857',
-  },
-  falsify: {
-    label: '证伪',
-    bg: 'rgba(244, 63, 94, 0.24)',
-    border: 'rgba(244, 63, 94, 0.85)',
-    badgeBg: 'rgba(244, 63, 94, 0.16)',
-    badgeText: '#be123c',
-  },
-  drift: {
-    label: '口径漂移',
-    bg: 'rgba(245, 158, 11, 0.26)',
-    border: 'rgba(245, 158, 11, 0.85)',
-    badgeBg: 'rgba(245, 158, 11, 0.18)',
-    badgeText: '#b45309',
-  },
-  risk: {
-    label: '风险提示',
-    bg: 'rgba(139, 92, 246, 0.24)',
-    border: 'rgba(139, 92, 246, 0.85)',
-    badgeBg: 'rgba(139, 92, 246, 0.16)',
-    badgeText: '#6d28d9',
-  },
-}
-
-const SOURCE_LABELS: Record<string, string> = {
-  pre_pass: '滑窗预标',
-  on_demand: '按需划重点',
-  full_scan: '全篇扫描',
-}
-
-interface PdfPageCanvasProps {
-  pdf: any
-  pageNumber: number
-  scale: number
-  annotations: FilingAnnotation[]
-  showHighlights: boolean
-  selectedAnnId: string | null
-  onSelectAnn: (ann: FilingAnnotation, anchorRect: DOMRect | null) => void
-  onVisibleRatio: (pageNumber: number, ratio: number) => void
-  onTextSelected: (quote: string, pageNumber: number, rect: DOMRect | null) => void
-}
-
-function PdfPageCanvas({
-  pdf,
-  pageNumber,
-  scale,
-  annotations,
-  showHighlights,
-  selectedAnnId,
-  onSelectAnn,
-  onVisibleRatio,
-  onTextSelected,
-}: PdfPageCanvasProps) {
-  const wrapperRef = useRef<HTMLDivElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const textLayerRef = useRef<HTMLDivElement>(null)
-  const [inView, setInView] = useState(pageNumber <= 3)
-  const [dims, setDims] = useState<{ w: number; h: number }>({
-    w: Math.round(595 * scale),
-    h: Math.round(842 * scale),
-  })
-
-  useEffect(() => {
-    const el = wrapperRef.current
-    if (!el) return
-    const io = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setInView(true)
-            onVisibleRatio(pageNumber, entry.intersectionRatio)
-          } else {
-            onVisibleRatio(pageNumber, 0)
-          }
-        }
-      },
-      { rootMargin: '650px 0px', threshold: [0, 0.15, 0.45, 0.75] }
-    )
-    io.observe(el)
-    return () => io.disconnect()
-  }, [pageNumber, onVisibleRatio])
-
-  useEffect(() => {
-    if (!inView || !pdf) return
-    let cancelled = false
-    let renderTask: any = null
-    let textLayerInstance: any = null
-
-    const run = async () => {
-      try {
-        const page = await pdf.getPage(pageNumber)
-        if (cancelled) return
-        const viewport = page.getViewport({ scale })
-        setDims({ w: viewport.width, h: viewport.height })
-
-        const canvas = canvasRef.current
-        if (!canvas) return
-        const dpr = Math.min(window.devicePixelRatio || 1, 2.2)
-        canvas.width = Math.floor(viewport.width * dpr)
-        canvas.height = Math.floor(viewport.height * dpr)
-        canvas.style.width = `${viewport.width}px`
-        canvas.style.height = `${viewport.height}px`
-
-        const ctx = canvas.getContext('2d')
-        if (!ctx) return
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-        renderTask = page.render({ canvasContext: ctx, viewport })
-        await renderTask.promise
-        if (cancelled) return
-
-        const textDiv = textLayerRef.current
-        if (textDiv) {
-          textDiv.innerHTML = ''
-          textDiv.style.width = `${viewport.width}px`
-          textDiv.style.height = `${viewport.height}px`
-          textDiv.style.setProperty('--scale-factor', String(scale))
-          const textContent = await page.getTextContent()
-          if (cancelled) return
-          const TextLayerCtor = (pdfjsLib as any).TextLayer
-          if (TextLayerCtor) {
-            textLayerInstance = new TextLayerCtor({
-              textContentSource: textContent,
-              container: textDiv,
-              viewport,
-            })
-            await textLayerInstance.render()
-          }
-        }
-      } catch {
-        // ignore cancelled render
-      }
-    }
-
-    void run()
-    return () => {
-      cancelled = true
-      try {
-        renderTask?.cancel?.()
-      } catch {
-        // ignore
-      }
-      try {
-        textLayerInstance?.cancel?.()
-      } catch {
-        // ignore
-      }
-    }
-  }, [inView, pdf, pageNumber, scale])
-
-  const handleMouseUp = () => {
-    const sel = window.getSelection()
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return
-    const wrapper = wrapperRef.current
-    if (!wrapper) return
-    const range = sel.getRangeAt(0)
-    if (!wrapper.contains(range.commonAncestorContainer)) return
-    const text = sel.toString().trim()
-    if (text.length < 2) return
-    onTextSelected(text.slice(0, 1200), pageNumber, range.getBoundingClientRect())
-  }
-
-  const unmatchedAnns = showHighlights
-    ? annotations.filter((a) => !(a.locator?.rects && a.locator.rects.length > 0))
-    : []
-
-  return (
-    <div
-      id={`pdf-page-${pageNumber}`}
-      ref={wrapperRef}
-      onMouseUp={handleMouseUp}
-      className="relative mx-auto mb-5 overflow-hidden rounded-lg border bg-white shadow-sm"
-      style={{
-        width: dims.w,
-        height: dims.h,
-        borderColor: 'var(--wd-border)',
-      }}
-    >
-      <canvas ref={canvasRef} className="block" />
-      {/* AI Highlights Overlay */}
-      {showHighlights &&
-        annotations.map((ann) => {
-          const styleMeta = CAT_META[ann.category] || CAT_META.corroborate
-          const rects = ann.locator?.rects || []
-          const isSel = selectedAnnId === ann.id
-          return rects.map((r, idx) => (
-            <button
-              key={`${ann.id}-${idx}`}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation()
-                onSelectAnn(ann, e.currentTarget.getBoundingClientRect())
-              }}
-              title={`${styleMeta.label}：${ann.reason}`}
-              className="absolute z-[3] cursor-pointer rounded-[2px] transition-all"
-              style={{
-                left: `${r.x * 100}%`,
-                top: `${r.y * 100}%`,
-                width: `${r.w * 100}%`,
-                height: `${r.h * 100}%`,
-                backgroundColor: styleMeta.bg,
-                outline: isSel ? `2px solid ${styleMeta.border}` : `1px solid ${styleMeta.border}`,
-              }}
-            />
-          ))
-        })}
-      {/* PDF.js Selectable TextLayer */}
-      <div ref={textLayerRef} className="pdf-text-layer" />
-      {unmatchedAnns.length > 0 && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation()
-            onSelectAnn(unmatchedAnns[0], e.currentTarget.getBoundingClientRect())
-          }}
-          className="absolute left-2 bottom-1.5 z-[4] flex items-center gap-1 rounded-full bg-amber-600/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow"
-        >
-          <Sparkles className="h-2.5 w-2.5" />
-          本页 {unmatchedAnns.length} 处整页批注
-        </button>
-      )}
-      <div className="pointer-events-none absolute right-2 bottom-1.5 z-[4] rounded bg-black/45 px-1.5 py-0.5 text-[10px] font-mono text-white">
-        {pageNumber}
-      </div>
-    </div>
-  )
+  onRegisterSwipeDocument?: (doc: Document) => () => void
 }
 
 export function FilingViewer({
@@ -320,6 +77,7 @@ export function FilingViewer({
   onOpenWriteback,
   onOpenFilingSettings,
   onOpenRoutingSettings,
+  onRegisterSwipeDocument,
 }: FilingViewerProps) {
   const [pdfDoc, setPdfDoc] = useState<any>(null)
   const [pdfError, setPdfError] = useState<string | null>(null)
@@ -370,6 +128,7 @@ export function FilingViewer({
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const prepassDebounceRef = useRef<number | null>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
+  const iframeCleanupRef = useRef<(() => void) | null>(null)
 
   const pageCount = scanSummary?.total_pages || meta?.page_count || pdfDoc?.numPages || 1
 
@@ -420,7 +179,6 @@ export function FilingViewer({
     }
   }, [wikiId, material.rel_path, material.kind, entityPath])
 
-  // Load PDF or text file when material changes
   useEffect(() => {
     setPdfDoc(null)
     setPdfError(null)
@@ -438,6 +196,8 @@ export function FilingViewer({
     setSelectionPopup(null)
     setCoarseSelection('')
     visibleRatiosRef.current = {}
+    iframeCleanupRef.current?.()
+    iframeCleanupRef.current = null
 
     if (material.kind === 'pdf') {
       setPdfLoading(true)
@@ -479,7 +239,6 @@ export function FilingViewer({
     }
   }, [material.rel_path, material.kind, material.ext, entityPath])
 
-  // Initial pre-pass or auto full scan when PDF opens
   useEffect(() => {
     if (material.kind !== 'pdf' || !wikiId) return
     let cancelled = false
@@ -538,7 +297,6 @@ export function FilingViewer({
     refreshAnnotations,
   ])
 
-  // Mode A: Sliding-window lookahead (default +5 pages) when turning pages
   useEffect(() => {
     setPageInput(String(currentPage))
     if (
@@ -579,7 +337,6 @@ export function FilingViewer({
     filingPrefs.lookahead_pages,
   ])
 
-  // Poll annotations & job progress while background scan is running
   const isScanning = inflightPages.length > 0 || Boolean(scanJob?.running)
   useEffect(() => {
     if (material.kind !== 'pdf' || !isScanning) return
@@ -604,7 +361,6 @@ export function FilingViewer({
     }
   }, [])
 
-  // Mode B: On-demand annotation of current page
   const handleAnnotateCurrentPage = async () => {
     if (annotatingNow || material.kind !== 'pdf' || !wikiId) return
     setAnnotatingNow(true)
@@ -656,8 +412,8 @@ export function FilingViewer({
       })
       setScanJob(resp.job)
       await refreshAnnotations()
-    } catch {
-      // ignore
+    } catch (err) {
+      setAnnotateErr(err instanceof Error ? err.message : '停止扫描失败')
     }
   }
 
@@ -666,8 +422,8 @@ export function FilingViewer({
       await api.deleteFilingAnnotation(annId)
       setAnnotations((prev) => prev.filter((a) => a.id !== annId))
       setActivePopover((prev) => (prev?.ann.id === annId ? null : prev))
-    } catch {
-      // ignore
+    } catch (err) {
+      setAnnotateErr(err instanceof Error ? err.message : '删除划线失败')
     }
   }
 
@@ -708,7 +464,16 @@ export function FilingViewer({
     []
   )
 
+  useEffect(() => {
+    return () => {
+      iframeCleanupRef.current?.()
+      iframeCleanupRef.current = null
+    }
+  }, [])
+
   const bindIframeSelection = () => {
+    iframeCleanupRef.current?.()
+    iframeCleanupRef.current = null
     const doc = iframeRef.current?.contentDocument
     if (!doc) return
     const check = () => {
@@ -720,6 +485,12 @@ export function FilingViewer({
     }
     doc.addEventListener('mouseup', check)
     doc.addEventListener('selectionchange', check)
+    const detachSwipe = onRegisterSwipeDocument?.(doc)
+    iframeCleanupRef.current = () => {
+      doc.removeEventListener('mouseup', check)
+      doc.removeEventListener('selectionchange', check)
+      detachSwipe?.()
+    }
   }
 
   const annotationsByPage = useMemo(() => {
@@ -753,6 +524,14 @@ export function FilingViewer({
   const isSlowAgent = activeProtocol === 't3' || activeProtocol === 'gemini_dock'
   const isComplete = pageCount > 0 && donePages >= pageCount && errorPages === 0
 
+  const handleAskFromAnnotation = (ann: FilingAnnotation) => {
+    qa.openComposer({
+      quote: ann.quote,
+      pageNumber: ann.page_number,
+      questionSeed: `结合 AI 划线判断（「${ann.reason}」），进一步核实这条披露对投资判断的影响。`,
+    })
+  }
+
   return (
     <div
       className="flex h-full min-w-0 flex-1 flex-col"
@@ -760,7 +539,6 @@ export function FilingViewer({
         if (activePopover) setActivePopover(null)
       }}
     >
-      {/* Top Toolbar */}
       <header
         className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 lg:px-4"
         style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
@@ -794,7 +572,6 @@ export function FilingViewer({
         <div className="flex flex-wrap items-center gap-1.5">
           {material.kind === 'pdf' && (
             <>
-              {/* Page Jumper */}
               <form
                 onSubmit={(e) => {
                   e.preventDefault()
@@ -813,7 +590,6 @@ export function FilingViewer({
                 <span className="opacity-55">/ {pageCount}</span>
               </form>
 
-              {/* Zoom */}
               <div
                 className="hidden sm:flex items-center rounded-lg border"
                 style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
@@ -839,7 +615,6 @@ export function FilingViewer({
                 </button>
               </div>
 
-              {/* Core Sections / TOC Menu */}
               <div className="relative">
                 <button
                   type="button"
@@ -907,7 +682,6 @@ export function FilingViewer({
                 )}
               </div>
 
-              {/* Mode B: On-demand current page */}
               <button
                 type="button"
                 disabled={annotatingNow}
@@ -924,7 +698,6 @@ export function FilingViewer({
                 <span>{annotatingNow ? '划线中' : '划本页'}</span>
               </button>
 
-              {/* Toggle highlight visibility */}
               <button
                 type="button"
                 onClick={() => setShowHighlights((v) => !v)}
@@ -935,7 +708,6 @@ export function FilingViewer({
                 {showHighlights ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
               </button>
 
-              {/* Coverage & Overview Modal Trigger */}
               <button
                 type="button"
                 onClick={() => setOverviewOpen(true)}
@@ -947,7 +719,6 @@ export function FilingViewer({
                 <span>总览 ({annotations.length})</span>
               </button>
 
-              {/* Settings shortcut */}
               <button
                 type="button"
                 onClick={onOpenFilingSettings}
@@ -960,12 +731,10 @@ export function FilingViewer({
             </>
           )}
 
-          {/* ask-ai-inline Style Top-Right Q&A Pill */}
           <ImmersiveQATopPill qa={qa} />
         </div>
       </header>
 
-      {/* Compact Single-Line Coverage & Pre-Pass Control Bar (PDF only) */}
       {material.kind === 'pdf' && (
         <div
           className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] lg:px-4"
@@ -1069,7 +838,6 @@ export function FilingViewer({
         </div>
       )}
 
-      {/* 100% Full-Width Immersive Document Viewport (Zero Right Sidebar!) */}
       <div
         ref={scrollContainerRef}
         className="flex-1 overflow-y-auto px-3 py-4 sm:px-6"
@@ -1151,7 +919,6 @@ export function FilingViewer({
         )}
       </div>
 
-      {/* Desktop Selection Capsule -> Opens ask-ai-inline Ask Modal */}
       {selectionPopup && (
         <div
           className="fixed z-40 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border px-2 py-1 shadow-xl"
@@ -1180,457 +947,48 @@ export function FilingViewer({
         </div>
       )}
 
-      {/* Anchored Floating Highlight Popover Card (No Permanent Right Sidebar!) */}
       {activePopover && (
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="fixed z-40 w-[min(360px,calc(100vw-24px))] rounded-2xl border p-3.5 shadow-2xl space-y-2.5"
-          style={{
-            ...(typeof window !== 'undefined' && window.innerWidth < 640
-              ? { left: 12, bottom: 72 }
-              : { left: activePopover.x, top: activePopover.y }),
-            backgroundColor: 'var(--wd-surface)',
-            borderColor: 'var(--wd-border)',
-          }}
-        >
-          {(() => {
-            const ann = activePopover.ann
-            const metaStyle = CAT_META[ann.category] || CAT_META.corroborate
-            return (
-              <>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="rounded-full px-2 py-0.5 text-[10px] font-bold"
-                      style={{ backgroundColor: metaStyle.badgeBg, color: metaStyle.badgeText }}
-                    >
-                      {metaStyle.label}
-                    </span>
-                    <span className="font-mono text-[11px] font-semibold opacity-70">
-                      p.{ann.page_number}
-                    </span>
-                    <span className="text-[10px] opacity-50">
-                      {SOURCE_LABELS[ann.source_mode] || ann.source_mode}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteAnnotation(ann.id)}
-                      title="删除这条 AI 划线"
-                      className="rounded p-1 opacity-55 hover:bg-red-500/10 hover:text-red-600 hover:opacity-100"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActivePopover(null)}
-                      className="rounded p-1 opacity-60 hover:bg-black/5"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  className="rounded-lg border-l-2 px-2.5 py-1.5 text-[11px] italic opacity-90 max-h-24 overflow-y-auto"
-                  style={{
-                    backgroundColor: 'var(--wd-surface-soft)',
-                    borderColor: metaStyle.border,
-                  }}
-                >
-                  “{ann.quote}”
-                </div>
-
-                <div className="text-xs leading-relaxed">{ann.reason}</div>
-
-                {ann.echoes_wiki_paths.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {ann.echoes_wiki_paths.map((wp) => (
-                      <button
-                        key={wp}
-                        type="button"
-                        onClick={() => {
-                          setActivePopover(null)
-                          onJumpToWikiPage(wp)
-                        }}
-                        className="flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold hover:underline"
-                        style={{
-                          backgroundColor: 'var(--wd-surface-soft)',
-                          borderColor: 'var(--wd-border)',
-                          color: 'var(--wd-accent)',
-                        }}
-                      >
-                        <BookOpen className="h-2.5 w-2.5" />
-                        回跳 [[{wp.replace(/\.md$/, '').split('/').pop()}]]
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <div
-                  className="flex items-center justify-end gap-2 border-t pt-2"
-                  style={{ borderColor: 'var(--wd-border)' }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActivePopover(null)
-                      qa.openComposer({
-                        quote: ann.quote,
-                        pageNumber: ann.page_number,
-                        questionSeed: `结合 AI 划线判断（「${ann.reason}」），进一步核实这条披露对投资判断的影响。`,
-                      })
-                    }}
-                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
-                    style={{ backgroundColor: 'var(--wd-accent)' }}
-                  >
-                    <MessageSquarePlus className="h-3.5 w-3.5" />
-                    沉浸追问此重点
-                  </button>
-                </div>
-              </>
-            )
-          })()}
-        </div>
+        <FilingAnnotationPopover
+          ann={activePopover.ann}
+          x={activePopover.x}
+          y={activePopover.y}
+          onClose={() => setActivePopover(null)}
+          onDelete={(id) => void handleDeleteAnnotation(id)}
+          onJumpToWikiPage={onJumpToWikiPage}
+          onAskFromAnnotation={handleAskFromAnnotation}
+        />
       )}
 
-      {/* On-Demand Full-Document Coverage Heatmap & Highlights Overview Modal */}
       {overviewOpen && material.kind === 'pdf' && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 sm:p-5 backdrop-blur-xs"
-          onClick={() => setOverviewOpen(false)}
-        >
-          <div
-            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border shadow-2xl"
-            style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Modal Header */}
-            <div
-              className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3"
-              style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-            >
-              <div>
-                <div className="text-sm font-bold">
-                  全篇划线覆盖验收 & 重点总览 · {material.name}
-                </div>
-                <div className="mt-0.5 text-[11px] opacity-65">
-                  已扫 {donePages}/{pageCount} 页 ({coveragePct}%) · 命中重点 {scanSummary?.ok_pages || 0} 页 · 空白跳过{' '}
-                  {scanSummary?.empty_pages || 0} 页 · 失败 {errorPages} 页 · 待扫{' '}
-                  {scanSummary?.pending_pages ?? Math.max(0, pageCount - donePages)} 页
-                  {activeModelLabel ? ` · 模型：${activeModelLabel}` : ''}
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {isScanning ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleCancelScan()}
-                    className="flex items-center gap-1 rounded-lg bg-red-500 px-3 py-1 text-xs font-semibold text-white"
-                  >
-                    <Square className="h-3.5 w-3.5" />
-                    停止扫描
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void handleStartFullScan({ force: false })}
-                      className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
-                      style={{ backgroundColor: 'var(--wd-accent)' }}
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                      补全未扫页
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleStartFullScan({ force: true })}
-                      className="flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium hover:bg-black/5"
-                      style={{ borderColor: 'var(--wd-border)' }}
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      重扫全篇
-                    </button>
-                    {errorPages > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void handleStartFullScan({ retryFailedOnly: true })}
-                        className="flex items-center gap-1 rounded-lg bg-red-500 px-2.5 py-1 text-xs font-semibold text-white"
-                      >
-                        重试失败 ({errorPages})
-                      </button>
-                    )}
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOverviewOpen(false)
-                    onOpenFilingSettings()
-                  }}
-                  className="rounded-lg border p-1.5 hover:bg-black/5"
-                  style={{ borderColor: 'var(--wd-border)' }}
-                  title="划线配置"
-                >
-                  <Settings2 className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOverviewOpen(false)}
-                  className="rounded-lg p-1.5 opacity-60 hover:bg-black/5"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 space-y-4" style={{ backgroundColor: 'var(--wd-bg)' }}>
-              {/* Visual Page Coverage Heatmap */}
-              <div
-                className="rounded-xl border p-3 space-y-2"
-                style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-bold">逐页覆盖热力图（点击页码直跳）</span>
-                  <div className="flex flex-wrap items-center gap-3 text-[11px] opacity-75">
-                    <span className="flex items-center gap-1">
-                      <span className="inline-block h-2.5 w-2.5 rounded-xs bg-emerald-500" />
-                      有重点 ({scanSummary?.ok_pages || 0})
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <span className="inline-block h-2.5 w-2.5 rounded-xs bg-slate-300 dark:bg-slate-600" />
-                      已扫无重点 ({scanSummary?.empty_pages || 0})
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <span className="inline-block h-2.5 w-2.5 rounded-xs bg-amber-400" />
-                      进行中 ({inflightPages.length})
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <span className="inline-block h-2.5 w-2.5 rounded-xs bg-red-500" />
-                      失败 ({errorPages})
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap gap-1">
-                  {Array.from({ length: pageCount }, (_, i) => i + 1).map((pg) => {
-                    const rec = scanByPage[pg]
-                    const isRun = inflightPages.includes(pg)
-                    let bg = 'rgba(128,128,128,0.1)'
-                    let text = 'var(--wd-muted)'
-                    let title = `第 ${pg} 页 · 未扫描`
-                    if (isRun) {
-                      bg = 'rgba(245, 158, 11, 0.35)'
-                      text = '#b45309'
-                      title = `第 ${pg} 页 · 正在划线...`
-                    } else if (rec?.status === 'ok') {
-                      bg = 'rgba(16, 185, 129, 0.28)'
-                      text = '#047857'
-                      title = `第 ${pg} 页 · 命中 ${rec.annotation_count} 处重点`
-                    } else if (rec?.status === 'empty') {
-                      bg = 'rgba(148, 163, 184, 0.28)'
-                      text = 'var(--wd-muted)'
-                      title = `第 ${pg} 页 · 已扫无重点 / 封面目录`
-                    } else if (rec?.status === 'error') {
-                      bg = 'rgba(244, 63, 94, 0.3)'
-                      text = '#be123c'
-                      title = `第 ${pg} 页 · 失败：${rec.error_msg || '未知错误'}`
-                    }
-                    const isCur = pg === currentPage
-                    return (
-                      <button
-                        key={pg}
-                        type="button"
-                        title={title}
-                        onClick={() => {
-                          setOverviewOpen(false)
-                          scrollToPage(pg)
-                        }}
-                        className="h-6 min-w-[26px] rounded px-1 font-mono text-[10px] font-semibold transition-transform hover:scale-105"
-                        style={{
-                          backgroundColor: bg,
-                          color: text,
-                          outline: isCur ? '2px solid var(--wd-accent)' : undefined,
-                        }}
-                      >
-                        {pg}
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-
-              {/* Filter & Annotations List */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap gap-1">
-                  {(['all', 'corroborate', 'falsify', 'drift', 'risk'] as const).map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setFilterCategory(cat)}
-                      className="rounded-lg border px-2.5 py-1 text-xs font-medium"
-                      style={
-                        filterCategory === cat
-                          ? {
-                              backgroundColor: 'var(--wd-accent-soft)',
-                              borderColor: 'var(--wd-accent)',
-                              color: 'var(--wd-accent)',
-                            }
-                          : {
-                              backgroundColor: 'var(--wd-surface)',
-                              borderColor: 'var(--wd-border)',
-                            }
-                      }
-                    >
-                      {cat === 'all' ? '全部' : CAT_META[cat].label}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex items-center gap-2 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setScopeFilter('all')}
-                    className={`rounded px-2 py-0.5 ${scopeFilter === 'all' ? 'font-bold underline' : 'opacity-60'}`}
-                  >
-                    全文档 ({annotations.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setScopeFilter('page')}
-                    className={`rounded px-2 py-0.5 ${scopeFilter === 'page' ? 'font-bold underline' : 'opacity-60'}`}
-                  >
-                    仅当前第 {currentPage} 页
-                  </button>
-                </div>
-              </div>
-
-              {filteredCards.length === 0 ? (
-                <div
-                  className="rounded-xl border border-dashed py-10 text-center text-xs opacity-60"
-                  style={{ borderColor: 'var(--wd-border)' }}
-                >
-                  当前筛选条件下暂无 AI 划线卡片。可点击上方「补全未扫页」对全文档进行一次性完整验收划线。
-                </div>
-              ) : (
-                <div className="grid gap-2.5 sm:grid-cols-2">
-                  {filteredCards.map((ann) => {
-                    const metaStyle = CAT_META[ann.category] || CAT_META.corroborate
-                    return (
-                      <div
-                        key={ann.id}
-                        className="flex flex-col justify-between rounded-xl border p-3 space-y-2"
-                        style={{
-                          backgroundColor: 'var(--wd-surface)',
-                          borderColor: 'var(--wd-border)',
-                        }}
-                      >
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className="rounded-full px-2 py-0.5 text-[10px] font-bold"
-                                style={{
-                                  backgroundColor: metaStyle.badgeBg,
-                                  color: metaStyle.badgeText,
-                                }}
-                              >
-                                {metaStyle.label}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOverviewOpen(false)
-                                  scrollToPage(ann.page_number)
-                                }}
-                                className="font-mono text-[11px] font-semibold hover:underline"
-                                style={{ color: 'var(--wd-accent)' }}
-                              >
-                                跳至 p.{ann.page_number} ↗
-                              </button>
-                              <span className="text-[10px] opacity-45">
-                                {SOURCE_LABELS[ann.source_mode] || ann.source_mode}
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteAnnotation(ann.id)}
-                              className="rounded p-1 opacity-45 hover:bg-red-500/10 hover:text-red-600 hover:opacity-100"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-
-                          <div
-                            className="rounded-lg border-l-2 px-2.5 py-1.5 text-[11px] italic opacity-85 line-clamp-3"
-                            style={{
-                              backgroundColor: 'var(--wd-surface-soft)',
-                              borderColor: metaStyle.border,
-                            }}
-                          >
-                            “{ann.quote}”
-                          </div>
-
-                          <div className="text-xs leading-relaxed">{ann.reason}</div>
-                        </div>
-
-                        <div className="space-y-2 pt-1">
-                          {ann.echoes_wiki_paths.length > 0 && (
-                            <div className="flex flex-wrap gap-1">
-                              {ann.echoes_wiki_paths.map((wp) => (
-                                <button
-                                  key={wp}
-                                  type="button"
-                                  onClick={() => {
-                                    setOverviewOpen(false)
-                                    onJumpToWikiPage(wp)
-                                  }}
-                                  className="flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold hover:underline"
-                                  style={{
-                                    backgroundColor: 'var(--wd-surface-soft)',
-                                    borderColor: 'var(--wd-border)',
-                                    color: 'var(--wd-accent)',
-                                  }}
-                                >
-                                  <BookOpen className="h-2.5 w-2.5" />
-                                  [[{wp.replace(/\.md$/, '').split('/').pop()}]]
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                          <div
-                            className="flex justify-end border-t pt-1.5"
-                            style={{ borderColor: 'var(--wd-border)' }}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOverviewOpen(false)
-                                qa.openComposer({
-                                  quote: ann.quote,
-                                  pageNumber: ann.page_number,
-                                  questionSeed: `结合 AI 划线（「${ann.reason}」），分析第 ${ann.page_number} 页这条披露的含义。`,
-                                })
-                              }}
-                              className="flex items-center gap-1 text-[11px] font-semibold hover:underline"
-                              style={{ color: 'var(--wd-accent)' }}
-                            >
-                              <MessageSquarePlus className="h-3 w-3" />
-                              沉浸追问并沉淀 Wiki
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <FilingScanOverviewModal
+          materialName={material.name}
+          pageCount={pageCount}
+          currentPage={currentPage}
+          donePages={donePages}
+          errorPages={errorPages}
+          coveragePct={coveragePct}
+          isScanning={isScanning}
+          scanSummary={scanSummary}
+          activeModelLabel={activeModelLabel}
+          inflightPages={inflightPages}
+          scanByPage={scanByPage}
+          annotationsCount={annotations.length}
+          filteredCards={filteredCards}
+          filterCategory={filterCategory}
+          scopeFilter={scopeFilter}
+          onClose={() => setOverviewOpen(false)}
+          onChangeFilterCategory={setFilterCategory}
+          onChangeScopeFilter={setScopeFilter}
+          onStartFullScan={(opts) => void handleStartFullScan(opts)}
+          onCancelScan={() => void handleCancelScan()}
+          onOpenFilingSettings={onOpenFilingSettings}
+          onScrollToPage={scrollToPage}
+          onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+          onJumpToWikiPage={onJumpToWikiPage}
+          onAskFromAnnotation={handleAskFromAnnotation}
+        />
       )}
 
-      {/* ask-ai-inline Immersive Floating Orb, Dropdown, Ask Modal, Reader Modal & Toast */}
       <ImmersiveInlineQAOverlays qa={qa} />
     </div>
   )

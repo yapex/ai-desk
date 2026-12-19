@@ -395,6 +395,7 @@ export function WritebackModal({
 
   return (
     <div
+      data-wd-modal="true"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 sm:p-5 backdrop-blur-[2px]"
       onClick={onClose}
     >

@@ -18,7 +18,13 @@ import httpx
 from .config import Settings
 from .db import DeskStore
 from .llm import complete_llm_prompt, extract_json_from_llm
-from .wiki_index import WikiIndexManager, WikiIndexSnapshot, parse_frontmatter
+from .wiki_index import (
+    WikiIndexManager,
+    WikiIndexSnapshot,
+    WikiSecurityError,
+    parse_frontmatter,
+    resolve_safe_relpath,
+)
 
 _WIKI_LOCKS: dict[str, asyncio.Lock] = {}
 
@@ -670,6 +676,28 @@ def _snapshot_file_texts(root: Path, rel_paths: tuple[str, ...]) -> dict[str, st
     return snap
 
 
+def _build_yapex_ob_env(settings: Settings, root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env["OBSIDIAN_VAULT_PATH"] = str(root)
+    prod_vault = Path("/Users/Shared/workspace/yapex_ob").resolve()
+    if not settings.writeback_trigger_hooks or root.resolve() != prod_vault:
+        iso_home = settings.data_dir / ".isolated_home"
+        iso_home.mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(iso_home)
+    return env
+
+
+def _snapshot_dir_relpaths(root: Path, rel_dir: str) -> set[str]:
+    base = root / rel_dir
+    if not base.is_dir():
+        return set()
+    return {
+        p.relative_to(root).as_posix()
+        for p in base.rglob("*")
+        if p.is_file()
+    }
+
+
 async def _apply_yapex_ob_write(
     settings: Settings,
     root: Path,
@@ -684,26 +712,50 @@ async def _apply_yapex_ob_write(
     sources: list[str],
     summary: str,
     markdown: str,
+    fixed_name: str = "",
 ) -> list[str]:
     wiki_py = settings.ob_wiki_scripts_dir / "wiki.py"
     if not wiki_py.is_file():
         raise WritebackError(f"找不到 ob-wiki 写入脚本：{wiki_py}")
 
-    env = dict(os.environ)
-    env["OBSIDIAN_VAULT_PATH"] = str(root)
-    prod_vault = Path("/Users/Shared/workspace/yapex_ob").resolve()
-    if not settings.writeback_trigger_hooks or root.resolve() != prod_vault:
-        iso_home = settings.data_dir / ".isolated_home"
-        iso_home.mkdir(parents=True, exist_ok=True)
-        env["HOME"] = str(iso_home)
-
+    env = _build_yapex_ob_env(settings, root)
     meta_sources = f"sources=[{', '.join(sources)}]"
     body = _strip_frontmatter_clean(markdown)
+    stdin_payload = body
     pre_meta = _snapshot_file_texts(root, ("index.md", "log.md"))
+    report_dir_rel = f"raw/reports/{_sanitize_filename(company)}" if company.strip() else ""
+    pre_report_files = _snapshot_dir_relpaths(root, report_dir_rel) if (intent == "raw" and page_type == "report" and report_dir_rel) else set()
     touched: list[str] = []
 
     if intent == "raw":
-        if page_type == "report" and company.strip():
+        if page_type == "mp":
+            cmd = [
+                sys.executable,
+                str(wiki_py),
+                "mp",
+                "--title",
+                title,
+                "--file",
+                "-",
+                "--meta",
+                meta_sources,
+            ]
+            if tags:
+                cmd.extend(["--tags", *tags])
+        elif page_type == "report" and company.strip():
+            # `wiki.py report` writes --file verbatim without synthesizing YAML frontmatter.
+            # Ensure compliant report frontmatter is always present for lint_extended.py.
+            clean_rep_tags = _clean_tags(tags, default_tags=["company"])
+            stdin_payload = (
+                _build_frontmatter(
+                    title=title,
+                    ptype="report",
+                    tags=clean_rep_tags,
+                    sources=sources,
+                )
+                + body
+                + "\n"
+            )
             cmd = [
                 sys.executable,
                 str(wiki_py),
@@ -717,6 +769,8 @@ async def _apply_yapex_ob_write(
                 "--meta",
                 meta_sources,
             ]
+            if fixed_name.strip():
+                cmd.extend(["--name", fixed_name.strip()])
         else:
             cat = category if category in _VALID_OB_CATEGORIES else "对话产出"
             cmd = [
@@ -755,7 +809,7 @@ async def _apply_yapex_ob_write(
         if summary.strip():
             cmd.extend(["--summary", summary.strip()])
 
-    rc, out, err = await _run_cmd(cmd, cwd=root, env=env, stdin_text=body, timeout=45.0)
+    rc, out, err = await _run_cmd(cmd, cwd=root, env=env, stdin_text=stdin_payload, timeout=45.0)
     if rc != 0:
         raise WritebackError(f"wiki.py 写入失败 ({rc})：{err.strip() or out.strip()}")
 
@@ -769,12 +823,61 @@ async def _apply_yapex_ob_write(
             except ValueError:
                 pass
 
+    if report_dir_rel:
+        post_report_files = _snapshot_dir_relpaths(root, report_dir_rel)
+        for new_rel in sorted(post_report_files - pre_report_files):
+            if new_rel not in touched:
+                touched.append(new_rel)
+
     post_meta = _snapshot_file_texts(root, ("index.md", "log.md"))
     for rel in ("index.md", "log.md"):
         if post_meta.get(rel) != pre_meta.get(rel) and (root / rel).is_file():
             if rel not in touched:
                 touched.append(rel)
     return touched
+
+
+async def commit_touched_paths(
+    root: Path,
+    git_paths: list[str],
+    commit_msg: str,
+) -> tuple[str, str]:
+    """Stage specific repo-relative paths (including deletions/renames) and commit only those paths."""
+    unique_paths = list(dict.fromkeys(p.strip() for p in git_paths if p and p.strip()))
+    if not unique_paths:
+        rc_head, out_head, _ = await _run_cmd(["git", "-C", str(root), "rev-parse", "HEAD"])
+        return (out_head.strip() if rc_head == 0 else ""), ""
+
+    rc_add, _, err_add = await _run_cmd(
+        ["git", "-C", str(root), "add", "-A", "--", *unique_paths],
+        timeout=30.0,
+    )
+    if rc_add != 0:
+        raise WritebackError(f"git add 失败：{err_add.strip()}")
+
+    _, staged_out, _ = await _run_cmd(
+        ["git", "-C", str(root), "diff", "--cached", "--name-only", "--", *unique_paths]
+    )
+    if not staged_out.strip():
+        rc_head, out_head, _ = await _run_cmd(["git", "-C", str(root), "rev-parse", "HEAD"])
+        return (out_head.strip() if rc_head == 0 else ""), ""
+
+    rc_cm, out_cm, err_cm = await _run_cmd(
+        ["git", "-C", str(root), "commit", "--only", "-m", commit_msg, "--", *unique_paths],
+        timeout=30.0,
+    )
+    if rc_cm != 0:
+        raise WritebackError(f"git commit 失败：{err_cm.strip() or out_cm.strip()}")
+    rc_head, out_head, _ = await _run_cmd(["git", "-C", str(root), "rev-parse", "HEAD"])
+    commit_after = out_head.strip() if rc_head == 0 else ""
+    diff_summary = ""
+    if commit_after:
+        _, patch_out, _ = await _run_cmd(
+            ["git", "-C", str(root), "show", "--stat", "--patch", "--no-color", commit_after],
+            timeout=30.0,
+        )
+        diff_summary = patch_out[:60000]
+    return commit_after, diff_summary
 
 
 def _apply_buffett_write_sync(
@@ -908,7 +1011,11 @@ def _apply_generic_write_sync(
             encoding="utf-8",
         )
     elif intent == "update_live":
-        cand = root / (target_name.strip() if target_name.strip().endswith(".md") else f"{safe_target}.md")
+        raw_rel = target_name.strip() if target_name.strip().endswith(".md") else f"{safe_target}.md"
+        try:
+            cand = resolve_safe_relpath(root.resolve(), raw_rel)
+        except WikiSecurityError as exc:
+            raise WritebackError(f"非法写入路径：{exc}") from exc
         cand.parent.mkdir(parents=True, exist_ok=True)
         if cand.is_file():
             old_txt = _bump_frontmatter_updated(cand.read_text(encoding="utf-8"), today_iso)
@@ -930,11 +1037,14 @@ def _apply_generic_write_sync(
 
     log_rel = str(wiki.get("log_page") or "").strip()
     if log_rel:
-        log_p = root / log_rel
-        if log_p.is_file():
+        try:
+            log_p = resolve_safe_relpath(root.resolve(), log_rel)
+        except WikiSecurityError:
+            log_p = None
+        if log_p is not None and log_p.is_file():
             with open(log_p, "a", encoding="utf-8") as fh:
                 fh.write(f"## [{today_iso}] {intent} | {title}\n- {touched[0]}\n")
-            touched.append(log_rel)
+            touched.append(log_p.relative_to(root.resolve()).as_posix())
     return touched
 
 
@@ -1054,37 +1164,13 @@ async def apply_writeback(
             commit_after = commit_before
             diff_summary = ""
             if is_git and touched:
-                rc_add, _, err_add = await _run_cmd(
-                    ["git", "-C", str(root), "add", "--", *touched],
-                    timeout=30.0,
+                commit_msg = (
+                    f"wiki-desk: {eff_intent} {clean_title}\n\n"
+                    f"Wiki-Desk-Run-Id: {run['id']}\n"
+                    f"Wiki-Desk-Thread-Id: {thread_id or 'none'}\n"
+                    f"Wiki-Desk-Intent: {eff_intent}\n"
                 )
-                if rc_add != 0:
-                    raise WritebackError(f"git add 失败：{err_add.strip()}")
-
-                _, staged_out, _ = await _run_cmd(
-                    ["git", "-C", str(root), "diff", "--cached", "--name-only"]
-                )
-                if staged_out.strip():
-                    commit_msg = (
-                        f"wiki-desk: {eff_intent} {clean_title}\n\n"
-                        f"Wiki-Desk-Run-Id: {run['id']}\n"
-                        f"Wiki-Desk-Thread-Id: {thread_id or 'none'}\n"
-                        f"Wiki-Desk-Intent: {eff_intent}\n"
-                    )
-                    rc_cm, out_cm, err_cm = await _run_cmd(
-                        ["git", "-C", str(root), "commit", "--only", "-m", commit_msg, "--", *touched],
-                        timeout=30.0,
-                    )
-                    if rc_cm != 0:
-                        raise WritebackError(f"git commit 失败：{err_cm.strip() or out_cm.strip()}")
-                    rc_head, out_head, _ = await _run_cmd(["git", "-C", str(root), "rev-parse", "HEAD"])
-                    if rc_head == 0:
-                        commit_after = out_head.strip()
-                    _, patch_out, _ = await _run_cmd(
-                        ["git", "-C", str(root), "show", "--stat", "--patch", "--no-color", commit_after],
-                        timeout=30.0,
-                    )
-                    diff_summary = patch_out[:60000]
+                commit_after, diff_summary = await commit_touched_paths(root, touched, commit_msg)
 
             index_mgr.invalidate(wiki_id)
             updated = store.update_writeback_run(

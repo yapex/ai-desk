@@ -124,9 +124,18 @@ class FilingAnnotationManager:
         self.t3_ask_fn = t3_ask_fn
         self.gemini_dock_ask_fn = gemini_dock_ask_fn
         self._global_sem = asyncio.Semaphore(8)
+        self._doc_sems: dict[tuple[str, str, str], tuple[int, asyncio.Semaphore]] = {}
         self._inflight: dict[tuple[str, str, str, int], asyncio.Task[list[dict[str, Any]]]] = {}
         self._jobs: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._job_tasks: dict[tuple[str, str, str], asyncio.Task[None]] = {}
+
+    def _get_doc_sem(self, doc_key: tuple[str, str, str], concurrency: int) -> asyncio.Semaphore:
+        existing = self._doc_sems.get(doc_key)
+        if existing is not None and existing[0] == concurrency:
+            return existing[1]
+        sem = asyncio.Semaphore(concurrency)
+        self._doc_sems[doc_key] = (concurrency, sem)
+        return sem
 
     def get_inflight_pages(self, *, wiki_id: str, entity_path: str, filing_path: str) -> list[int]:
         pages: list[int] = []
@@ -366,7 +375,8 @@ class FilingAnnotationManager:
                 filing_path=fp,
             )
         )
-        local_sem = asyncio.Semaphore(eff_concurrency)
+        doc_key = (wiki_id.strip(), ep, fp)
+        local_sem = self._get_doc_sem(doc_key, eff_concurrency)
         queued: list[int] = []
 
         for pg in targets:
@@ -481,10 +491,10 @@ class FilingAnnotationManager:
         if not targets:
             return dict(job)
 
-        local_sem = asyncio.Semaphore(eff_concurrency)
+        local_sem = self._get_doc_sem(doc_key, eff_concurrency)
 
         async def _job_runner() -> None:
-            page_tasks: list[asyncio.Task[list[dict[str, Any]]]] = []
+            page_tasks: list[asyncio.Task[Any]] = []
             try:
                 for pg in targets:
                     k = (wid, ep, fp, pg)
@@ -494,7 +504,20 @@ class FilingAnnotationManager:
                             old_task.cancel()
                             await asyncio.gather(old_task, return_exceptions=True)
                         else:
-                            page_tasks.append(old_task)
+                            async def _await_existing(p: int = pg, task: asyncio.Task[Any] = old_task) -> None:
+                                try:
+                                    anns = await task
+                                    job["completed_pages"] += 1
+                                    if isinstance(anns, list):
+                                        job["annotations_added"] += len(anns)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as exc:
+                                    job["completed_pages"] += 1
+                                    job["failed_pages"] += 1
+                                    job["last_error"] = (str(exc).strip() or f"第 {p} 页扫描失败")[:300]
+
+                            page_tasks.append(asyncio.create_task(_await_existing()))
                             continue
 
                     async def _run_page(page_num: int = pg, key_tuple: tuple[str, str, str, int] = k) -> list[dict[str, Any]]:
@@ -584,4 +607,5 @@ class FilingAnnotationManager:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._job_tasks.clear()
         self._inflight.clear()
+        self._doc_sems.clear()
 

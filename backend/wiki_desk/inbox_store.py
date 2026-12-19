@@ -12,12 +12,14 @@ import shutil
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import unquote
 
 from .config import Settings
 from .inbox_renderer import detect_format, extract_text_from_html, infer_title_from_html, render_markdown_text
+from .migrations import apply_schema_migrations
 
 DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,47}$")
 VALID_REVIEW_STATUSES = frozenset({"pending", "ingested", "rejected"})
@@ -95,10 +97,19 @@ class InboxStore:
         self._lock = threading.Lock()
         self._init_storage()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         con = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         con.row_factory = sqlite3.Row
-        return con
+        con.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield con
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
 
     def _init_storage(self) -> None:
         self.docs_dir.mkdir(parents=True, exist_ok=True)
@@ -132,19 +143,7 @@ class InboxStore:
                 );
                 """
             )
-            existing_cols = {
-                str(r["name"]) for r in con.execute("PRAGMA table_info(inbox_documents)").fetchall()
-            }
-            for col_name, col_ddl in (
-                ("review_status", "TEXT NOT NULL DEFAULT 'pending'"),
-                ("ingested_wiki_id", "TEXT NOT NULL DEFAULT ''"),
-                ("ingested_run_id", "TEXT NOT NULL DEFAULT ''"),
-                ("ingested_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
-                ("ingested_at", "REAL"),
-                ("ingest_meta_json", "TEXT"),
-            ):
-                if col_name not in existing_cols:
-                    con.execute(f"ALTER TABLE inbox_documents ADD COLUMN {col_name} {col_ddl}")
+            apply_schema_migrations(con)
             con.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_inbox_recency

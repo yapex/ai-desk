@@ -299,7 +299,7 @@ export function useImmersiveInlineQA(opts: UseImmersiveInlineQAOptions) {
         status: 'running',
       }
 
-      const expectedIndex = serverTurns.length + liveTurns.length
+      const expectedIndex = visibleServerTurns.length + liveTurns.length
       setLiveTurns((prev) => [...prev, initialTurn])
 
       if (args.openReaderImmediately) {
@@ -419,7 +419,7 @@ export function useImmersiveInlineQA(opts: UseImmersiveInlineQAOptions) {
         delete abortsRef.current[localId]
       }
     },
-    [scopeType, scopeId, wikiId, filingPath, entityPath, serverTurns.length, liveTurns.length, showToast, loadThreadsForScope, opts]
+    [scopeType, scopeId, wikiId, filingPath, entityPath, visibleServerTurns.length, liveTurns.length, showToast, loadThreadsForScope, opts]
   )
 
   const handleDeleteThread = useCallback(
@@ -643,6 +643,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
       {qa.dropdownOpen && (
         <>
           <div
+            data-wd-modal="true"
             className="fixed inset-0 z-40"
             onClick={() => qa.setDropdownOpen(false)}
           />
@@ -751,6 +752,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
       {/* Compact Ask Modal (ask-ai-inline style) */}
       {qa.askModalOpen && (
         <div
+          data-wd-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
           onClick={() => qa.setAskModalOpen(false)}
         >
@@ -895,6 +897,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
       {/* Single-Page Q&A Answer Reader Modal (ask-ai-inline style) */}
       {activeTurn && qa.readerIndex !== null && (
         <div
+          data-wd-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 sm:p-5"
           onClick={() => qa.setReaderIndex(null)}
         >

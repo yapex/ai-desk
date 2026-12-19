@@ -16,7 +16,7 @@ elif [[ $# -gt 0 ]]; then
   exit 2
 fi
 
-if [[ "$FORCE" -eq 0 && -x "$BIN_OUT" && -f "$PLIST_OUT" ]]; then
+if [[ "$FORCE" -eq 0 && -x "$BIN_OUT" && -f "$PLIST_OUT" && "$BIN_OUT" -nt "$SRC_C" ]]; then
   echo "Preserving existing signed bundle at $APP_DIR (pass --force to rebuild)."
   exit 0
 fi

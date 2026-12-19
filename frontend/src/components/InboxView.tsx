@@ -41,6 +41,7 @@ interface InboxViewProps {
   activeDoc: InboxDoc | null
   activeWikiId: string
   wikis: WikiProfile[]
+  listError?: string | null
   prefs: ReaderPrefs
   activeQaBackendLabel: string
   onChangeStatusFilter: (status: 'all' | InboxReviewStatus) => void
@@ -56,6 +57,7 @@ interface InboxViewProps {
   onOpenWritebackFromAnswer: (seed: WritebackSeedPayload) => void
   onOpenRoutingSettings: () => void
   onQuestionCompleted: (docId: string) => void
+  onRegisterSwipeDocument?: (doc: Document) => () => void
 }
 
 const STATUS_BADGES: Record<
@@ -86,6 +88,7 @@ export function InboxView({
   activeDoc,
   activeWikiId,
   wikis,
+  listError = null,
   prefs,
   activeQaBackendLabel,
   onChangeStatusFilter,
@@ -101,6 +104,7 @@ export function InboxView({
   onOpenWritebackFromAnswer,
   onOpenRoutingSettings,
   onQuestionCompleted,
+  onRegisterSwipeDocument,
 }: InboxViewProps) {
   const [searchQ, setSearchQ] = useState('')
   const [importOpen, setImportOpen] = useState(false)
@@ -109,6 +113,7 @@ export function InboxView({
   const [importContent, setImportContent] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [importErr, setImportErr] = useState<string | null>(null)
+  const [actionErr, setActionErr] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
 
   const [coarseSelection, setCoarseSelection] = useState('')
@@ -120,6 +125,7 @@ export function InboxView({
 
   const mdRef = useRef<HTMLDivElement>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
+  const iframeCleanupRef = useRef<(() => void) | null>(null)
 
   const qa = useImmersiveInlineQA({
     scopeType: 'inbox',
@@ -148,6 +154,12 @@ export function InboxView({
   useEffect(() => {
     setSelectionPopup(null)
     setCoarseSelection('')
+    iframeCleanupRef.current?.()
+    iframeCleanupRef.current = null
+    return () => {
+      iframeCleanupRef.current?.()
+      iframeCleanupRef.current = null
+    }
   }, [activeDoc?.doc_id])
 
   const captureRangeSelection = (
@@ -209,6 +221,8 @@ export function InboxView({
   }, [activeDoc])
 
   const bindIframeSelection = () => {
+    iframeCleanupRef.current?.()
+    iframeCleanupRef.current = null
     const iframeEl = iframeRef.current
     const doc = iframeEl?.contentDocument
     if (!iframeEl || !doc) return
@@ -216,13 +230,21 @@ export function InboxView({
       const frameRect = iframeEl.getBoundingClientRect()
       captureRangeSelection(doc.getSelection(), doc.body, frameRect)
     }
-    doc.addEventListener('mouseup', handleSel)
-    doc.addEventListener('touchend', handleSel)
-    doc.addEventListener('selectionchange', () => {
+    const handleSelChange = () => {
       if (window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches) {
         handleSel()
       }
-    })
+    }
+    doc.addEventListener('mouseup', handleSel)
+    doc.addEventListener('touchend', handleSel)
+    doc.addEventListener('selectionchange', handleSelChange)
+    const detachSwipe = onRegisterSwipeDocument?.(doc)
+    iframeCleanupRef.current = () => {
+      doc.removeEventListener('mouseup', handleSel)
+      doc.removeEventListener('touchend', handleSel)
+      doc.removeEventListener('selectionchange', handleSelChange)
+      detachSwipe?.()
+    }
   }
 
   const handleFilePick = async (file: File | undefined) => {
@@ -264,14 +286,24 @@ export function InboxView({
   }
 
   const handleTogglePin = async (doc: InboxDoc) => {
-    await api.updateInboxDoc(doc.doc_id, { pinned: !doc.pinned })
-    await onRefreshList(searchQ, statusFilter)
+    setActionErr(null)
+    try {
+      await api.updateInboxDoc(doc.doc_id, { pinned: !doc.pinned })
+      await onRefreshList(searchQ, statusFilter)
+    } catch (err) {
+      setActionErr(err instanceof Error ? `置顶失败：${err.message}` : '置顶操作失败')
+    }
   }
 
   const handleDelete = async (doc: InboxDoc) => {
-    await api.deleteInboxDoc(doc.doc_id)
-    if (activeDoc?.doc_id === doc.doc_id) onCloseDoc()
-    await onRefreshList(searchQ, statusFilter)
+    setActionErr(null)
+    try {
+      await api.deleteInboxDoc(doc.doc_id)
+      if (activeDoc?.doc_id === doc.doc_id) onCloseDoc()
+      await onRefreshList(searchQ, statusFilter)
+    } catch (err) {
+      setActionErr(err instanceof Error ? `删除失败：${err.message}` : '删除操作失败')
+    }
   }
 
   const handleQuickIngestFromCard = async (doc: InboxDoc) => {
@@ -506,6 +538,34 @@ export function InboxView({
           }}
         >
           <div className="mx-auto max-w-3xl space-y-4">
+            {(listError || actionErr) && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50/90 px-3.5 py-2 text-xs text-rose-800"
+              >
+                <span className="min-w-0 flex-1">{actionErr || `加载收件箱失败：${listError}`}</span>
+                <div className="flex shrink-0 items-center gap-2">
+                  {listError && (
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshList(searchQ, statusFilter)}
+                      className="rounded-md bg-rose-700 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-rose-800"
+                    >
+                      重试
+                    </button>
+                  )}
+                  {actionErr && (
+                    <button
+                      type="button"
+                      onClick={() => setActionErr(null)}
+                      className="underline"
+                    >
+                      关闭
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             {/* Status Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap gap-1.5">
@@ -661,23 +721,33 @@ export function InboxView({
                           <span className="opacity-60">
                             已入库（{wikiNameById(doc.ingested_wiki_id || activeWikiId)}）：
                           </span>
-                          {doc.ingested_paths.slice(0, 2).map((rp) => (
-                            <button
-                              key={rp}
-                              type="button"
-                              onClick={() =>
-                                onJumpToWikiPage(doc.ingested_wiki_id || activeWikiId, rp)
-                              }
-                              className="rounded-md border px-2 py-0.5 font-mono text-[10px] hover:underline"
-                              style={{
-                                backgroundColor: 'var(--wd-accent-soft)',
-                                borderColor: 'var(--wd-border)',
-                                color: 'var(--wd-accent)',
-                              }}
-                            >
-                              {rp} ↗
-                            </button>
-                          ))}
+                          {doc.ingested_paths
+                            .filter(
+                              (rp) =>
+                                rp.endsWith('.md') &&
+                                rp !== 'index.md' &&
+                                rp !== 'log.md' &&
+                                rp !== 'wiki/log.md' &&
+                                !rp.includes('_archive/')
+                            )
+                            .slice(0, 4)
+                            .map((rp) => (
+                              <button
+                                key={rp}
+                                type="button"
+                                onClick={() =>
+                                  onJumpToWikiPage(doc.ingested_wiki_id || activeWikiId, rp)
+                                }
+                                className="rounded-md border px-2 py-0.5 font-mono text-[10px] hover:underline"
+                                style={{
+                                  backgroundColor: 'var(--wd-accent-soft)',
+                                  borderColor: 'var(--wd-border)',
+                                  color: 'var(--wd-accent)',
+                                }}
+                              >
+                                {rp} ↗
+                              </button>
+                            ))}
                         </div>
                       )}
                     </div>
@@ -728,6 +798,7 @@ export function InboxView({
       {/* Import / Submit Modal */}
       {importOpen && (
         <div
+          data-wd-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
           onClick={() => setImportOpen(false)}
         >

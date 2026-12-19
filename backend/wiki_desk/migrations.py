@@ -1,0 +1,114 @@
+"""Versioned, idempotent SQLite schema migrations for wiki-desk."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from typing import Callable
+
+SCHEMA_MIGRATIONS_DDL = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
+"""
+
+
+def _default_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _ensure_columns(
+    conn: sqlite3.Connection,
+    table_name: str,
+    columns: tuple[tuple[str, str], ...],
+) -> None:
+    existing = {
+        str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    }
+    for col_name, col_ddl in columns:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}")
+
+
+MigrationFn = Callable[[sqlite3.Connection], None]
+
+MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
+    (
+        1,
+        "writeback_runs_audit_cols",
+        "writeback_runs",
+        lambda c: _ensure_columns(
+            c,
+            "writeback_runs",
+            (
+                ("message_id", "TEXT NOT NULL DEFAULT ''"),
+                ("title", "TEXT NOT NULL DEFAULT ''"),
+                ("draft_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("revert_commit", "TEXT NOT NULL DEFAULT ''"),
+            ),
+        ),
+    ),
+    (
+        2,
+        "filing_page_scans_status_cols",
+        "filing_page_scans",
+        lambda c: _ensure_columns(
+            c,
+            "filing_page_scans",
+            (
+                ("status", "TEXT NOT NULL DEFAULT 'ok'"),
+                ("error_msg", "TEXT NOT NULL DEFAULT ''"),
+            ),
+        ),
+    ),
+    (
+        3,
+        "inbox_documents_review_and_ingest_cols",
+        "inbox_documents",
+        lambda c: _ensure_columns(
+            c,
+            "inbox_documents",
+            (
+                ("review_status", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("ingested_wiki_id", "TEXT NOT NULL DEFAULT ''"),
+                ("ingested_run_id", "TEXT NOT NULL DEFAULT ''"),
+                ("ingested_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("ingested_at", "REAL"),
+                ("ingest_meta_json", "TEXT"),
+            ),
+        ),
+    ),
+)
+
+
+def apply_schema_migrations(
+    conn: sqlite3.Connection,
+    now_iso: str | None = None,
+) -> list[int]:
+    """Apply pending versioned schema migrations for tables present in conn."""
+    conn.execute(SCHEMA_MIGRATIONS_DDL)
+    applied = {
+        int(r[0]) for r in conn.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+    ts = now_iso or _default_now_iso()
+    newly_applied: list[int] = []
+    for version, name, required_table, fn in MIGRATIONS:
+        if version in applied or not _table_exists(conn, required_table):
+            continue
+        fn(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+            (version, name, ts),
+        )
+        newly_applied.append(version)
+    return newly_applied

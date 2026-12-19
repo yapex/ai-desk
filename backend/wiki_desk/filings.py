@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,7 @@ _CORE_SECTION_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 _PDF_META_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_PDF_META_CACHE_LOCK = threading.Lock()
 
 
 def resolve_safe_filing_path(settings: Settings, rel_path: str) -> Path:
@@ -295,7 +297,8 @@ def list_materials_catalog(settings: Settings) -> list[dict[str, Any]]:
 def inspect_pdf(pdf_path: Path) -> dict[str, Any]:
     st = pdf_path.stat()
     cache_key = (str(pdf_path), int(st.st_mtime_ns), int(st.st_size))
-    cached = _PDF_META_CACHE.get(cache_key)
+    with _PDF_META_CACHE_LOCK:
+        cached = _PDF_META_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
@@ -364,9 +367,10 @@ def inspect_pdf(pdf_path: Path) -> dict[str, Any]:
         "core_sections": core_sections,
         "recommended_prepass_pages": rec_pages[:8],
     }
-    if len(_PDF_META_CACHE) >= 64:
-        _PDF_META_CACHE.clear()
-    _PDF_META_CACHE[cache_key] = result
+    with _PDF_META_CACHE_LOCK:
+        if len(_PDF_META_CACHE) >= 64:
+            _PDF_META_CACHE.clear()
+        _PDF_META_CACHE[cache_key] = result
     return result
 
 

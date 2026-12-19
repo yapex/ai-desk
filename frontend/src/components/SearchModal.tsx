@@ -68,6 +68,7 @@ export function SearchModal({
 
   return (
     <div
+      data-wd-modal="true"
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 p-3 pt-[8vh] backdrop-blur-xs"
       onClick={onClose}
     >

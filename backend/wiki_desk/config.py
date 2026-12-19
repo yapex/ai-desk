@@ -400,6 +400,13 @@ def _default_ob_wiki_scripts_dir() -> Path:
     return Path.home() / "workspace" / "yapex-skills" / "ob-wiki" / "scripts"
 
 
+def _default_gemini_dock_archive_dir() -> Path:
+    env_dir = os.environ.get("WIKI_DESK_GEMINI_DOCK_ARCHIVE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / "workspace" / "gemini-dock" / "sandbox" / "archive"
+
+
 @dataclass
 class Settings:
     data_dir: Path = field(default_factory=_default_data_dir)
@@ -438,6 +445,7 @@ class Settings:
     frontend_dist_dir: Path = field(default_factory=_default_frontend_dist)
     ir_materials_dir: Path = field(default_factory=_default_ir_materials_dir)
     ob_wiki_scripts_dir: Path = field(default_factory=_default_ob_wiki_scripts_dir)
+    gemini_dock_archive_dir: Path = field(default_factory=_default_gemini_dock_archive_dir)
     writeback_trigger_hooks: bool = field(
         default_factory=lambda: os.environ.get("WIKI_DESK_WRITEBACK_TRIGGER_HOOKS", "1").strip() != "0"
     )
@@ -450,12 +458,20 @@ class Settings:
     inbox_max_content_bytes: int = field(
         default_factory=lambda: int(os.environ.get("WIKI_DESK_INBOX_MAX_BYTES", str(20 * 1024 * 1024)))
     )
+    cors_origins: list[str] = field(
+        default_factory=lambda: [
+            item.strip()
+            for item in os.environ.get("WIKI_DESK_CORS_ORIGINS", "").split(",")
+            if item.strip()
+        ]
+    )
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.ir_materials_dir = Path(self.ir_materials_dir).expanduser().resolve()
         self.ob_wiki_scripts_dir = Path(self.ob_wiki_scripts_dir).expanduser().resolve()
+        self.gemini_dock_archive_dir = Path(self.gemini_dock_archive_dir).expanduser().resolve()
         if not (self.t3_project or "").strip():
             env_t3_proj = (
                 os.environ.get("WIKI_DESK_T3_PROJECT")

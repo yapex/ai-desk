@@ -18,12 +18,17 @@ plutil -lint "$PLIST_DST"
 
 # Always use bootout + bootstrap rather than `launchctl kickstart -k` so WikiDeskServer forwards SIGTERM cleanly.
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-for _ in 1 2 3 4 5; do
+for _ in 1 2 3 4 5 6 7 8; do
   if ! lsof -nP -iTCP:8785 -sTCP:LISTEN >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
+if lsof -nP -iTCP:8785 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "ERROR: Port 8785 is still occupied after launchctl bootout:" >&2
+  lsof -nP -iTCP:8785 -sTCP:LISTEN >&2
+  exit 1
+fi
 launchctl bootstrap "$DOMAIN" "$PLIST_DST"
 sleep 2
 

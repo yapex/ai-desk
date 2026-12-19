@@ -98,5 +98,34 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (id.includes('pdfjs-dist')) return 'vendor-pdfjs'
+          if (id.includes('lucide-react')) return 'vendor-icons'
+          if (
+            id.includes('react-markdown') ||
+            id.includes('remark-') ||
+            id.includes('rehype-') ||
+            id.includes('mdast-') ||
+            id.includes('micromark') ||
+            id.includes('unist-') ||
+            id.includes('hast-') ||
+            id.includes('vfile')
+          ) {
+            return 'vendor-markdown'
+          }
+          if (
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('/scheduler/')
+          ) {
+            return 'vendor-react'
+          }
+          return undefined
+        },
+      },
+    },
   },
 })
