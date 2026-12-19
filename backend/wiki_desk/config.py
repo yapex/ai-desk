@@ -18,6 +18,19 @@ DEFAULT_T3_PROVIDER = "antigravity"
 DEFAULT_T3_MODEL = "gemini-4-hydrogen"
 DEFAULT_GEMINI_DOCK_URL = "http://127.0.0.1:8790"
 DEFAULT_GEMINI_DOCK_APP_ID = "wiki_desk"
+DEFAULT_MINERU_SERVICE_URL = "http://127.0.0.1:8792"
+
+
+def _default_mineru_service_url() -> str:
+    explicit = (os.environ.get("WIKI_DESK_MINERU_URL") or os.environ.get("MINERU_SERVICE_URL") or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    flag = os.environ.get("MINERU_SERVICE_ENABLED", "").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return ""
+    if "PYTEST_CURRENT_TEST" in os.environ and flag not in ("1", "true", "yes", "on"):
+        return ""
+    return DEFAULT_MINERU_SERVICE_URL
 
 GEMINI_MODEL_OPTIONS: list[dict[str, str]] = [
     {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash（快）"},
@@ -442,6 +455,7 @@ class Settings:
     gemini_dock_timeout_min: float = field(
         default_factory=lambda: float(os.environ.get("WIKI_DESK_GEMINI_DOCK_TIMEOUT_MIN", "6.0"))
     )
+    mineru_service_url: str = field(default_factory=_default_mineru_service_url)
     frontend_dist_dir: Path = field(default_factory=_default_frontend_dist)
     ir_materials_dir: Path = field(default_factory=_default_ir_materials_dir)
     ob_wiki_scripts_dir: Path = field(default_factory=_default_ob_wiki_scripts_dir)

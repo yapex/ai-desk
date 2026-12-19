@@ -34,14 +34,19 @@ from .config import (
 from .db import DeskStore
 from .filing_annotator import FilingAnnotationManager
 from .filings import (
+    convert_deferred_filing_section,
+    ensure_filing_markdown,
     extract_pdf_page_text,
+    extract_pdf_page_text_prefer_md,
     infer_entity_path_for_filing,
     inspect_pdf,
     list_materials_catalog,
+    prioritize_filing_markdown,
     read_text_filing,
     require_existing_filing_path,
     resolve_entity_materials,
 )
+from .mineru_client import get_mineru_queue_status, locate_quote_in_markdown
 from .gemini_dock_bridge import DEFAULT_GEMINI_DOCK_MODEL, GeminiDockError, ask_via_gemini_dock
 from .inbox_ingest import execute_inbox_ingest, plan_inbox_ingest
 from .inbox_store import (
@@ -295,6 +300,16 @@ class WritebackApplyRequest(BaseModel):
     summary: str = ""
     thread_id: str = ""
     message_id: str = ""
+
+
+class FilingPrioritizeRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+
+
+class FilingConvertSectionRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+    section_id: str = Field(..., min_length=1)
+    page_range: str = Field(..., min_length=1)
 
 
 class FilingPrepassRequest(BaseModel):
@@ -831,9 +846,32 @@ def create_app(
             filing_fs = require_existing_filing_path(cfg, filing_rel)
             effective_page_path = filing_rel
             if filing_fs.suffix.lower() == ".pdf":
-                info = await _asyncio.to_thread(extract_pdf_page_text, filing_fs, req.page_number or 1)
-                page_text = info["text"]
-                pg_num = info["page_number"]
+                located: tuple[int | None, str] | None = None
+                sibling_md = filing_fs.with_suffix(".md")
+                if (
+                    req.quote
+                    and req.quote.strip()
+                    and (not req.page_number or req.page_number <= 0)
+                    and sibling_md.is_file()
+                    and sibling_md.stat().st_size > 0
+                ):
+                    def _locate_md() -> tuple[int | None, str] | None:
+                        md_text = sibling_md.read_text(encoding="utf-8", errors="replace")
+                        return locate_quote_in_markdown(md_text, req.quote)
+
+                    located = await _asyncio.to_thread(_locate_md)
+
+                if located is not None:
+                    pg_num, page_text = located
+                else:
+                    info = await _asyncio.to_thread(
+                        extract_pdf_page_text_prefer_md,
+                        cfg,
+                        filing_fs,
+                        req.page_number or 1,
+                    )
+                    page_text = info["text"]
+                    pg_num = info["page_number"]
             else:
                 page_text = await _asyncio.to_thread(read_text_filing, filing_fs, 16000)
                 pg_num = None
@@ -1420,9 +1458,75 @@ def create_app(
 
         target = require_existing_filing_path(cfg, path)
         if target.suffix.lower() == ".pdf":
-            raise ValueError("PDF 请使用 PDF 阅读器接口或传 page_number")
+            raise ValueError("PDF 请使用 PDF 阅读器接口或 /api/filings/markdown")
         content = await _asyncio.to_thread(read_text_filing, target)
         return {"path": path, "name": target.name, "ext": target.suffix.lower(), "content": content}
+
+    @app.get("/api/filings/markdown")
+    async def get_filing_markdown(
+        path: str = Query(..., min_length=1),
+        force: bool = Query(default=False),
+        prefer_queue: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        target = require_existing_filing_path(cfg, path)
+        if target.suffix.lower() == ".pdf":
+            return await _asyncio.to_thread(
+                ensure_filing_markdown,
+                cfg,
+                target,
+                force=force,
+                prefer_queue=prefer_queue,
+            )
+        content = await _asyncio.to_thread(read_text_filing, target)
+        return {
+            "path": path,
+            "md_path": path if target.suffix.lower() == ".md" else None,
+            "content": content,
+            "source": "direct_file",
+            "page_count": 1,
+            "effective_tier": None,
+            "cached": True,
+            "deferred_sections": [],
+            "queue_progress": None,
+        }
+
+    @app.post("/api/filings/markdown/prioritize")
+    async def prioritize_filing_markdown_endpoint(req: FilingPrioritizeRequest) -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        target = require_existing_filing_path(cfg, req.path)
+        if target.suffix.lower() != ".pdf":
+            raise ValueError("仅支持对 PDF 财报执行优先插队")
+        return await _asyncio.to_thread(prioritize_filing_markdown, cfg, target)
+
+    @app.post("/api/filings/markdown/convert-section")
+    async def convert_filing_markdown_section(req: FilingConvertSectionRequest) -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        target = require_existing_filing_path(cfg, req.path)
+        if target.suffix.lower() != ".pdf":
+            raise ValueError("仅支持对 PDF 财报执行章节按需转换")
+        try:
+            return await _asyncio.to_thread(
+                convert_deferred_filing_section,
+                cfg,
+                target,
+                section_id=req.section_id,
+                page_range=req.page_range,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/filings/queue-status")
+    async def get_filing_queue_status() -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        status = await _asyncio.to_thread(get_mineru_queue_status, cfg.mineru_service_url)
+        if status is None:
+            return {"available": False}
+        return {"available": True, **status}
 
     def _resolve_filing_entity(
         wiki_id: str,

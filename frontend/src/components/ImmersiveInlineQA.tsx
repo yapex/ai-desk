@@ -262,7 +262,7 @@ export function useImmersiveInlineQA(opts: UseImmersiveInlineQAOptions) {
       setDropdownOpen(false)
       setAskBanner(null)
       setAskQuote((params?.quote || '').trim())
-      setAskPage(params?.pageNumber || currentPage || 1)
+      setAskPage(params?.pageNumber !== undefined ? params.pageNumber : (currentPage ?? 1))
       if (params?.questionSeed !== undefined) {
         setAskInput(params.questionSeed)
       }
@@ -289,7 +289,7 @@ export function useImmersiveInlineQA(opts: UseImmersiveInlineQAOptions) {
       const initialTurn: InlineQATurn = {
         localId,
         threadId: args.threadId || '',
-        pageNumber: args.pageNumber || 1,
+        pageNumber: args.pageNumber,
         quote: args.quote.trim(),
         question: q,
         answer: '',
@@ -321,7 +321,7 @@ export function useImmersiveInlineQA(opts: UseImmersiveInlineQAOptions) {
             wiki_id: scopeType === 'inbox' ? wikiId || undefined : undefined,
             page_path: scopeType === 'filing' ? filingPath : scopeId,
             filing_path: scopeType === 'filing' ? filingPath : undefined,
-            page_number: scopeType === 'filing' ? args.pageNumber || 1 : undefined,
+            page_number: scopeType === 'filing' && args.pageNumber > 0 ? args.pageNumber : undefined,
             entity_path: scopeType === 'filing' ? entityPath || undefined : undefined,
             quote: args.quote.trim(),
             question: q,
@@ -608,9 +608,9 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
           if (qa.coarseSelection) {
             const q = qa.coarseSelection
             qa.onClearCoarseSelection()
-            qa.openComposer({ quote: q, pageNumber: qa.currentPage || 1 })
+            qa.openComposer({ quote: q, pageNumber: qa.currentPage ?? 1 })
           } else {
-            qa.openComposer({ quote: '', pageNumber: qa.currentPage || 1 })
+            qa.openComposer({ quote: '', pageNumber: qa.currentPage ?? 1 })
           }
         }}
         title="向 AI 沉浸式提问"
@@ -701,7 +701,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <span className="font-mono font-semibold opacity-65">
                           Q{idx + 1}
-                          {isFiling ? ` · p.${t.pageNumber}` : ''}
+                          {isFiling && t.pageNumber > 0 ? ` · p.${t.pageNumber}` : ''}
                         </span>
                         <span
                           className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
@@ -987,7 +987,7 @@ export function ImmersiveInlineQAOverlays({ qa }: { qa: ImmersiveInlineQAControl
                   <span className="font-bold" style={{ color: 'var(--wd-accent)' }}>
                     提问
                   </span>
-                  {isFiling && qa.onJumpToPage && (
+                  {isFiling && qa.onJumpToPage && activeTurn.pageNumber > 0 && (
                     <button
                       type="button"
                       onClick={() => {

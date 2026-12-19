@@ -468,6 +468,35 @@ export interface FilingMaterialItem {
   ext: string
   size_bytes: number
   mtime: number
+  has_markdown?: boolean
+}
+
+export interface DeferredFilingSection {
+  id: string
+  pages: string
+  title: string
+  tier: 'A' | 'B' | 'C' | string
+}
+
+export interface FilingQueueProgress {
+  pending: boolean
+  done_pages: number
+  total_pages: number
+  is_urgent: boolean
+  active_status: string
+  task_ids: string[]
+}
+
+export interface FilingMarkdownResponse {
+  path: string
+  md_path: string | null
+  content: string
+  source: 'sibling_md' | 'mineru' | 'mineru_section' | 'queued_priority' | 'sibling_txt' | 'pymupdf_fallback' | 'direct_file' | string
+  page_count: number
+  effective_tier?: string | null
+  cached?: boolean
+  deferred_sections?: DeferredFilingSection[]
+  queue_progress?: FilingQueueProgress | null
 }
 
 export interface PageMaterialsResponse {

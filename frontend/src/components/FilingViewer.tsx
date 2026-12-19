@@ -19,12 +19,14 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import type {
+  DeferredFilingSection,
   FilingAnnotation,
   FilingAnnotationCategory,
   FilingMaterialItem,
   FilingMetaResponse,
   FilingPageScanRecord,
   FilingPrefs,
+  FilingQueueProgress,
   FilingScanJob,
   FilingScanSummary,
   ReaderPrefs,
@@ -60,6 +62,40 @@ interface FilingViewerProps {
   onRegisterSwipeDocument?: (doc: Document) => () => void
 }
 
+const DEFERRED_SECTION_LINE_RE =
+  /^<!--\s*section-deferred:\s*id="([^"]+)"\s+pages="([^"]+)"\s+title="([^"]*)"\s+tier="([ABC])"\s*-->\s*$/gm
+
+type MarkdownSegment =
+  | { kind: 'md'; content: string }
+  | { kind: 'deferred'; section: DeferredFilingSection }
+
+function splitDeferredSegments(mdText: string): MarkdownSegment[] {
+  if (!mdText || !mdText.includes('section-deferred:')) {
+    return [{ kind: 'md', content: mdText }]
+  }
+  const out: MarkdownSegment[] = []
+  let cursor = 0
+  DEFERRED_SECTION_LINE_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = DEFERRED_SECTION_LINE_RE.exec(mdText)) !== null) {
+    const before = mdText.slice(cursor, match.index).trim()
+    if (before) out.push({ kind: 'md', content: before })
+    out.push({
+      kind: 'deferred',
+      section: {
+        id: match[1],
+        pages: match[2],
+        title: match[3],
+        tier: match[4],
+      },
+    })
+    cursor = match.index + match[0].length
+  }
+  const tail = mdText.slice(cursor).trim()
+  if (tail) out.push({ kind: 'md', content: tail })
+  return out.length > 0 ? out : [{ kind: 'md', content: mdText }]
+}
+
 export function FilingViewer({
   wikiId,
   entityPath,
@@ -82,6 +118,17 @@ export function FilingViewer({
   const [pdfDoc, setPdfDoc] = useState<any>(null)
   const [pdfError, setPdfError] = useState<string | null>(null)
   const [pdfLoading, setPdfLoading] = useState(false)
+
+  const [viewMode, setViewMode] = useState<'markdown' | 'pdf'>('markdown')
+  const [mdMeta, setMdMeta] = useState<{
+    source: string
+    effective_tier?: string | null
+    cached?: boolean
+    page_count: number
+    deferred_count?: number
+  } | null>(null)
+  const [convertingSectionId, setConvertingSectionId] = useState<string | null>(null)
+  const [queueProgress, setQueueProgress] = useState<FilingQueueProgress | null>(null)
 
   const [textContent, setTextContent] = useState<string>('')
   const [loadingText, setLoadingText] = useState(false)
@@ -129,6 +176,10 @@ export function FilingViewer({
   const prepassDebounceRef = useRef<number | null>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const iframeCleanupRef = useRef<(() => void) | null>(null)
+  const pdfTaskRef = useRef<any>(null)
+  const pdfLoadedPathRef = useRef<string | null>(null)
+  const mdReqSeqRef = useRef(0)
+  const mdLoadedPathRef = useRef<string | null>(null)
 
   const pageCount = scanSummary?.total_pages || meta?.page_count || pdfDoc?.numPages || 1
 
@@ -148,7 +199,7 @@ export function FilingViewer({
     scopeId: wikiId,
     filingPath: material.rel_path,
     entityPath: resolvedEntityPath || entityPath,
-    currentPage,
+    currentPage: viewMode === 'pdf' ? currentPage : 0,
     activeBackendLabel: activeQaBackendLabel,
     coarseSelection,
     onClearCoarseSelection: () => setCoarseSelection(''),
@@ -179,10 +230,86 @@ export function FilingViewer({
     }
   }, [wikiId, material.rel_path, material.kind, entityPath])
 
+  const loadFilingMarkdown = useCallback(
+    async (force: boolean, options?: { silent?: boolean }) => {
+      const seq = ++mdReqSeqRef.current
+      const silent = Boolean(options?.silent)
+      if (!silent) {
+        setPdfError(null)
+        setLoadingText(true)
+      }
+      try {
+        const res = await api.getFilingMarkdown(material.rel_path, force, !force)
+        if (mdReqSeqRef.current !== seq) return
+        setTextContent(res.content || '')
+        setMdMeta({
+          source: res.source,
+          effective_tier: res.effective_tier,
+          cached: res.cached,
+          page_count: res.page_count,
+          deferred_count: res.deferred_sections?.length ?? 0,
+        })
+        setQueueProgress(res.queue_progress ?? null)
+        mdLoadedPathRef.current = material.rel_path
+      } catch (err) {
+        if (mdReqSeqRef.current !== seq) return
+        if (!silent) {
+          setPdfError(err instanceof Error ? err.message : 'Markdown 加载失败')
+        }
+      } finally {
+        if (mdReqSeqRef.current === seq && !silent) {
+          setLoadingText(false)
+        }
+      }
+    },
+    [material.rel_path]
+  )
+
+  const handleConvertDeferredSection = useCallback(
+    async (section: DeferredFilingSection) => {
+      if (convertingSectionId) return
+      setConvertingSectionId(section.id)
+      setPdfError(null)
+      try {
+        const res = await api.convertFilingSection({
+          path: material.rel_path,
+          section_id: section.id,
+          page_range: section.pages,
+        })
+        setTextContent(res.content || '')
+        setMdMeta({
+          source: res.source,
+          effective_tier: res.effective_tier,
+          cached: res.cached,
+          page_count: res.page_count,
+          deferred_count: res.deferred_sections?.length ?? 0,
+        })
+      } catch (err) {
+        setPdfError(err instanceof Error ? err.message : '章节按需转换失败')
+      } finally {
+        setConvertingSectionId(null)
+      }
+    },
+    [convertingSectionId, material.rel_path]
+  )
+
+  const mdSegments = useMemo(() => splitDeferredSegments(textContent), [textContent])
+
   useEffect(() => {
+    if (pdfTaskRef.current) {
+      void pdfTaskRef.current.destroy()
+      pdfTaskRef.current = null
+    }
+    pdfLoadedPathRef.current = null
+    mdLoadedPathRef.current = null
+    mdReqSeqRef.current += 1
     setPdfDoc(null)
+    setPdfLoading(false)
     setPdfError(null)
     setTextContent('')
+    setMdMeta(null)
+    setQueueProgress(null)
+    setViewMode('markdown')
     setCurrentPage(1)
     setPageInput('1')
     setResolvedEntityPath(entityPath)
@@ -198,49 +325,83 @@ export function FilingViewer({
     visibleRatiosRef.current = {}
     iframeCleanupRef.current?.()
     iframeCleanupRef.current = null
+  }, [material.rel_path, entityPath])
 
-    if (material.kind === 'pdf') {
-      setPdfLoading(true)
-      const task = pdfjsLib.getDocument({
-        url: api.getFilingFileUrl(material.rel_path),
-        cMapUrl: '/pdfjs/cmaps/',
-        cMapPacked: true,
-        standardFontDataUrl: '/pdfjs/standard_fonts/',
-        iccUrl: '/pdfjs/iccs/',
-        wasmUrl: '/pdfjs/wasm/',
-      })
-      let cancelled = false
-      task.promise
-        .then((doc: any) => {
-          if (!cancelled) {
-            setPdfDoc(doc)
-            setPdfLoading(false)
-          }
-        })
-        .catch((err: unknown) => {
-          if (!cancelled) {
-            setPdfError(err instanceof Error ? err.message : 'PDF 加载失败')
-            setPdfLoading(false)
-          }
-        })
-      return () => {
-        cancelled = true
-        void task.destroy()
+  useEffect(() => {
+    return () => {
+      if (pdfTaskRef.current) {
+        void pdfTaskRef.current.destroy()
+        pdfTaskRef.current = null
       }
+      pdfLoadedPathRef.current = null
+      mdReqSeqRef.current += 1
     }
+  }, [])
 
+  // Effect A: Markdown & plain-text loader (does not touch pdf.js lifecycle).
+  useEffect(() => {
+    if (material.kind === 'pdf') {
+      if (viewMode === 'markdown' && mdLoadedPathRef.current !== material.rel_path) {
+        void loadFilingMarkdown(false)
+      }
+      return
+    }
     if (material.kind === 'transcript' || material.ext === '.md' || material.ext === '.txt') {
+      let cancelled = false
+      setPdfError(null)
       setLoadingText(true)
       api
         .getFilingText(material.rel_path)
-        .then((res) => setTextContent(res.content || ''))
-        .catch((err) => setPdfError(err instanceof Error ? err.message : '文本加载失败'))
-        .finally(() => setLoadingText(false))
+        .then((res) => {
+          if (!cancelled) setTextContent(res.content || '')
+        })
+        .catch((err) => {
+          if (!cancelled) setPdfError(err instanceof Error ? err.message : '文本加载失败')
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingText(false)
+        })
+      return () => {
+        cancelled = true
+      }
     }
-  }, [material.rel_path, material.kind, material.ext, entityPath])
+  }, [material.rel_path, material.kind, material.ext, viewMode, loadFilingMarkdown])
+
+  // Effect B: Lazy PDF.js loader — intentionally omits pdfDoc from deps and only destroys on path change/unmount.
+  useEffect(() => {
+    if (material.kind !== 'pdf' || viewMode !== 'pdf') return
+    if (pdfLoadedPathRef.current === material.rel_path) return
+    pdfLoadedPathRef.current = material.rel_path
+    setPdfError(null)
+    setPdfLoading(true)
+    const task = pdfjsLib.getDocument({
+      url: api.getFilingFileUrl(material.rel_path),
+      cMapUrl: '/pdfjs/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: '/pdfjs/standard_fonts/',
+      iccUrl: '/pdfjs/iccs/',
+      wasmUrl: '/pdfjs/wasm/',
+    })
+    pdfTaskRef.current = task
+    task.promise
+      .then((doc: any) => {
+        if (pdfTaskRef.current === task) {
+          setPdfDoc(doc)
+          setPdfLoading(false)
+        }
+      })
+      .catch((err: unknown) => {
+        if (pdfTaskRef.current === task) {
+          pdfTaskRef.current = null
+          pdfLoadedPathRef.current = null
+          setPdfError(err instanceof Error ? err.message : 'PDF 加载失败')
+          setPdfLoading(false)
+        }
+      })
+  }, [material.rel_path, material.kind, viewMode])
 
   useEffect(() => {
-    if (material.kind !== 'pdf' || !wikiId) return
+    if (material.kind !== 'pdf' || viewMode !== 'pdf' || !wikiId) return
     let cancelled = false
     const start = async () => {
       const initial = await refreshAnnotations()
@@ -289,6 +450,7 @@ export function FilingViewer({
     entityPath,
     material.rel_path,
     material.kind,
+    viewMode,
     filingPrefs.auto_prepass,
     filingPrefs.scan_mode,
     filingPrefs.lookahead_pages,
@@ -301,6 +463,7 @@ export function FilingViewer({
     setPageInput(String(currentPage))
     if (
       material.kind !== 'pdf' ||
+      viewMode !== 'pdf' ||
       !wikiId ||
       !filingPrefs.auto_prepass ||
       filingPrefs.scan_mode !== 'sliding_window'
@@ -329,6 +492,7 @@ export function FilingViewer({
   }, [
     currentPage,
     material.kind,
+    viewMode,
     material.rel_path,
     wikiId,
     entityPath,
@@ -339,12 +503,21 @@ export function FilingViewer({
 
   const isScanning = inflightPages.length > 0 || Boolean(scanJob?.running)
   useEffect(() => {
-    if (material.kind !== 'pdf' || !isScanning) return
+    if (material.kind !== 'pdf' || viewMode !== 'pdf' || !isScanning) return
     const timer = window.setInterval(() => {
       void refreshAnnotations()
     }, 1500)
     return () => window.clearInterval(timer)
-  }, [material.kind, isScanning, refreshAnnotations])
+  }, [material.kind, viewMode, isScanning, refreshAnnotations])
+
+  // Poll silently while the current PDF is being prioritized/converted in the background queue.
+  useEffect(() => {
+    if (material.kind !== 'pdf' || viewMode !== 'markdown' || !queueProgress?.pending) return
+    const timer = window.setInterval(() => {
+      void loadFilingMarkdown(false, { silent: true })
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [material.kind, viewMode, queueProgress?.pending, loadFilingMarkdown])
 
   const handleVisibleRatio = useCallback((pg: number, ratio: number) => {
     visibleRatiosRef.current[pg] = ratio
@@ -571,6 +744,75 @@ export function FilingViewer({
 
         <div className="flex flex-wrap items-center gap-1.5">
           {material.kind === 'pdf' && (
+            <div
+              className="flex items-center rounded-lg border p-0.5 text-xs"
+              style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+            >
+              <button
+                type="button"
+                onClick={() => setViewMode('markdown')}
+                className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                  viewMode === 'markdown' ? 'bg-amber-600 text-white' : 'opacity-70 hover:opacity-100'
+                }`}
+              >
+                Markdown 精读
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('pdf')}
+                className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                  viewMode === 'pdf' ? 'bg-amber-600 text-white' : 'opacity-70 hover:opacity-100'
+                }`}
+              >
+                原版 PDF
+              </button>
+            </div>
+          )}
+
+          {material.kind === 'pdf' && viewMode === 'markdown' && (
+            <>
+              {mdMeta && (
+                <span
+                  className="hidden sm:inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] opacity-75"
+                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                  title={mdMeta.page_count ? `共 ${mdMeta.page_count} 页` : undefined}
+                >
+                  {mdMeta.source === 'sibling_md'
+                    ? 'MD 精读 · 已缓存'
+                    : mdMeta.source === 'mineru'
+                      ? `MinerU ${mdMeta.effective_tier || 'auto'}`
+                      : mdMeta.source === 'mineru_section'
+                        ? `MinerU · 已补全章节`
+                        : mdMeta.source === 'queued_priority'
+                          ? '优先插队转换中'
+                          : mdMeta.source === 'sibling_txt'
+                            ? '存量 TXT 降级'
+                            : 'PyMuPDF 降级'}
+                </span>
+              )}
+              {mdMeta && (mdMeta.deferred_count ?? 0) > 0 && (
+                <span
+                  className="hidden sm:inline-flex items-center rounded-full border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800"
+                  title="常规陈述/治理章节已默认折叠，阅读到时点击按钮按需转换"
+                >
+                  含 {mdMeta.deferred_count} 节按需章节
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={loadingText}
+                onClick={() => void loadFilingMarkdown(true)}
+                className="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs hover:bg-black/5 disabled:opacity-50"
+                style={{ borderColor: 'var(--wd-border)' }}
+                title="调用 mineru_service 强制重新转换并更新本地 .md"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">重新转换</span>
+              </button>
+            </>
+          )}
+
+          {material.kind === 'pdf' && viewMode === 'pdf' && (
             <>
               <form
                 onSubmit={(e) => {
@@ -735,7 +977,7 @@ export function FilingViewer({
         </div>
       </header>
 
-      {material.kind === 'pdf' && (
+      {material.kind === 'pdf' && viewMode === 'pdf' && (
         <div
           className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] lg:px-4"
           style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
@@ -849,7 +1091,7 @@ export function FilingViewer({
           </div>
         )}
 
-        {material.kind === 'pdf' && (
+        {material.kind === 'pdf' && viewMode === 'pdf' && (
           <>
             {pdfLoading && (
               <div className="flex items-center justify-center gap-2 py-20 text-xs opacity-60">
@@ -875,7 +1117,10 @@ export function FilingViewer({
           </>
         )}
 
-        {(material.kind === 'transcript' || material.ext === '.md' || material.ext === '.txt') && (
+        {((material.kind === 'pdf' && viewMode === 'markdown') ||
+          material.kind === 'transcript' ||
+          material.ext === '.md' ||
+          material.ext === '.txt') && (
           <div
             className="mx-auto max-w-[820px] rounded-2xl border px-5 py-6 shadow-xs sm:px-10 sm:py-9"
             style={{
@@ -890,18 +1135,94 @@ export function FilingViewer({
               const txt = sel.toString().trim()
               if (txt.length < 2) return
               const rect = sel.getRangeAt(0).getBoundingClientRect()
-              handlePdfTextSelected(txt.slice(0, 1200), 1, rect)
+              handlePdfTextSelected(txt.slice(0, 1200), 0, rect)
             }}
           >
+            {material.kind === 'pdf' && viewMode === 'markdown' && queueProgress?.pending && (
+              <div className="mb-4 flex items-center gap-2 rounded-xl border border-amber-300/80 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-900">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600" />
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold tabular-nums">
+                    已插队至最高优先级转换中：已完成 {queueProgress.done_pages} / {queueProgress.total_pages} 页
+                  </div>
+                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-amber-200/80">
+                    <div
+                      className="h-full rounded-full bg-amber-600 transition-all"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (queueProgress.done_pages / Math.max(1, queueProgress.total_pages)) * 100
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="mt-1 text-[11px] opacity-80">
+                    每完成一段会自动刷新并写入本地 `.md`，无需等待整本转换完成。
+                  </div>
+                </div>
+              </div>
+            )}
             {loadingText ? (
-              <div className="py-12 text-center text-xs opacity-60">正在加载文本...</div>
+              <div className="flex items-center justify-center gap-2 py-12 text-xs opacity-60">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {material.kind === 'pdf' ? '正在读取/转换 Markdown 财报...' : '正在加载文本...'}
+              </div>
             ) : (
-              <MarkdownArticle
-                markdown={textContent}
-                className={prefs.font_family === 'serif' ? 'font-serif' : ''}
-                onNavigateWikilink={(p) => onJumpToWikiPage(p)}
-                onMissingWikilink={() => {}}
-              />
+              <div className="space-y-4">
+                {mdSegments.map((seg, idx) =>
+                  seg.kind === 'md' ? (
+                    <MarkdownArticle
+                      key={`md-${idx}`}
+                      markdown={seg.content}
+                      className={prefs.font_family === 'serif' ? 'font-serif' : ''}
+                      onNavigateWikilink={(p) => onJumpToWikiPage(p)}
+                      onMissingWikilink={() => {}}
+                    />
+                  ) : (
+                    <div
+                      key={`def-${seg.section.id}-${idx}`}
+                      className="my-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-3 text-xs"
+                      style={{
+                        borderColor: 'var(--wd-border)',
+                        backgroundColor: 'var(--wd-surface-soft)',
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 font-semibold">
+                          <span>{seg.section.title || '常规章节'}</span>
+                          <span className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[11px] font-normal opacity-75">
+                            p.{seg.section.pages}
+                          </span>
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-800">
+                            {seg.section.tier === 'C' ? '常规陈述 · 未预转' : `Tier ${seg.section.tier} · 待补全`}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] opacity-65">
+                          已优先转换高价值核心章节；如当前需要精读此部分，可点击右侧按钮原地转换并永久缓存。
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(convertingSectionId)}
+                        onClick={() => void handleConvertDeferredSection(seg.section)}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold text-white disabled:opacity-50"
+                        style={{ backgroundColor: '#D97706' }}
+                      >
+                        {convertingSectionId === seg.section.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {convertingSectionId === seg.section.id ? '转换中...' : '按需转换本章节'}
+                        </span>
+                      </button>
+                    </div>
+                  )
+                )}
+              </div>
             )}
           </div>
         )}

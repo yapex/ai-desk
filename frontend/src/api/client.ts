@@ -3,6 +3,7 @@ import type {
   FilingAnnotation,
   FilingAnnotationsResponse,
   FilingCatalogCompany,
+  FilingMarkdownResponse,
   FilingMetaResponse,
   FilingPrefs,
   FilingPrepassResponse,
@@ -443,6 +444,20 @@ export const api = {
     reqJson<{ path: string; name: string; ext: string; content: string }>(
       `/api/filings/text?path=${encodeURIComponent(path)}`
     ),
+
+  getFilingMarkdown: (path: string, force = false, preferQueue = false) => {
+    const params = new URLSearchParams({ path })
+    if (force) params.set('force', 'true')
+    if (preferQueue && !force) params.set('prefer_queue', 'true')
+    return reqJson<FilingMarkdownResponse>(`/api/filings/markdown?${params.toString()}`)
+  },
+
+  convertFilingSection: (payload: { path: string; section_id: string; page_range: string }) =>
+    reqJson<FilingMarkdownResponse>('/api/filings/markdown/convert-section', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
 
   getFilingFileUrl: (path: string) => `/api/filings/file?path=${encodeURIComponent(path)}`,
 

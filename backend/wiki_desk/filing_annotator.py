@@ -12,7 +12,7 @@ import httpx
 from .config import Settings
 from .db import DeskStore, utc_now_iso
 from .filings import (
-    extract_pdf_page_text,
+    extract_pdf_page_text_prefer_md,
     inspect_pdf,
     locate_quote_rects,
     require_existing_filing_path,
@@ -189,7 +189,7 @@ class FilingAnnotationManager:
             c for c in (prefs.get("default_categories") or VALID_CATEGORIES) if c in VALID_CATEGORIES
         ] or list(VALID_CATEGORIES)
 
-        page_info = await asyncio.to_thread(extract_pdf_page_text, pdf_path, pg)
+        page_info = await asyncio.to_thread(extract_pdf_page_text_prefer_md, self.settings, pdf_path, pg)
         pg = int(page_info["page_number"])
         page_text = (page_info.get("text") or "").strip()
 
