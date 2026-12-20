@@ -45,13 +45,15 @@ cd ..
 
 ### 3. Mac mini `launchd` 常驻与 Tailscale（需确认后再安装）
 
-> 注意：仓库提供安装脚本供验收后手工启用，脚本遵循 `bootout` + 等待 `:8785` 释放 + `bootstrap` 规范（严禁 `kickstart -k`）。
+> 注意：仓库提供安装脚本供验收后手工启用，脚本遵循 `bootout` + 等待 `:8785` / `:8786` 释放 + `bootstrap` 规范（严禁 `kickstart -k`）。
 
 ```bash
 ./scripts/install_launchd_and_tailscale.sh
 ```
 
-Tailnet HTTPS 访问地址示例：`https://mac-mini.taila8d46e.ts.net:8785/`
+- Tailnet HTTPS 访问地址示例：`https://mac-mini.taila8d46e.ts.net:8785/`（由 `tailscale serve` 反代至本机 `http://127.0.0.1:8785`）
+- 同一 Wi-Fi / 局域网访问地址示例：`http://<Mac mini 局域网 IP>:8786/` 或 `http://YaPEX-Mac-mini.local:8786/`
+- 说明：单进程通过 `--extra-listen 0.0.0.0:8786` 同时监听局域网 `:8786` 与本机 `127.0.0.1:8785`（参照 `ai_reader` 的 `+1` 局域网端口约定，避开 `tailscaled` 在 `:8785` 的监听冲突，同时保持 `gemini-dock` 等本地工具对 `http://127.0.0.1:8785` 的兼容）。
 
 ## 环境变量
 
@@ -60,6 +62,7 @@ Tailnet HTTPS 访问地址示例：`https://mac-mini.taila8d46e.ts.net:8785/`
 | `WIKI_DESK_DATA_DIR` | `~/.local/state/wiki-desk` | SQLite、收件箱快照与隔离 T3 工作目录根 |
 | `WIKI_DESK_HOST` | `127.0.0.1` | 监听地址 |
 | `WIKI_DESK_PORT` | `8785` | 监听端口 |
+| `WIKI_DESK_EXTRA_LISTEN` | _(空)_ | 额外监听地址列表，逗号分隔（如 `0.0.0.0:8786`、`[::1]:8787`） |
 | `WIKI_DESK_T3_PROJECT` | `<data_dir>/t3-desk-room` | T3 Code 隔离伴读工作目录 |
 | `WIKI_DESK_T3_BIN` | 自动探测 `t3` | 本机 T3 CLI 路径 |
 | `WIKI_DESK_ZG_BIN` | 自动探测 `zg` | 本机 `zvec-grep` CLI 路径 |

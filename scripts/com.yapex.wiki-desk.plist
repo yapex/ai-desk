@@ -11,6 +11,8 @@
     <string>127.0.0.1</string>
     <string>--port</string>
     <string>8785</string>
+    <string>--extra-listen</string>
+    <string>0.0.0.0:8786</string>
   </array>
   <key>WorkingDirectory</key>
   <string>/Users/yapex/workspace/wiki-desk</string>

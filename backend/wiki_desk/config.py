@@ -425,6 +425,13 @@ class Settings:
     data_dir: Path = field(default_factory=_default_data_dir)
     host: str = field(default_factory=lambda: os.environ.get("WIKI_DESK_HOST", DEFAULT_HOST))
     port: int = field(default_factory=lambda: int(os.environ.get("WIKI_DESK_PORT", str(DEFAULT_PORT))))
+    extra_listen: list[str] = field(
+        default_factory=lambda: [
+            item.strip()
+            for item in os.environ.get("WIKI_DESK_EXTRA_LISTEN", "").split(",")
+            if item.strip()
+        ]
+    )
     ai_mode: str = field(default_factory=lambda: os.environ.get("WIKI_DESK_AI_MODE", DEFAULT_AI_MODE))
     gemini_api_key: str = field(
         default_factory=lambda: os.environ.get("GEMINI_API_KEY")

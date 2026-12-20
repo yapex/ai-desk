@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 import hashlib
 import asyncio
 import json
+import logging
 import mimetypes
 from pathlib import Path
 import re
+import socket
 from typing import Any, Awaitable, Callable
 
 mimetypes.add_type("application/javascript", ".mjs")
@@ -1765,17 +1768,121 @@ def create_app(
     return app
 
 
+def parse_listen_endpoints(
+    host: str,
+    port: int,
+    extra_listen: Sequence[str] = (),
+) -> list[tuple[str, int]]:
+    """Parse primary host/port plus extra `host:port` / `[ipv6]:port` specs, deduplicated in order."""
+    primary_host = str(host or "").strip()
+    if not primary_host:
+        raise ValueError("Primary listen host must not be empty")
+    primary_port = int(port)
+    if not (1 <= primary_port <= 65535):
+        raise ValueError(f"Primary listen port out of range: {primary_port}")
+
+    endpoints: list[tuple[str, int]] = [(primary_host, primary_port)]
+    seen = set(endpoints)
+
+    for raw_entry in extra_listen:
+        for segment in str(raw_entry or "").split(","):
+            spec = segment.strip()
+            if not spec:
+                continue
+            if spec.startswith("["):
+                if "]:" not in spec:
+                    raise ValueError(f"Invalid IPv6 listen spec (expected [host]:port): {spec!r}")
+                addr_part, port_str = spec[1:].split("]:", 1)
+            else:
+                if ":" not in spec or spec.count(":") != 1:
+                    raise ValueError(f"Invalid listen spec (expected host:port): {spec!r}")
+                addr_part, port_str = spec.split(":", 1)
+            ep_host = addr_part.strip()
+            if not ep_host:
+                raise ValueError(f"Empty host in listen spec: {spec!r}")
+            try:
+                ep_port = int(port_str.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid port in listen spec: {spec!r}") from exc
+            if not (1 <= ep_port <= 65535):
+                raise ValueError(f"Listen port out of range in spec {spec!r}: {ep_port}")
+            pair = (ep_host, ep_port)
+            if pair not in seen:
+                seen.add(pair)
+                endpoints.append(pair)
+    return endpoints
+
+
+def bind_listen_sockets(endpoints: Sequence[tuple[str, int]]) -> list[socket.socket]:
+    """Bind TCP sockets for uvicorn multi-listener serving; closes already bound sockets on error."""
+    sockets: list[socket.socket] = []
+    try:
+        for ep_host, ep_port in endpoints:
+            family = socket.AF_INET6 if ":" in ep_host else socket.AF_INET
+            sock = socket.socket(family=family, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((ep_host, ep_port))
+                sock.set_inheritable(True)
+            except BaseException:
+                sock.close()
+                raise
+            sockets.append(sock)
+    except BaseException:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        raise
+    return sockets
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="wiki-desk (AI 案头) web server")
     parser.add_argument("--host", default=None, help="Bind host (default WIKI_DESK_HOST or 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="Bind port (default WIKI_DESK_PORT or 8785)")
+    parser.add_argument(
+        "--extra-listen",
+        action="append",
+        default=None,
+        help="Additional host:port (or [ipv6]:port) to bind; repeatable or comma-separated (default WIKI_DESK_EXTRA_LISTEN)",
+    )
     args = parser.parse_args()
 
     cfg = Settings()
     host = args.host or cfg.host
     port = args.port or cfg.port
+    extra_raw = args.extra_listen if args.extra_listen is not None else cfg.extra_listen
+    endpoints = parse_listen_endpoints(host, port, extra_raw)
     app = create_app(cfg)
-    uvicorn.run(app, host=host, port=port, log_level="info", timeout_graceful_shutdown=3)
+    if len(endpoints) == 1:
+        uvicorn.run(app, host=endpoints[0][0], port=endpoints[0][1], log_level="info", timeout_graceful_shutdown=3)
+        return
+
+    config = uvicorn.Config(
+        app,
+        host=endpoints[0][0],
+        port=endpoints[0][1],
+        log_level="info",
+        timeout_graceful_shutdown=3,
+    )
+    config.configure_logging()
+    sockets = bind_listen_sockets(endpoints)
+    uv_logger = logging.getLogger("uvicorn.error")
+    for (ep_host, _), sock in zip(endpoints, sockets):
+        bound_port = sock.getsockname()[1]
+        display_host = f"[{ep_host}]" if ":" in ep_host else ep_host
+        uv_logger.info("Uvicorn running on http://%s:%d (Press CTRL+C to quit)", display_host, bound_port)
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=sockets)
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
