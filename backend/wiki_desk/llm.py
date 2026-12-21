@@ -192,6 +192,7 @@ async def stream_gemini_reply(
     temperature: float = 0.4,
     max_tokens: int | None = None,
     timeout: float = 90.0,
+    enable_web_search: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[str]:
     key = (api_key or "").strip()
@@ -218,6 +219,8 @@ async def stream_gemini_reply(
         "contents": contents,
         "generationConfig": gen_cfg,
     }
+    if enable_web_search:
+        body["tools"] = [{"google_search": {}}]
 
     headers = {
         "Content-Type": "application/json",
@@ -464,6 +467,7 @@ async def stream_llm_reply(
     temperature: float = 0.4,
     max_tokens: int | None = None,
     timeout: float = 90.0,
+    enable_web_search: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[str]:
     protocol = (profile.get("protocol") or "gemini").strip()
@@ -482,6 +486,7 @@ async def stream_llm_reply(
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
+            enable_web_search=enable_web_search,
             transport=transport,
         ):
             yield delta

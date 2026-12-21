@@ -501,6 +501,56 @@ def _collect_draft_warnings(snapshot: WikiIndexSnapshot, markdown: str) -> list[
     return warnings[:8]
 
 
+def compile_thread_for_writeback(
+    thread: dict[str, Any],
+    *,
+    max_chars: int = 12000,
+) -> tuple[str, list[dict[str, Any]], str]:
+    """Compile a multi-turn research thread into writeback text, deduplicated citations, and title."""
+    suggested_title = str(thread.get("title") or "").strip()[:80]
+    messages = thread.get("messages") or []
+    blocks: list[str] = []
+    merged_citations: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    mode_labels = {
+        "overview": "快模型预整合",
+        "research": "🌐 外网深挖",
+        "qa": "追问讨论",
+    }
+
+    for idx, msg in enumerate(messages, start=1):
+        if not isinstance(msg, dict):
+            continue
+        if (msg.get("status") or "done") != "done":
+            continue
+        role = str(msg.get("role") or "")
+        body = str(msg.get("content") or "").strip()
+        if not body:
+            continue
+        mode = str(msg.get("mode") or "qa").strip().lower()
+        mode_tag = mode_labels.get(mode, mode)
+        quote = str(msg.get("quote") or "").strip()
+        if role == "user":
+            q_part = f"引用原文：{quote[:400]}\n" if quote else ""
+            blocks.append(f"### 第 {idx} 条 · 用户（{mode_tag}）\n{q_part}{body}")
+        else:
+            lbl = str(msg.get("model_label") or "").strip()
+            lbl_str = f" · {lbl}" if lbl else ""
+            blocks.append(f"### 第 {idx} 条 · AI（{mode_tag}{lbl_str}）\n{body}")
+            for cit in msg.get("citations") or []:
+                if not isinstance(cit, dict):
+                    continue
+                rp = str(cit.get("rel_path") or cit.get("title") or "").strip()
+                if rp and rp not in seen_paths:
+                    seen_paths.add(rp)
+                    merged_citations.append(cit)
+
+    compiled = "\n\n".join(blocks).strip()
+    if len(compiled) > max_chars:
+        compiled = compiled[:max_chars].rstrip() + "\n...(内容过长已截断)"
+    return compiled, merged_citations, suggested_title
+
+
 async def generate_writeback_draft(
     settings: Settings,
     store: DeskStore,
@@ -508,7 +558,8 @@ async def generate_writeback_draft(
     *,
     wiki_id: str,
     intent: str = "raw",
-    content: str,
+    content: str = "",
+    thread_id: str = "",
     page_path: str = "",
     quote: str = "",
     citations: list[dict[str, Any]] | None = None,
@@ -526,6 +577,21 @@ async def generate_writeback_draft(
     if not wiki:
         raise WritebackError(f"未找到挂载的 Wiki：{wiki_id}")
     eff_intent = intent if intent in _VALID_INTENTS else "raw"
+    eff_content = (content or "").strip()
+    eff_citations = list(citations or [])
+    compiled_thread_title = ""
+    if (thread_id or "").strip() and not eff_content:
+        thread = store.get_qa_thread(thread_id.strip())
+        if not thread:
+            raise WritebackError(f"未找到研究会话：{thread_id}")
+        eff_content, thread_cits, compiled_thread_title = compile_thread_for_writeback(thread)
+        if not eff_citations:
+            eff_citations = thread_cits
+        if not page_path and thread.get("page_path"):
+            page_path = str(thread["page_path"])
+    if not eff_content:
+        raise WritebackError("请提供待沉淀正文或有效的 thread_id")
+
     snap = index_mgr.get_snapshot(wiki)
     adapter = detect_wiki_adapter(settings, wiki)
     root = Path(wiki["root_path"]).expanduser().resolve()
@@ -569,12 +635,17 @@ async def generate_writeback_draft(
 
     cit_summary = "\n".join(
         f"- [[{c.get('rel_path') or c.get('title')}]]：{str(c.get('snippet') or '')[:160]}"
-        for c in (citations or [])[:6]
+        for c in eff_citations[:8]
     )
     prompt_parts = [
         f"【目标意图】intent={eff_intent} | default_page_type={default_ptype} | category={category} | company={company}",
         f"【当前阅读页】{page_path or '(无)'}" + (f"（标题：{target_page.title}，目标活页：{target_page.rel_path}）" if target_page else ""),
     ]
+    if compiled_thread_title:
+        prompt_parts.append(
+            f"【整场研究会话标题】{compiled_thread_title}\n"
+            "注意：以下为整场多轮研究对话记录（可能包含库内预整合、外网查证与追问补充），请去重提炼为结构清晰、保留外网来源标注的可落盘笔记。"
+        )
     if target_page and eff_intent == "update_live":
         prompt_parts.append(f"【待更新活页现有开头】\n{target_page.raw_markdown[:1500]}")
     if quote.strip():
@@ -583,7 +654,7 @@ async def generate_writeback_draft(
         prompt_parts.append(f"【问答引用笔记】\n{cit_summary}")
     if user_instruction.strip():
         prompt_parts.append(f"【用户补充要求】\n{user_instruction.strip()}")
-    prompt_parts.append(f"【待沉淀正文内容】\n{content.strip()[:10000]}")
+    prompt_parts.append(f"【待沉淀正文内容】\n{eff_content[:12000]}")
     if schema_txt:
         prompt_parts.append(f"【库规范摘要】\n{schema_txt[:2600]}")
     if page_catalog:

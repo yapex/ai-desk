@@ -41,7 +41,8 @@ GEMINI_MODEL_OPTIONS: list[dict[str, str]] = [
 ]
 
 LLM_PROTOCOLS: tuple[str, ...] = ("t3", "gemini_dock", "openai_compatible", "anthropic", "gemini")
-LLM_TASK_SLOTS: tuple[str, ...] = ("qa", "writeback", "annotate")
+LLM_TASK_SLOTS: tuple[str, ...] = ("overview", "qa", "research", "writeback", "annotate")
+WEB_RESEARCH_PROTOCOLS: tuple[str, ...] = ("gemini_dock", "t3", "gemini")
 LLM_REASONING_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high")
 
 FILING_SCAN_MODES: tuple[str, ...] = ("sliding_window", "full_doc_on_open", "manual")

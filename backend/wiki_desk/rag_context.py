@@ -124,6 +124,17 @@ async def collect_wiki_citations(
     return citations, public_citations
 
 
+def detect_overview_gap(reply_text: str, citations: list[dict[str, Any]]) -> bool:
+    """Detect whether an overview pre-integration indicates a knowledge gap worth web research."""
+    text = (reply_text or "").strip()
+    if any(k in text for k in ("库内已完整覆盖", "无明显缺口", "已完整覆盖")):
+        return False
+    gap_markers = ("知识缺口", "缺口", "未见记录", "缺少", "不足以", "尚未收录", "没有记录", "未收录")
+    if any(k in text for k in gap_markers):
+        return True
+    return len(citations) <= 2
+
+
 async def build_wiki_qa_context(
     settings: Settings,
     profile: dict[str, Any],
@@ -133,20 +144,40 @@ async def build_wiki_qa_context(
     page_path: str = "",
     quote: str = "",
     include_current_page: bool = True,
+    mode: str = "qa",
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """Assemble (system_instruction, user_prompt_with_context, citations) for a Wiki Q&A turn."""
     wiki_name = str(profile.get("name") or profile.get("id") or "LLM Wiki")
     schema_rel = str(profile.get("schema_page") or "").strip()
     schema_page = snapshot.pages.get(schema_rel) if schema_rel else None
+    eff_mode = (mode or "qa").strip().lower()
 
-    system_parts = [
-        f"你是挂载于本地知识库「{wiki_name}」的投研与认知案头助手（wiki-desk）。",
-        "输出原则：\n"
-        "1. 中文回答，结论前置；一句一个论点，后跟事实或出处。\n"
-        "2. 严格区分【库内既有判断】（必须注明出自哪页，用 `[[页面标题或相对路径]]` 标注，以便前端直接跳转）与【AI 补充推演/挖掘建议】。\n"
-        "3. 严禁编造任何未在给定材料中出现的财务数字、时间点或引文；材料未覆盖之处直接说明「库内未见记录」。\n"
-        "4. 若用户问题涉及跨页联系，优先从参考笔记片段中交叉引用。",
-    ]
+    if eff_mode == "overview":
+        system_parts = [
+            f"你是挂载于本地知识库「{wiki_name}」的快速预整合助手（wiki-desk）。",
+            "请仅依据下方给出的【库内检索关联片段】与【当前页面】，在极短篇幅内输出两段：\n"
+            "【库内已有整合】先一句话给结论，再用 2–4 个要点浓缩库内已有信息，所有出处用 `[[页面标题或相对路径]]` 标注。\n"
+            "【知识缺口】明确列出库内缺失、过期或不足以回答用户问题的关键维度；如果库内材料已经足够完整回答，请明确写「库内已完整覆盖」。\n"
+            "严禁编造任何未在给定库内材料中出现的数字、时间点或外部事实。",
+        ]
+    elif eff_mode == "research":
+        system_parts = [
+            f"你是挂载于本地知识库「{wiki_name}」的投研外网深挖助手（wiki-desk）。",
+            "本轮允许并鼓励使用联网检索查证公开一手资料（如 SEC 13F、年报、股东信、财报公告、官方问答）。\n"
+            "输出原则：\n"
+            "1. 中文回答，结论前置；一句一个论点，后跟事实与精确出处。\n"
+            "2. 严格区分【库内既有】（用 `[[页面标题或相对路径]]` 标注）与【外网查证】（必须标注来源名称、机构或链接与日期）。\n"
+            "3. 若前序对话已指出库内知识缺口，请优先补齐完整时间轴、关键数据与背景逻辑；查不到的事实直接说明未核实，严禁编造。",
+        ]
+    else:
+        system_parts = [
+            f"你是挂载于本地知识库「{wiki_name}」的投研与认知案头助手（wiki-desk）。",
+            "输出原则：\n"
+            "1. 中文回答，结论前置；一句一个论点，后跟事实或出处。\n"
+            "2. 严格区分【库内既有判断】（必须注明出自哪页，用 `[[页面标题或相对路径]]` 标注，以便前端直接跳转）与【AI 补充推演/挖掘建议】。\n"
+            "3. 严禁编造任何未在给定材料中出现的财务数字、时间点或引文；材料未覆盖之处直接说明「库内未见记录」。\n"
+            "4. 若用户问题涉及跨页联系，优先从参考笔记片段中交叉引用。",
+        ]
 
     if schema_page:
         system_parts.append(f"【当前知识库 SCHEMA 摘要（{schema_rel}）】\n{_truncate(schema_page.raw_markdown, MAX_SCHEMA_CHARS)}")
@@ -204,10 +235,18 @@ def build_inbox_qa_context(
     quote: str = "",
     wiki_name: str = "",
     wiki_citations: list[dict[str, Any]] | None = None,
+    mode: str = "qa",
 ) -> tuple[str, str]:
     title = str(doc.get("title") or "未命名报告")
     cits = [c for c in (wiki_citations or []) if isinstance(c, dict)]
-    if cits:
+    eff_mode = (mode or "qa").strip().lower()
+    if eff_mode == "research":
+        system_instruction = (
+            f"你是挂载于个人案头收件箱的外网查证助手（wiki-desk），正在核查待审阅稿件《{title}》"
+            + (f" 与知识库「{wiki_name or 'Wiki'}」。\n" if cits else "。\n")
+            + "本轮允许联网查证外部一手资料（官方公告、财报、监管披露），请严格区分【稿件原文披露】【Wiki 既有判断】【外网查证（标明出处与日期）】，严禁编造。"
+        )
+    elif cits:
         wiki_hint = f"并可对照已挂载知识库「{wiki_name or 'Wiki'}」的既有判断"
         system_instruction = (
             f"你是挂载于个人案头收件箱的报告伴读助手（wiki-desk），正在伴读待审阅稿件《{title}》，{wiki_hint}。\n"
@@ -251,9 +290,16 @@ def build_filing_qa_context(
     entity_markdown: str,
     question: str,
     quote: str = "",
+    mode: str = "qa",
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """Assemble (system_instruction, user_prompt, citations) for Phase 3 filing Q&A."""
     page_label = f"第 {page_number} 页" if page_number else "全文节选"
+    eff_mode = (mode or "qa").strip().lower()
+    web_extra = (
+        "\n4. 本轮为外网深挖查证模式，允许检索外部一手公开资料交叉核验，并明确区分【外网查证（标明出处与日期）】。"
+        if eff_mode == "research"
+        else ""
+    )
     system_instruction = (
         f"你是挂载于原始财报精读台（wiki-desk Phase 3）的投研对账助手，正在对比原始财报《{filing_path}》（{page_label}）"
         + (f" 与知识库活页 [[{entity_path}]]（{entity_title}）。\n" if entity_path else "。\n")
@@ -261,6 +307,7 @@ def build_filing_qa_context(
         "1. 中文回答，结论前置；明确判断该原文片段是「印证 / 证伪 / 口径漂移 / 新风险」。\n"
         "2. 严格区分【原始财报披露】与【Wiki 既有判断】，引用活页时使用 `[[页面路径或名称]]` 以便前端回跳与沉淀。\n"
         "3. 严禁编造未在给定材料中出现的数字或引文。"
+        + web_extra
     )
     parts: list[str] = [f"【原始财报片段】{filing_path} · {page_label}\n{_truncate(page_text, MAX_ACTIVE_PAGE_CHARS)}"]
     citations: list[dict[str, Any]] = []

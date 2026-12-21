@@ -31,10 +31,11 @@ from pydantic import BaseModel, Field
 from .config import (
     GEMINI_MODEL_OPTIONS,
     LLM_PROVIDER_TEMPLATES,
+    WEB_RESEARCH_PROTOCOLS,
     Settings,
     filter_supported_options,
 )
-from .db import DeskStore
+from .db import DeskStore, utc_now_iso
 from .filing_annotator import FilingAnnotationManager
 from .filings import (
     convert_deferred_filing_section,
@@ -51,7 +52,16 @@ from .filings import (
     resolve_pdf_qa_excerpt,
 )
 from .mineru_client import get_mineru_queue_status
-from .gemini_dock_bridge import DEFAULT_GEMINI_DOCK_MODEL, GeminiDockError, ask_via_gemini_dock
+from .gemini_dock_bridge import (
+    DEFAULT_GEMINI_DOCK_MODEL,
+    GeminiDockCancelConflictError,
+    GeminiDockError,
+    ask_via_gemini_dock,
+    cancel_gemini_dock_job,
+    enqueue_gemini_dock_job,
+    get_gemini_dock_job,
+    get_gemini_dock_scheduler_snapshot,
+)
 from .inbox_ingest import execute_inbox_ingest, plan_inbox_ingest
 from .inbox_store import (
     AccessDeniedError,
@@ -67,6 +77,7 @@ from .rag_context import (
     build_inbox_qa_context,
     build_wiki_qa_context,
     collect_wiki_citations,
+    detect_overview_gap,
     resolve_question,
 )
 from .search import search_wiki
@@ -199,6 +210,8 @@ class AskQARequest(BaseModel):
     thread_id: str | None = None
     profile_id: str | None = None
     model: str | None = None
+    mode: str = "qa"
+    allow_web: bool | None = None
     filing_path: str = ""
     page_number: int | None = None
     entity_path: str = ""
@@ -278,7 +291,8 @@ class InboxIngestApplyRequest(BaseModel):
 class WritebackDraftRequest(BaseModel):
     wiki_id: str
     intent: str = "raw"
-    content: str
+    content: str = ""
+    thread_id: str = ""
     page_path: str = ""
     quote: str = ""
     citations: list[dict[str, Any]] | None = None
@@ -362,8 +376,11 @@ def create_app(
     t3_show_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_check_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    gemini_dock_transport: httpx.AsyncBaseTransport | None = None,
+    gd_poll_interval_sec: float = 1.2,
 ) -> FastAPI:
     cfg = settings or Settings()
+    eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
     store = DeskStore(cfg)
     inbox = InboxStore(cfg)
     index_mgr = WikiIndexManager()
@@ -745,13 +762,132 @@ def create_app(
         )
         return {"threads": threads}
 
+    async def _sync_gd_running_message(msg: dict[str, Any]) -> dict[str, Any]:
+        meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+        gd_job_id = str(meta.get("gd_job_id") or "").strip()
+        if not gd_job_id or msg.get("status") != "running":
+            return msg
+        tid = str(msg.get("thread_id") or "")
+        if tid and inflight_qa_counts.get(tid, 0) > 0:
+            return msg
+        base_url = str(meta.get("gd_base_url") or "").strip() or None
+        try:
+            job_info = await get_gemini_dock_job(
+                cfg, gd_job_id, base_url=base_url, transport=eff_gd_transport
+            )
+        except Exception:
+            return msg
+
+        j_status = job_info["status"]
+        stage = job_info["stage"]
+        if j_status == "done":
+            res = job_info.get("result") or {}
+            reply_txt = str(res.get("reply") or "").strip()
+            conv_id = str(res.get("conv_id") or "").strip()
+            if conv_id and tid:
+                store.update_qa_thread(tid, gd_conv_id=conv_id)
+            if reply_txt:
+                updated = store.update_qa_message(
+                    msg["id"],
+                    content=reply_txt,
+                    status="done",
+                    meta={"stage": "done", "finished_at": utc_now_iso()},
+                )
+                return updated or msg
+            updated = store.update_qa_message(
+                msg["id"],
+                content="请求失败：GeminiDock 返回内容为空",
+                status="error",
+                meta={"stage": "failed", "finished_at": utc_now_iso()},
+            )
+            return updated or msg
+        if j_status == "failed":
+            err_txt = str(job_info.get("error") or "GeminiDock 执行失败")
+            updated = store.update_qa_message(
+                msg["id"],
+                content=f"请求失败：{err_txt}",
+                status="error",
+                meta={"stage": "failed", "finished_at": utc_now_iso(), "error": err_txt},
+            )
+            return updated or msg
+        if j_status == "cancelled":
+            updated = store.update_qa_message(
+                msg["id"],
+                content="已取消排队",
+                status="cancelled",
+                meta={"stage": "cancelled", "finished_at": utc_now_iso()},
+            )
+            return updated or msg
+
+        meta_patch: dict[str, Any] = {"stage": stage or j_status}
+        if j_status == "queued":
+            sched = await get_gemini_dock_scheduler_snapshot(
+                cfg, base_url=base_url, transport=eff_gd_transport
+            )
+            if sched:
+                meta_patch["queue_waiting"] = int(sched.get("waiting_count") or 0)
+                meta_patch["active_slots"] = int(sched.get("active_total") or 0)
+                meta_patch["total_slots"] = int(sched.get("total_slots") or 0)
+        updated = store.update_qa_message(msg["id"], meta=meta_patch)
+        return updated or msg
+
+    @app.get("/api/qa/active")
+    async def list_active_qa() -> dict[str, Any]:
+        rows = store.list_running_qa_messages(limit=20)
+        active_out: list[dict[str, Any]] = []
+        for item in rows:
+            msg_full = store.get_qa_message(item["message_id"])
+            if msg_full and msg_full.get("status") == "running":
+                synced = await _sync_gd_running_message(msg_full)
+                if synced.get("status") == "running":
+                    item["status"] = synced["status"]
+                    item["meta"] = synced.get("meta") or {}
+                    active_out.append(item)
+        return {"tasks": active_out}
+
+    @app.post("/api/qa/messages/{message_id}/cancel")
+    async def cancel_qa_message(message_id: str) -> dict[str, Any]:
+        msg = store.get_qa_message(message_id)
+        if not msg:
+            raise WikiPageNotFoundError(f"消息不存在：{message_id}")
+        meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+        gd_job_id = str(meta.get("gd_job_id") or "").strip()
+        if msg.get("status") != "running":
+            raise HTTPException(status_code=409, detail="该任务已结束，无需取消")
+        if not gd_job_id:
+            raise HTTPException(status_code=409, detail="当前任务不支持取消排队")
+        base_url = str(meta.get("gd_base_url") or "").strip() or None
+        try:
+            await cancel_gemini_dock_job(
+                cfg, gd_job_id, base_url=base_url, transport=eff_gd_transport
+            )
+        except GeminiDockCancelConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GeminiDockError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        updated = store.update_qa_message(
+            message_id,
+            content="已取消排队",
+            status="cancelled",
+            meta={"stage": "cancelled", "finished_at": utc_now_iso()},
+        )
+        return updated or msg
+
     @app.get("/api/qa/threads/{thread_id}")
     async def get_qa_thread(thread_id: str) -> dict[str, Any]:
         thread = store.get_qa_thread(thread_id)
         if not thread:
             raise WikiPageNotFoundError(f"对话不存在：{thread_id}")
-        t3_tid = (thread.get("t3_thread_id") or "").strip()
         msgs = thread.get("messages") or []
+        if msgs and inflight_qa_counts.get(thread["id"], 0) == 0:
+            last_msg = msgs[-1]
+            if last_msg.get("role") == "assistant" and last_msg.get("status") == "running":
+                lm_meta = last_msg.get("meta") if isinstance(last_msg.get("meta"), dict) else {}
+                if lm_meta.get("gd_job_id"):
+                    await _sync_gd_running_message(last_msg)
+                    thread = store.get_qa_thread(thread_id) or thread
+                    msgs = thread.get("messages") or []
+        t3_tid = (thread.get("t3_thread_id") or "").strip()
         if t3_tid and msgs and inflight_qa_counts.get(thread["id"], 0) == 0:
             last_msg = msgs[-1]
             needs_sync = last_msg.get("role") == "user" or (
@@ -808,9 +944,19 @@ def create_app(
         if scope_type not in ("wiki", "inbox", "filing"):
             raise ValueError(f"不支持的问答范围：{req.scope_type}")
 
+        eff_mode = (req.mode or "qa").strip().lower()
+        if eff_mode not in ("overview", "qa", "research"):
+            eff_mode = "qa"
+        eff_allow_web = bool(req.allow_web) if req.allow_web is not None else (eff_mode == "research")
+
         question_text = resolve_question(req.question, req.preset)
-        profile = store.resolve_llm_profile("qa", profile_id_override=req.profile_id)
+        profile = store.resolve_llm_profile(eff_mode, profile_id_override=req.profile_id)
         protocol = profile["protocol"]
+        if eff_mode == "research" and protocol not in WEB_RESEARCH_PROTOCOLS:
+            raise HTTPException(
+                status_code=400,
+                detail="外网深挖需要具备联网能力的后端（GeminiDock / T3 Code / Gemini 原生），请在「设置 → 场景路由」中配置 research 路由。",
+            )
         eff_model = (req.model or profile.get("model") or "").strip()
         model_label = f"{profile['name']} · {eff_model or protocol}"
 
@@ -835,6 +981,7 @@ def create_app(
                 page_path=req.page_path,
                 quote=req.quote,
                 include_current_page=req.include_current_page,
+                mode=eff_mode,
             )
             default_title = (
                 f"{snap.pages[req.page_path].title} · {question_text[:28]}"
@@ -873,6 +1020,7 @@ def create_app(
                 entity_markdown=ent_page.raw_markdown if ent_page else "",
                 question=question_text,
                 quote=req.quote,
+                mode=eff_mode,
             )
             default_title = f"{filing_fs.stem[:20]} p.{pg_num or 1} · {question_text[:24]}"
         else:
@@ -907,6 +1055,7 @@ def create_app(
                 quote=req.quote,
                 wiki_name=wiki_name,
                 wiki_citations=full_wiki_cits,
+                mode=eff_mode,
             )
             default_title = f"{doc['title'][:24]} · {question_text[:28]}"
 
@@ -934,7 +1083,15 @@ def create_app(
             content=question_text,
             quote=req.quote,
             page_path=effective_page_path,
+            mode=eff_mode,
         )
+        initial_meta: dict[str, Any] = {
+            "stage": "starting",
+            "started_at": utc_now_iso(),
+            "protocol": protocol,
+            "model": eff_model or protocol,
+            "allow_web": eff_allow_web,
+        }
         pending_msg = store.append_qa_message(
             thread_id=thread["id"],
             role="assistant",
@@ -943,18 +1100,23 @@ def create_app(
             citations=citations,
             model_label=model_label,
             status="running",
+            mode=eff_mode,
+            meta=initial_meta,
         )
         if scope_type == "inbox":
             inbox.record_question(req.scope_id)
 
         event_q: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
         tid_str = thread["id"]
+        msg_id_str = pending_msg["id"]
         inflight_qa_counts[tid_str] = inflight_qa_counts.get(tid_str, 0) + 1
 
         async def _run_qa_turn() -> None:
             full_parts: list[str] = []
             t3_tid = thread.get("t3_thread_id")
             t3_link = thread.get("t3_thread_link")
+            gd_conv_id = str(thread.get("gd_conv_id") or "").strip()
+            t0_mono = asyncio.get_running_loop().time()
             try:
                 if protocol == "t3":
                     t3_opts = filter_supported_options(
@@ -999,33 +1161,122 @@ def create_app(
                     if reply_text:
                         full_parts.append(reply_text)
                         await event_q.put(("delta", {"text": reply_text}))
-                elif protocol == "gemini_dock":
+                elif protocol == "gemini_dock" and gemini_dock_ask_fn is not None:
                     dock_url = (profile.get("base_url") or "").strip() or None
-                    if gemini_dock_ask_fn is not None:
-                        res = await gemini_dock_ask_fn(
-                            settings=cfg,
-                            system_instruction=system_instruction,
-                            prompt=context_prompt,
-                            title=thread["title"],
-                            history=history_turns,
-                            model=eff_model or DEFAULT_GEMINI_DOCK_MODEL,
-                            base_url=dock_url,
-                        )
-                    else:
-                        res = await ask_via_gemini_dock(
-                            cfg,
-                            system_instruction=system_instruction,
-                            prompt=context_prompt,
-                            title=thread["title"],
-                            history=history_turns,
-                            model=eff_model or DEFAULT_GEMINI_DOCK_MODEL,
-                            base_url=dock_url,
-                            transport=llm_transport,
-                        )
+                    res = await gemini_dock_ask_fn(
+                        settings=cfg,
+                        system_instruction=system_instruction,
+                        prompt=context_prompt,
+                        title=thread["title"],
+                        history=history_turns,
+                        model=eff_model or DEFAULT_GEMINI_DOCK_MODEL,
+                        base_url=dock_url,
+                        allow_web=eff_allow_web,
+                    )
                     reply_text = str(res.get("reply") or "").strip()
                     if reply_text:
                         full_parts.append(reply_text)
                         await event_q.put(("delta", {"text": reply_text}))
+                elif protocol == "gemini_dock":
+                    dock_url = (profile.get("base_url") or "").strip() or None
+                    enq = await enqueue_gemini_dock_job(
+                        cfg,
+                        system_instruction=system_instruction,
+                        prompt=context_prompt,
+                        title=thread["title"],
+                        history=history_turns,
+                        model=eff_model or DEFAULT_GEMINI_DOCK_MODEL,
+                        base_url=dock_url,
+                        allow_web=eff_allow_web,
+                        conv_id=gd_conv_id,
+                        mode="ask",
+                        transport=eff_gd_transport,
+                    )
+                    gd_job_id = enq["job_id"]
+                    store.update_qa_message(
+                        msg_id_str,
+                        meta={
+                            "gd_job_id": gd_job_id,
+                            "gd_base_url": dock_url or "",
+                            "stage": enq.get("status") or "queued",
+                        },
+                    )
+                    max_wait_sec = max(60.0, float(cfg.gemini_dock_timeout_min) * 60.0 + 120.0)
+                    poll_idx = 0
+                    while True:
+                        job_info = await get_gemini_dock_job(
+                            cfg,
+                            gd_job_id,
+                            base_url=dock_url,
+                            transport=eff_gd_transport,
+                        )
+                        j_status = job_info["status"]
+                        j_stage = job_info["stage"] or j_status
+                        elapsed_sec = round(max(0.0, asyncio.get_running_loop().time() - t0_mono), 1)
+                        status_ev: dict[str, Any] = {
+                            "thread_id": tid_str,
+                            "message_id": msg_id_str,
+                            "gd_job_id": gd_job_id,
+                            "stage": j_stage,
+                            "status": j_status,
+                            "elapsed_sec": elapsed_sec,
+                            "model": eff_model or DEFAULT_GEMINI_DOCK_MODEL,
+                        }
+                        if j_status == "queued":
+                            sched = await get_gemini_dock_scheduler_snapshot(
+                                cfg, base_url=dock_url, transport=eff_gd_transport
+                            )
+                            if sched:
+                                status_ev["queue_waiting"] = int(sched.get("waiting_count") or 0)
+                                status_ev["active_slots"] = int(sched.get("active_total") or 0)
+                                status_ev["total_slots"] = int(sched.get("total_slots") or 0)
+                        store.update_qa_message(
+                            msg_id_str,
+                            meta={
+                                "stage": j_stage,
+                                "queue_waiting": status_ev.get("queue_waiting"),
+                                "active_slots": status_ev.get("active_slots"),
+                                "total_slots": status_ev.get("total_slots"),
+                            },
+                        )
+                        await event_q.put(("status", status_ev))
+
+                        if j_status == "done":
+                            res_obj = job_info.get("result") or {}
+                            reply_text = str(res_obj.get("reply") or "").strip()
+                            new_conv = str(res_obj.get("conv_id") or "").strip()
+                            if new_conv:
+                                gd_conv_id = new_conv
+                                store.update_qa_thread(tid_str, gd_conv_id=new_conv)
+                            if reply_text:
+                                full_parts.append(reply_text)
+                                await event_q.put(("delta", {"text": reply_text}))
+                            break
+                        if j_status == "cancelled":
+                            store.update_qa_message(
+                                msg_id_str,
+                                content="已取消排队",
+                                model_label=model_label,
+                                status="cancelled",
+                                meta={"stage": "cancelled", "finished_at": utc_now_iso()},
+                            )
+                            await event_q.put(
+                                ("error", {"detail": "已取消排队", "thread_id": tid_str, "cancelled": True})
+                            )
+                            return
+                        if j_status == "failed":
+                            raise GeminiDockError(str(job_info.get("error") or "GeminiDock 执行失败"))
+                        if elapsed_sec > max_wait_sec:
+                            raise GeminiDockError("GeminiDock 异步等待超时，任务仍在后台执行，稍后可刷新线程回收结果。")
+
+                        poll_idx += 1
+                        cur_msg = store.get_qa_message(msg_id_str)
+                        if cur_msg and cur_msg.get("status") == "cancelled":
+                            await event_q.put(
+                                ("error", {"detail": "已取消排队", "thread_id": tid_str, "cancelled": True})
+                            )
+                            return
+                        await asyncio.sleep(max(0.005, float(gd_poll_interval_sec)))
                 else:
                     chat_history = [*history_turns, {"role": "user", "content": context_prompt}]
                     async for delta in stream_llm_reply(
@@ -1033,6 +1284,7 @@ def create_app(
                         system_instruction=system_instruction,
                         history=chat_history,
                         model_override=eff_model or None,
+                        enable_web_search=(eff_mode == "research" and protocol == "gemini"),
                         transport=llm_transport,
                     ):
                         full_parts.append(delta)
@@ -1042,12 +1294,20 @@ def create_app(
                 if not final_reply:
                     raise LLMAPIError(502, "模型未返回任何正文内容")
 
+                done_meta: dict[str, Any] = {
+                    "stage": "done",
+                    "finished_at": utc_now_iso(),
+                }
+                if eff_mode == "overview":
+                    done_meta["has_gap"] = detect_overview_gap(final_reply, citations)
+
                 saved_msg = store.update_qa_message(
-                    pending_msg["id"],
+                    msg_id_str,
                     content=final_reply,
                     citations=citations,
                     model_label=model_label,
                     status="done",
+                    meta=done_meta,
                 )
                 await event_q.put(
                     (
@@ -1064,19 +1324,21 @@ def create_app(
                 )
             except asyncio.CancelledError:
                 store.update_qa_message(
-                    pending_msg["id"],
+                    msg_id_str,
                     content="服务重启或请求已中止，请重新发送",
                     model_label=model_label,
                     status="error",
+                    meta={"stage": "failed", "finished_at": utc_now_iso()},
                 )
                 raise
             except (T3BridgeError, GeminiDockError, LLMAPIError, Exception) as exc:
                 err_msg = getattr(exc, "message", None) or str(exc) or "问答请求失败"
                 store.update_qa_message(
-                    pending_msg["id"],
+                    msg_id_str,
                     content=f"请求失败：{err_msg}",
                     model_label=model_label,
                     status="error",
+                    meta={"stage": "failed", "finished_at": utc_now_iso(), "error": err_msg},
                 )
                 await event_q.put(("error", {"detail": err_msg, "thread_id": tid_str}))
             finally:
@@ -1096,6 +1358,9 @@ def create_app(
                 "meta",
                 {
                     "thread_id": tid_str,
+                    "message_id": msg_id_str,
+                    "mode": eff_mode,
+                    "meta": initial_meta,
                     "citations": citations,
                     "model_label": model_label,
                     "protocol": protocol,
@@ -1307,6 +1572,7 @@ def create_app(
             wiki_id=req.wiki_id,
             intent=req.intent,
             content=req.content,
+            thread_id=req.thread_id,
             page_path=req.page_path,
             quote=req.quote,
             citations=req.citations,

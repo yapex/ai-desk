@@ -88,6 +88,31 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
             ),
         ),
     ),
+    (
+        4,
+        "qa_messages_mode_and_meta_cols",
+        "qa_messages",
+        lambda c: _ensure_columns(
+            c,
+            "qa_messages",
+            (
+                ("mode", "TEXT NOT NULL DEFAULT 'qa'"),
+                ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ),
+        ),
+    ),
+    (
+        5,
+        "qa_threads_gd_conv_col",
+        "qa_threads",
+        lambda c: _ensure_columns(
+            c,
+            "qa_threads",
+            (
+                ("gd_conv_id", "TEXT"),
+            ),
+        ),
+    ),
 )
 
 

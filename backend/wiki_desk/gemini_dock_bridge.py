@@ -31,6 +31,12 @@ class GeminiDockError(Exception):
     pass
 
 
+class GeminiDockCancelConflictError(GeminiDockError):
+    def __init__(self, message: str, status_code: int = 409) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def resolve_gemini_dock_url(settings: Settings, override: str | None = None) -> str:
     raw = (override or "").strip()
     lower = raw.lower()
@@ -174,6 +180,9 @@ async def ask_via_gemini_dock(
     base_url: str | None = None,
     timeout_min: float | None = None,
     isolation: str = "lane_reusable",
+    allow_web: bool = False,
+    conv_id: str = "",
+    mode: str = "ask",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     url = resolve_gemini_dock_url(settings, base_url)
@@ -203,11 +212,15 @@ async def ask_via_gemini_dock(
         "model": req_model,
         "require_model": False,
         "allow_model_switch": bool(req_model),
+        "allow_web": bool(allow_web),
+        "mode": (mode or "ask").strip() or "ask",
         "timeout_min": t_min,
         "max_turns": 8,
         "reserve_sec": float(settings.gemini_dock_reserve_sec),
         "title": (title or DEFAULT_GEMINI_DOCK_APP_ID).strip()[:80],
     }
+    if conv_id and conv_id.strip():
+        payload["conv_id"] = conv_id.strip()
 
     timeout = httpx.Timeout(t_min * 60.0 + 60.0, connect=10.0)
     try:
@@ -238,3 +251,191 @@ async def ask_via_gemini_dock(
         "reused_slot": bool(data.get("reused_slot", False)),
         "lane": str(data.get("lane") or DEFAULT_GEMINI_DOCK_APP_ID),
     }
+
+
+async def enqueue_gemini_dock_job(
+    settings: Settings,
+    *,
+    system_instruction: str,
+    prompt: str,
+    title: str = "",
+    history: list[dict[str, str]] | None = None,
+    model: str = "",
+    base_url: str | None = None,
+    timeout_min: float | None = None,
+    isolation: str = "ephemeral_clean",
+    allow_web: bool = False,
+    conv_id: str = "",
+    mode: str = "ask",
+    priority: int = 0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    url = resolve_gemini_dock_url(settings, base_url)
+    t_min = float(timeout_min if timeout_min is not None else settings.gemini_dock_timeout_min)
+    raw_model = (model or "").strip()
+    req_model = "" if raw_model in ("", DEFAULT_GEMINI_DOCK_MODEL) else raw_model
+
+    clean_history: list[dict[str, str]] = []
+    if history:
+        for turn in history:
+            if not isinstance(turn, dict):
+                continue
+            role = str(turn.get("role") or "").strip()
+            content = str(turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                clean_history.append({"role": role, "content": content})
+
+    job_payload: dict[str, Any] = {
+        "app_id": DEFAULT_GEMINI_DOCK_APP_ID,
+        "lane": DEFAULT_GEMINI_DOCK_APP_ID,
+        "isolation": isolation,
+        "system": (system_instruction or "").strip(),
+        "prompt": (prompt or "").strip(),
+        "history": clean_history,
+        "model": req_model,
+        "require_model": False,
+        "allow_model_switch": bool(req_model),
+        "allow_web": bool(allow_web),
+        "mode": (mode or "ask").strip() or "ask",
+        "timeout_min": t_min,
+        "max_turns": 8,
+        "reserve_sec": float(settings.gemini_dock_reserve_sec),
+        "title": (title or DEFAULT_GEMINI_DOCK_APP_ID).strip()[:80],
+    }
+    if conv_id and conv_id.strip():
+        job_payload["conv_id"] = conv_id.strip()
+
+    body = {
+        "task_type": "prompt.oneshot",
+        "priority": int(priority),
+        "label": (title or DEFAULT_GEMINI_DOCK_APP_ID).strip()[:80],
+        "payload": job_payload,
+    }
+    timeout = httpx.Timeout(20.0, connect=8.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.post("/v1/jobs", json=body)
+    except httpx.ConnectError as exc:
+        raise GeminiDockError(
+            f"无法连接本机 geminidockd 控制面（{url}），请确认 GeminiDock 常驻服务已启动"
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise GeminiDockError(f"向 GeminiDock 提交异步任务超时（{url}）") from exc
+
+    data = _safe_parse_json(resp)
+    if resp.status_code not in (200, 202) or not data or data.get("ok") is False:
+        raise GeminiDockError(_format_dock_error(resp.status_code, data, resp.text))
+
+    job = data.get("job") if isinstance(data.get("job"), dict) else {}
+    job_id = str(job.get("job_id") or data.get("job_id") or "").strip()
+    if not job_id:
+        raise GeminiDockError("GeminiDock 未返回异步 job_id")
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "status": str(job.get("status") or "queued").strip().lower(),
+        "job": job,
+    }
+
+
+async def get_gemini_dock_job(
+    settings: Settings,
+    job_id: str,
+    *,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    jid = (job_id or "").strip()
+    if not jid:
+        raise GeminiDockError("缺少 job_id")
+    url = resolve_gemini_dock_url(settings, base_url)
+    timeout = httpx.Timeout(15.0, connect=5.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.get(f"/v1/jobs/{jid}")
+    except httpx.ConnectError as exc:
+        raise GeminiDockError(f"无法连接 geminidockd 控制面（{url}）") from exc
+    except httpx.TimeoutException as exc:
+        raise GeminiDockError(f"查询 geminidockd 任务状态超时（{jid}）") from exc
+
+    data = _safe_parse_json(resp)
+    if resp.status_code != 200 or not data or data.get("ok") is False:
+        raise GeminiDockError(_format_dock_error(resp.status_code, data, resp.text))
+
+    job = data.get("job") if isinstance(data.get("job"), dict) else {}
+    status = str(job.get("status") or "unknown").strip().lower()
+    progress = job.get("progress") if isinstance(job.get("progress"), dict) else {}
+    stage = str(progress.get("stage") or status or "running").strip().lower()
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    exit_code = result.get("exit_code")
+    err_msg = str(job.get("error") or result.get("error") or "").strip()
+    if not err_msg and exit_code not in (None, 0):
+        try:
+            err_msg = _EXIT_MESSAGES.get(int(exit_code), "")
+        except (TypeError, ValueError):
+            pass
+    return {
+        "ok": True,
+        "job_id": jid,
+        "status": status,
+        "stage": stage,
+        "error": err_msg,
+        "exit_code": exit_code,
+        "result": result,
+        "started_at": job.get("started_at"),
+        "finished_at": job.get("finished_at"),
+        "progress": progress,
+    }
+
+
+async def cancel_gemini_dock_job(
+    settings: Settings,
+    job_id: str,
+    *,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    jid = (job_id or "").strip()
+    if not jid:
+        raise GeminiDockError("缺少 job_id")
+    url = resolve_gemini_dock_url(settings, base_url)
+    timeout = httpx.Timeout(15.0, connect=5.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.post(f"/v1/jobs/{jid}/cancel", json={})
+    except httpx.ConnectError as exc:
+        raise GeminiDockError(f"无法连接 geminidockd 控制面（{url}）") from exc
+    except httpx.TimeoutException as exc:
+        raise GeminiDockError(f"取消 geminidockd 任务超时（{jid}）") from exc
+
+    data = _safe_parse_json(resp)
+    if resp.status_code == 409:
+        raise GeminiDockCancelConflictError(
+            _format_dock_error(resp.status_code, data, resp.text),
+            status_code=409,
+        )
+    if resp.status_code != 200 or not data or data.get("ok") is False:
+        raise GeminiDockError(_format_dock_error(resp.status_code, data, resp.text))
+    return data
+
+
+async def get_gemini_dock_scheduler_snapshot(
+    settings: Settings,
+    *,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any] | None:
+    url = resolve_gemini_dock_url(settings, base_url)
+    timeout = httpx.Timeout(3.0, connect=2.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.get("/v1/health?quick=1")
+        if resp.status_code != 200:
+            return None
+        data = _safe_parse_json(resp)
+        if not data or data.get("ok") is False:
+            return None
+        sched = data.get("scheduler")
+        return sched if isinstance(sched, dict) else None
+    except Exception:
+        return None

@@ -19,6 +19,7 @@ from .config import (
     LLM_PROTOCOLS,
     LLM_REASONING_EFFORTS,
     LLM_TASK_SLOTS,
+    WEB_RESEARCH_PROTOCOLS,
     Settings,
     default_wiki_profiles,
     filter_supported_options,
@@ -86,6 +87,7 @@ CREATE TABLE IF NOT EXISTS qa_threads (
     backend_id TEXT NOT NULL DEFAULT '',
     t3_thread_id TEXT,
     t3_thread_link TEXT,
+    gd_conv_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -103,6 +105,8 @@ CREATE TABLE IF NOT EXISTS qa_messages (
     citations_json TEXT NOT NULL DEFAULT '[]',
     model_label TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'done',
+    mode TEXT NOT NULL DEFAULT 'qa',
+    meta_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 
@@ -616,6 +620,20 @@ class DeskStore:
             task_routes[slot] = val_str if (val_str and val_str in valid_ids) else None
         if not has_saved_routes and "builtin-magpie-flash" in valid_ids:
             task_routes["annotate"] = "builtin-magpie-flash"
+        if "overview" not in raw_routes:
+            if "builtin-magpie-flash" in valid_ids:
+                task_routes["overview"] = "builtin-magpie-flash"
+            elif "builtin-magpie" in valid_ids:
+                task_routes["overview"] = "builtin-magpie"
+        if "research" not in raw_routes:
+            if "builtin-gemini-dock" in valid_ids:
+                task_routes["research"] = "builtin-gemini-dock"
+            else:
+                first_web = next(
+                    (p["id"] for p in profiles if p.get("protocol") in WEB_RESEARCH_PROTOCOLS),
+                    None,
+                )
+                task_routes["research"] = first_web
 
         by_id = {p["id"]: p for p in profiles}
         def_prof = by_id[default_profile_id]
@@ -869,6 +887,7 @@ class DeskStore:
             "backend_id": r["backend_id"] or "",
             "t3_thread_id": r["t3_thread_id"],
             "t3_thread_link": r["t3_thread_link"],
+            "gd_conv_id": r.get("gd_conv_id"),
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         }
@@ -883,6 +902,10 @@ class DeskStore:
             citations = json.loads(r["citations_json"] or "[]")
         except json.JSONDecodeError:
             citations = []
+        try:
+            meta = json.loads(r.get("meta_json") or "{}")
+        except json.JSONDecodeError:
+            meta = {}
         return {
             "id": r["id"],
             "thread_id": r["thread_id"],
@@ -893,6 +916,8 @@ class DeskStore:
             "citations": citations if isinstance(citations, list) else [],
             "model_label": r["model_label"] or "",
             "status": r["status"] or "done",
+            "mode": r.get("mode") or "qa",
+            "meta": meta if isinstance(meta, dict) else {},
             "created_at": r["created_at"],
         }
 
@@ -974,6 +999,7 @@ class DeskStore:
         title: str | None = None,
         t3_thread_id: str | None = None,
         t3_thread_link: str | None = None,
+        gd_conv_id: str | None = None,
         backend_id: str | None = None,
     ) -> None:
         now = utc_now_iso()
@@ -988,6 +1014,9 @@ class DeskStore:
         if t3_thread_link is not None:
             updates.append("t3_thread_link = ?")
             params.append(t3_thread_link.strip() or None)
+        if gd_conv_id is not None:
+            updates.append("gd_conv_id = ?")
+            params.append(gd_conv_id.strip() or None)
         if backend_id is not None:
             updates.append("backend_id = ?")
             params.append(backend_id.strip())
@@ -1006,17 +1035,21 @@ class DeskStore:
         citations: list[dict[str, Any]] | None = None,
         model_label: str = "",
         status: str = "done",
+        mode: str = "qa",
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         mid = uuid.uuid4().hex[:16]
         now = utc_now_iso()
         cit_json = json.dumps(citations or [], ensure_ascii=False)
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        eff_mode = (mode or "qa").strip() or "qa"
         with self._lock, self._conn() as conn:
             conn.execute(
                 """
                 INSERT INTO qa_messages (
                     id, thread_id, role, content, quote, page_path,
-                    citations_json, model_label, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    citations_json, model_label, status, mode, meta_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -1028,12 +1061,61 @@ class DeskStore:
                     cit_json,
                     (model_label or "").strip(),
                     status,
+                    eff_mode,
+                    meta_json,
                     now,
                 ),
             )
             conn.execute("UPDATE qa_threads SET updated_at = ? WHERE id = ?", (now, thread_id))
             row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
         return self._serialize_message(row)
+
+    def get_qa_message(self, message_id: str) -> dict[str, Any] | None:
+        mid = (message_id or "").strip()
+        if not mid:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
+        return self._serialize_message(row) if row else None
+
+    def list_running_qa_messages(self, limit: int = 20) -> list[dict[str, Any]]:
+        eff_limit = max(1, min(int(limit), 100))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.*,
+                       t.title AS thread_title,
+                       t.scope_type AS scope_type,
+                       t.scope_id AS scope_id,
+                       t.page_path AS thread_page_path
+                FROM qa_messages m
+                JOIN qa_threads t ON t.id = m.thread_id
+                WHERE m.role = 'assistant' AND m.status = 'running'
+                ORDER BY m.created_at DESC
+                LIMIT ?
+                """,
+                (eff_limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            msg = self._serialize_message(row)
+            r = dict(row)
+            out.append(
+                {
+                    "message_id": msg["id"],
+                    "thread_id": msg["thread_id"],
+                    "thread_title": r.get("thread_title") or "",
+                    "scope_type": r.get("scope_type") or "wiki",
+                    "scope_id": r.get("scope_id") or "",
+                    "page_path": msg["page_path"] or r.get("thread_page_path") or "",
+                    "mode": msg["mode"],
+                    "status": msg["status"],
+                    "model_label": msg["model_label"],
+                    "meta": msg["meta"],
+                    "created_at": msg["created_at"],
+                }
+            )
+        return out
 
     def update_qa_message(
         self,
@@ -1043,6 +1125,9 @@ class DeskStore:
         citations: list[dict[str, Any]] | None = None,
         model_label: str | None = None,
         status: str | None = None,
+        mode: str | None = None,
+        meta: dict[str, Any] | None = None,
+        replace_meta: bool = False,
     ) -> dict[str, Any] | None:
         mid = (message_id or "").strip()
         if not mid:
@@ -1062,12 +1147,33 @@ class DeskStore:
         if status is not None:
             updates.append("status = ?")
             params.append(status)
-        if not updates:
-            with self._lock, self._conn() as conn:
-                row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
-            return self._serialize_message(row) if row else None
-        params.append(mid)
+        if mode is not None and mode.strip():
+            updates.append("mode = ?")
+            params.append(mode.strip())
+
         with self._lock, self._conn() as conn:
+            if meta is not None:
+                if replace_meta:
+                    merged_meta = dict(meta)
+                else:
+                    existing_row = conn.execute(
+                        "SELECT meta_json FROM qa_messages WHERE id = ?", (mid,)
+                    ).fetchone()
+                    existing_meta: dict[str, Any] = {}
+                    if existing_row:
+                        try:
+                            parsed = json.loads(existing_row["meta_json"] or "{}")
+                            if isinstance(parsed, dict):
+                                existing_meta = parsed
+                        except json.JSONDecodeError:
+                            existing_meta = {}
+                    merged_meta = {**existing_meta, **meta}
+                updates.append("meta_json = ?")
+                params.append(json.dumps(merged_meta, ensure_ascii=False))
+            if not updates:
+                row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
+                return self._serialize_message(row) if row else None
+            params.append(mid)
             conn.execute(f"UPDATE qa_messages SET {', '.join(updates)} WHERE id = ?", params)
             row = conn.execute("SELECT * FROM qa_messages WHERE id = ?", (mid,)).fetchone()
             if row:
