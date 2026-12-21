@@ -89,6 +89,7 @@ from .writeback import (
     WritebackError,
     apply_writeback,
     generate_writeback_draft,
+    quick_save_thread_to_wiki,
     revert_writeback_run,
 )
 from .wiki_index import (
@@ -330,6 +331,16 @@ class WritebackApplyRequest(BaseModel):
     summary: str = ""
     thread_id: str = ""
     message_id: str = ""
+
+
+class QuickSaveThreadRequest(BaseModel):
+    wiki_id: str
+    thread_id: str
+    intent: str = "new_topic"
+    page_type: str = "research"
+    category: str = "对话产出"
+    user_instruction: str = ""
+    profile_id: str | None = None
 
 
 class FilingPrioritizeRequest(BaseModel):
@@ -1626,6 +1637,27 @@ def create_app(
             summary=req.summary,
             thread_id=req.thread_id,
             message_id=req.message_id,
+        )
+
+    @app.post("/api/writeback/thread-quick-save")
+    async def quick_save_thread_endpoint(req: QuickSaveThreadRequest) -> dict[str, Any]:
+        _require_wiki(req.wiki_id)
+        if not (req.thread_id or "").strip():
+            raise HTTPException(status_code=400, detail="请提供有效的 thread_id")
+        return await quick_save_thread_to_wiki(
+            cfg,
+            store,
+            index_mgr,
+            wiki_id=req.wiki_id,
+            thread_id=req.thread_id.strip(),
+            intent=req.intent,
+            page_type=req.page_type,
+            category=req.category,
+            user_instruction=req.user_instruction,
+            profile_id=req.profile_id,
+            llm_transport=llm_transport,
+            t3_ask_fn=t3_ask_fn,
+            gemini_dock_ask_fn=gemini_dock_ask_fn,
         )
 
     @app.get("/api/writeback/runs")

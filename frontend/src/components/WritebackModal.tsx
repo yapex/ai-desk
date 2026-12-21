@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -147,6 +147,7 @@ export function WritebackModal({
   const [drafting, setDrafting] = useState(false)
   const [applying, setApplying] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const autoDraftKeyRef = useRef('')
 
   const [runs, setRuns] = useState<WritebackRun[]>([])
   const [loadingRuns, setLoadingRuns] = useState(false)
@@ -177,7 +178,10 @@ export function WritebackModal({
   }
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      autoDraftKeyRef.current = ''
+      return
+    }
     setTab(initialMode)
     setTargetWikiId(activeWikiId || wikis[0]?.id || '')
     setErrorMsg(null)
@@ -206,19 +210,28 @@ export function WritebackModal({
         setPageType('research')
       }
       const firstLine = (sourceContent || '').trim().split('\n')[0]?.replace(/^#+\s*/, '') || '问答沉淀'
-      setTitle(firstLine.slice(0, 36))
+      setTitle(isWholeThread ? '' : firstLine.slice(0, 36))
       setSourcesInput(
         currentPagePath && !currentPagePath.startsWith('..')
           ? `会话:wiki-desk, ${currentPagePath}`
           : '会话:wiki-desk'
       )
       setIncludeQaNotes(false)
-      setMarkdown(sourceContent || '')
+      setMarkdown(isWholeThread && threadId ? '' : sourceContent || '')
       setDraftWarnings([])
       setPreviewPath('')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialMode, initialRunId, inboxDoc?.docId, isWholeThread, defaultIntent, threadId])
+
+  useEffect(() => {
+    if (!open || initialMode !== 'create' || !isWholeThread || !threadId) return
+    const key = `${threadId}:${activeWikiId}`
+    if (autoDraftKeyRef.current === key) return
+    autoDraftKeyRef.current = key
+    void handleGenerateDraft()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialMode, isWholeThread, threadId, activeWikiId])
 
   useEffect(() => {
     if (open && tab === 'history') {
@@ -715,7 +728,11 @@ export function WritebackModal({
                   ) : (
                     <Sparkles className="h-3.5 w-3.5" />
                   )}
-                  {drafting ? '正在按规范生成草稿...' : 'AI 按规范生成合规草稿'}
+                  {drafting
+                    ? '正在按规范总结整理...'
+                    : isWholeThread
+                      ? '重新总结整理整场对话'
+                      : 'AI 按规范生成合规草稿'}
                 </button>
               </div>
             </div>
@@ -822,16 +839,33 @@ export function WritebackModal({
               <label className="mb-1 block text-[11px] font-semibold opacity-65">
                 待写入 Markdown 正文（不含 YAML frontmatter，由写入脚本自动补齐合规头）
               </label>
-              <textarea
-                rows={10}
-                value={markdown}
-                onChange={(e) => setMarkdown(e.target.value)}
-                className="w-full rounded-xl border p-3 font-mono text-xs leading-relaxed outline-none"
-                style={{
-                  backgroundColor: 'var(--wd-surface-soft)',
-                  borderColor: 'var(--wd-border)',
-                }}
-              />
+              {drafting && isWholeThread ? (
+                <div
+                  className="flex h-48 flex-col items-center justify-center gap-2 rounded-xl border border-dashed p-4 text-center text-xs"
+                  style={{
+                    backgroundColor: 'var(--wd-accent-soft)',
+                    borderColor: 'var(--wd-accent)',
+                    color: 'var(--wd-accent)',
+                  }}
+                >
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                  <div className="font-semibold">
+                    正在总结整理整场对话（共 {threadMessageCount || '多'} 轮问答）…
+                  </div>
+                  <div className="opacity-75">去重提炼核心结论、时间轴与双链出处，请稍候</div>
+                </div>
+              ) : (
+                <textarea
+                  rows={10}
+                  value={markdown}
+                  onChange={(e) => setMarkdown(e.target.value)}
+                  className="w-full rounded-xl border p-3 font-mono text-xs leading-relaxed outline-none"
+                  style={{
+                    backgroundColor: 'var(--wd-surface-soft)',
+                    borderColor: 'var(--wd-border)',
+                  }}
+                />
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-1">
@@ -845,7 +879,7 @@ export function WritebackModal({
               </button>
               <button
                 type="button"
-                disabled={applying || !title.trim() || !markdown.trim()}
+                disabled={applying || drafting || !title.trim() || !markdown.trim()}
                 onClick={() => void handleApply()}
                 className="flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-45"
                 style={{ backgroundColor: 'var(--wd-accent)' }}

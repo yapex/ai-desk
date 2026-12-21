@@ -445,6 +445,26 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  quickSaveThreadWriteback: (payload: {
+    wiki_id: string
+    thread_id: string
+    intent?: WritebackIntent
+    page_type?: string
+    category?: string
+    user_instruction?: string
+    profile_id?: string
+  }) =>
+    reqJson<{
+      run: WritebackRun
+      draft: WritebackDraftResponse['draft']
+      warnings: string[]
+      model_label: string
+    }>('/api/writeback/thread-quick-save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   listWritebackRuns: (wikiId?: string, limit = 30) => {
     const params = new URLSearchParams({ limit: String(limit) })
     if (wikiId) params.set('wiki_id', wikiId)

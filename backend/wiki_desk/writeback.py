@@ -504,7 +504,7 @@ def _collect_draft_warnings(snapshot: WikiIndexSnapshot, markdown: str) -> list[
 def compile_thread_for_writeback(
     thread: dict[str, Any],
     *,
-    max_chars: int = 12000,
+    max_chars: int = 24000,
 ) -> tuple[str, list[dict[str, Any]], str]:
     """Compile a multi-turn research thread into writeback text, deduplicated citations, and title."""
     suggested_title = str(thread.get("title") or "").strip()[:80]
@@ -536,7 +536,14 @@ def compile_thread_for_writeback(
         else:
             lbl = str(msg.get("model_label") or "").strip()
             lbl_str = f" · {lbl}" if lbl else ""
-            blocks.append(f"### 第 {idx} 条 · AI（{mode_tag}{lbl_str}）\n{body}")
+            meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+            ir_codes = meta.get("ir_codes")
+            ir_tag = ""
+            if isinstance(ir_codes, list) and ir_codes:
+                joined_ir = ", ".join(str(c) for c in ir_codes if str(c).strip())
+                if joined_ir:
+                    ir_tag = f" · 📄 已关联 {joined_ir}"
+            blocks.append(f"### 第 {idx} 条 · AI（{mode_tag}{lbl_str}{ir_tag}）\n{body}")
             for cit in msg.get("citations") or []:
                 if not isinstance(cit, dict):
                     continue
@@ -634,8 +641,12 @@ async def generate_writeback_draft(
     )
 
     cit_summary = "\n".join(
-        f"- [[{c.get('rel_path') or c.get('title')}]]：{str(c.get('snippet') or '')[:160]}"
-        for c in eff_citations[:8]
+        (
+            f"- [[filing:{c.get('rel_path')}]]（{c.get('tier') or 'L1'}）：{str(c.get('snippet') or '')[:160]}"
+            if c.get("kind") == "filing" and c.get("rel_path")
+            else f"- [[{c.get('rel_path') or c.get('title')}]]：{str(c.get('snippet') or '')[:160]}"
+        )
+        for c in eff_citations[:12]
     )
     prompt_parts = [
         f"【目标意图】intent={eff_intent} | default_page_type={default_ptype} | category={category} | company={company}",
@@ -644,17 +655,22 @@ async def generate_writeback_draft(
     if compiled_thread_title:
         prompt_parts.append(
             f"【整场研究会话标题】{compiled_thread_title}\n"
-            "注意：以下为整场多轮研究对话记录（可能包含库内预整合、外网查证与追问补充），请去重提炼为结构清晰、保留外网来源标注的可落盘笔记。"
+            "注意：以下为整场多轮研究对话记录（可能包含快整合、追问、本机一手财报/电话会核实与外网查证）。"
+            "请去重并结构化提炼为一篇完整、可直接落盘的综合笔记：\n"
+            "1) 核心结论前置；\n"
+            "2) 结构化论据/时间轴，严格区分【Wiki 既有】【L1 一手财报/invest-db】【L1.5 电话会】【外网查证】来源标注；\n"
+            "3) 后轮修正或补齐前轮缺口时以最终核实结论为准，不堆砌中间试探过程；\n"
+            "4) 列出遗留疑问或后续跟踪项；若 intent='update_live' 面向实体页，只提炼结论级增量更新，不把明细全塞进实体页。"
         )
     if target_page and eff_intent == "update_live":
         prompt_parts.append(f"【待更新活页现有开头】\n{target_page.raw_markdown[:1500]}")
     if quote.strip():
         prompt_parts.append(f"【划选原文】\n{quote.strip()[:1200]}")
     if cit_summary:
-        prompt_parts.append(f"【问答引用笔记】\n{cit_summary}")
+        prompt_parts.append(f"【问答引用笔记与一手材料】\n{cit_summary}")
     if user_instruction.strip():
         prompt_parts.append(f"【用户补充要求】\n{user_instruction.strip()}")
-    prompt_parts.append(f"【待沉淀正文内容】\n{eff_content[:12000]}")
+    prompt_parts.append(f"【待沉淀正文内容】\n{eff_content[:24000]}")
     if schema_txt:
         prompt_parts.append(f"【库规范摘要】\n{schema_txt[:2600]}")
     if page_catalog:
@@ -681,7 +697,9 @@ async def generate_writeback_draft(
         parsed = {}
 
     fallback_title = _sanitize_filename(
-        (target_page.stem if target_page else "") or (content.strip().splitlines()[0][:36] if content.strip() else "对话沉淀"),
+        compiled_thread_title
+        or (target_page.stem if target_page else "")
+        or (eff_content.strip().splitlines()[0][:36] if eff_content.strip() else "对话沉淀"),
         fallback="对话沉淀",
     )
     out_title = _sanitize_filename(str(parsed.get("title") or fallback_title), fallback=fallback_title)
@@ -700,7 +718,7 @@ async def generate_writeback_draft(
     out_tags = _clean_tags(parsed.get("tags"), default_tags=["methodology"] if out_intent != "update_live" else ["company"])
     out_sources = _clean_sources(parsed.get("sources"), fallback_page_path=page_path)
     out_summary = str(parsed.get("summary") or "").strip()[:160]
-    out_markdown = _strip_frontmatter_clean(str(parsed.get("markdown") or content).strip())
+    out_markdown = _strip_frontmatter_clean(str(parsed.get("markdown") or eff_content).strip())
 
     preview_path = _preview_target_relpath(
         adapter,
@@ -1314,3 +1332,63 @@ async def revert_writeback_run(
             status="reverted",
         )
         return updated or run
+
+
+async def quick_save_thread_to_wiki(
+    settings: Settings,
+    store: DeskStore,
+    index_mgr: WikiIndexManager,
+    *,
+    wiki_id: str,
+    thread_id: str,
+    intent: str = "new_topic",
+    page_type: str = "research",
+    category: str = "对话产出",
+    user_instruction: str = "",
+    profile_id: str | None = None,
+    llm_transport: httpx.AsyncBaseTransport | None = None,
+    t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """One-click summarize an entire multi-turn Q&A thread and commit it into the target Wiki."""
+    draft_res = await generate_writeback_draft(
+        settings,
+        store,
+        index_mgr,
+        wiki_id=wiki_id,
+        intent=intent,
+        content="",
+        thread_id=thread_id,
+        page_type=page_type,
+        category=category,
+        user_instruction=user_instruction,
+        profile_id=profile_id,
+        llm_transport=llm_transport,
+        t3_ask_fn=t3_ask_fn,
+        gemini_dock_ask_fn=gemini_dock_ask_fn,
+    )
+    d = draft_res["draft"]
+    run = await apply_writeback(
+        settings,
+        store,
+        index_mgr,
+        wiki_id=wiki_id,
+        intent=d["intent"],
+        title=d["title"],
+        markdown=d["markdown"],
+        page_type=d["page_type"],
+        category=d["category"],
+        company=d["company"],
+        target_name=d["target_name"],
+        tags=d["tags"],
+        sources=d["sources"],
+        summary=d["summary"],
+        thread_id=thread_id,
+        message_id="",
+    )
+    return {
+        "run": run,
+        "draft": d,
+        "warnings": draft_res["warnings"],
+        "model_label": draft_res["model_label"],
+    }

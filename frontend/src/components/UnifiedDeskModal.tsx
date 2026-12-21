@@ -40,6 +40,7 @@ import type {
   UnifiedModalMode,
   WikiPreset,
   WikiSearchResponse,
+  WritebackRun,
 } from '../types'
 import {
   formatIrDownloadStage,
@@ -109,6 +110,8 @@ interface UnifiedDeskModalProps {
   onOpenFilingLink?: (relPath: string) => void
   onOpenWritebackMessage: (msg: QAMessage) => void
   onOpenWritebackThread: (thread: QAThread) => void
+  onQuickSaveThread?: (thread: QAThread) => Promise<{ run: WritebackRun; targetPath: string; title: string } | null>
+  onOpenWritebackRun?: (runId: string) => void
   onOpenRoutingSettings: () => void
   onNotifyToast: (msg: string, actionLabel?: string, onAction?: () => void) => void
   onAskSelectionFromFab: () => void
@@ -166,6 +169,8 @@ export function UnifiedDeskModal({
   onOpenFilingLink,
   onOpenWritebackMessage,
   onOpenWritebackThread,
+  onQuickSaveThread,
+  onOpenWritebackRun,
   onOpenRoutingSettings,
   onNotifyToast,
   onAskSelectionFromFab,
@@ -182,6 +187,12 @@ export function UnifiedDeskModal({
   const [composerMode, setComposerMode] = useState<QAMode>('qa')
   const [followupInput, setFollowupInput] = useState('')
   const [expandedCits, setExpandedCits] = useState<Record<string, boolean>>({})
+  const [quickSavingThread, setQuickSavingThread] = useState(false)
+  const [quickSavedBanner, setQuickSavedBanner] = useState<{
+    runId: string
+    title: string
+    targetPath: string
+  } | null>(null)
 
   // Opt-in firsthand ir-materials + invest-db state
   const [attachedIrCodes, setAttachedIrCodes] = useState<string[]>([])
@@ -255,8 +266,9 @@ export function UnifiedDeskModal({
     if (Object.keys(liveStreams).length > 0) return true
     if (activeTasks.length > 0) return true
     if (activeIrJob && activeIrJob.status === 'running') return true
+    if (quickSavingThread) return true
     return Boolean(activeThread?.messages?.some((m) => m.role === 'assistant' && m.status === 'running'))
-  }, [liveStreams, activeTasks, activeIrJob, activeThread])
+  }, [liveStreams, activeTasks, activeIrJob, quickSavingThread, activeThread])
 
   useEffect(() => {
     if (!hasAnyRunning) return
@@ -500,8 +512,17 @@ export function UnifiedDeskModal({
         elapsedSec: computeElapsedSec({ started_at: activeIrJob.started_at }, nowMs),
       })
     }
+    if (quickSavingThread) {
+      byTid.set('wb:quick-save', {
+        messageId: 'wb:quick-save',
+        threadId: activeThread?.id || '',
+        title: '正在总结保存整场对话',
+        stage: 'preparing',
+        elapsedSec: 0,
+      })
+    }
     return Array.from(byTid.values())
-  }, [activeTasks, liveStreams, activeIrJob, nowMs, activeThread])
+  }, [activeTasks, liveStreams, activeIrJob, quickSavingThread, nowMs, activeThread])
 
   const minimizedThreadInfo = useMemo(() => {
     if (!activeThread || modalMode !== 'minimized') return null
@@ -1015,6 +1036,7 @@ export function UnifiedDeskModal({
     : Object.entries(liveStreams).find(([k]) => k.startsWith('pending:'))?.[1]
 
   const messages = activeThread?.messages || []
+  const completedTurnCount = messages.filter((m) => m.role === 'assistant' && m.status === 'done').length
   const firstAssistant = messages.find((m) => m.role === 'assistant')
   const overviewMsg = firstAssistant && firstAssistant.mode === 'overview' ? firstAssistant : null
   const otherMessages = overviewMsg ? messages.filter((m) => m.id !== overviewMsg.id && !(m.role === 'user' && m === messages[0])) : messages
@@ -1099,8 +1121,31 @@ export function UnifiedDeskModal({
     setOverviewExpanded(false)
     setAttachedIrCodes([])
     setDismissedIrKey('')
+    setQuickSavedBanner(null)
     setMobileHistoryOpen(false)
     window.setTimeout(() => omniInputRef.current?.focus(), 60)
+  }
+
+  useEffect(() => {
+    setQuickSavedBanner(null)
+  }, [activeThread?.id])
+
+  const handleQuickSaveWholeThread = async () => {
+    if (!activeThread || !onQuickSaveThread || quickSavingThread) return
+    setQuickSavingThread(true)
+    setQuickSavedBanner(null)
+    try {
+      const saved = await onQuickSaveThread(activeThread)
+      if (saved) {
+        setQuickSavedBanner({
+          runId: saved.run.id,
+          title: saved.title,
+          targetPath: saved.targetPath,
+        })
+      }
+    } finally {
+      setQuickSavingThread(false)
+    }
   }
 
   const handleMobileHandleTouchStart = (e: React.TouchEvent<HTMLButtonElement>) => {
@@ -1313,17 +1358,22 @@ export function UnifiedDeskModal({
                 {canWritebackThread && activeThread && (
                   <button
                     type="button"
-                    onClick={() => onOpenWritebackThread(activeThread)}
-                    title="将整场研究会话整理沉淀到 Wiki"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold"
+                    disabled={quickSavingThread}
+                    onClick={() => void handleQuickSaveWholeThread()}
+                    title="一键总结整理整场对话并合规保存到 Wiki"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold disabled:opacity-60"
                     style={{
                       borderColor: 'var(--wd-accent)',
                       backgroundColor: 'var(--wd-accent-soft)',
                       color: 'var(--wd-accent)',
                     }}
                   >
-                    <FilePlus2 className="h-3.5 w-3.5" />
-                    <span>入库</span>
+                    {quickSavingThread ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    <span>{quickSavingThread ? '保存中' : '保存整场'}</span>
                   </button>
                 )}
 
@@ -1417,18 +1467,23 @@ export function UnifiedDeskModal({
                 {canWritebackThread && activeThread && (
                   <button
                     type="button"
-                    onClick={() => onOpenWritebackThread(activeThread)}
-                    title="将整场研究会话整理沉淀到 Wiki"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-xs font-semibold hover:bg-black/5"
+                    disabled={quickSavingThread}
+                    onClick={() => void handleQuickSaveWholeThread()}
+                    title="一键总结整理整场对话并合规保存到 Wiki"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-xs font-semibold hover:bg-black/5 disabled:opacity-60"
                     style={{
                       borderColor: 'var(--wd-accent)',
                       backgroundColor: 'var(--wd-accent-soft)',
                       color: 'var(--wd-accent)',
                     }}
                   >
-                    <FilePlus2 className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">整理入库</span>
-                    <span className="sm:hidden">入库</span>
+                    {quickSavingThread ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    <span className="hidden sm:inline">{quickSavingThread ? '总结保存中…' : '一键保存整场'}</span>
+                    <span className="sm:hidden">{quickSavingThread ? '保存中' : '保存整场'}</span>
                   </button>
                 )}
 
@@ -1740,6 +1795,40 @@ export function UnifiedDeskModal({
                       >
                         前往设置配置联网路由
                       </button>
+                    </div>
+                  )}
+
+                  {quickSavedBanner && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/70 bg-emerald-500/10 px-3 py-2.5 text-xs">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="font-semibold text-emerald-800 dark:text-emerald-300 truncate">
+                          ✅ 已总结保存整场对话：《{quickSavedBanner.title}》
+                        </div>
+                        {quickSavedBanner.targetPath && (
+                          <div className="truncate font-mono text-[10px] opacity-70">
+                            {quickSavedBanner.targetPath}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {quickSavedBanner.targetPath && (
+                          <button
+                            type="button"
+                            onClick={() => handleJumpAndMinimize(quickSavedBanner.targetPath)}
+                            className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                          >
+                            打开新笔记
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenWritebackRun?.(quickSavedBanner.runId)}
+                          className="rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-black/5"
+                          style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                        >
+                          查看 Diff / 撤销
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -2160,15 +2249,36 @@ export function UnifiedDeskModal({
 
                         {overviewMsg && overviewMsg.status === 'done' && (
                           <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[11px]" style={{ borderColor: 'var(--wd-border)' }}>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {activeThread && (
+                                <button
+                                  type="button"
+                                  disabled={quickSavingThread}
+                                  onClick={() => void handleQuickSaveWholeThread()}
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                  style={{ backgroundColor: 'var(--wd-accent)' }}
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  {quickSavingThread ? '总结保存中…' : completedTurnCount >= 2 ? `一键保存整场（${completedTurnCount} 轮）` : '一键总结保存'}
+                                </button>
+                              )}
+                              {activeThread && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenWritebackThread(activeThread)}
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium hover:underline"
+                                  style={{ backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)' }}
+                                >
+                                  自定义整理
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => onOpenWritebackMessage(overviewMsg)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold hover:underline"
-                                style={{ backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)' }}
+                                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 opacity-70 hover:opacity-100 hover:underline"
                               >
                                 <FilePlus2 className="h-3 w-3" />
-                                沉淀到 Wiki
+                                仅沉淀本条
                               </button>
                               {!hasGap && (
                                 <button
@@ -2325,25 +2435,41 @@ export function UnifiedDeskModal({
                         )}
                         {msg.status === 'done' && (
                           <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-1.5 text-[11px]" style={{ borderColor: 'var(--wd-border)' }}>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => onOpenWritebackMessage(msg)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold hover:underline"
-                                style={{ backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }}
-                              >
-                                <FilePlus2 className="h-3 w-3" />
-                                沉淀本条
-                              </button>
-                              {isWeb && activeThread && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {activeThread && (
+                                <button
+                                  type="button"
+                                  disabled={quickSavingThread}
+                                  onClick={() => void handleQuickSaveWholeThread()}
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                  style={{ backgroundColor: 'var(--wd-accent)' }}
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  {quickSavingThread
+                                    ? '总结保存中…'
+                                    : completedTurnCount >= 2
+                                      ? `一键保存整场（${completedTurnCount} 轮）`
+                                      : '一键总结保存'}
+                                </button>
+                              )}
+                              {activeThread && (
                                 <button
                                   type="button"
                                   onClick={() => onOpenWritebackThread(activeThread)}
-                                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold text-emerald-700 hover:underline dark:text-emerald-300"
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium hover:underline"
+                                  style={{ backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }}
                                 >
-                                  整理整场入库
+                                  自定义整理
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={() => onOpenWritebackMessage(msg)}
+                                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 opacity-70 hover:opacity-100 hover:underline"
+                              >
+                                <FilePlus2 className="h-3 w-3" />
+                                仅沉淀本条
+                              </button>
                             </div>
                             <span className="text-[10px] opacity-50">{msg.model_label}</span>
                           </div>

@@ -902,20 +902,52 @@ export default function App() {
   }
 
   const handleOpenWritebackFromThread = (thread: QAThread) => {
+    const doneTurns =
+      thread.messages?.filter((m) => m.role === 'assistant' && m.status === 'done').length ||
+      thread.message_count ||
+      0
     setWritebackInboxDoc(null)
     setWritebackInitialRunId(null)
     setWritebackSeed({
-      content: thread.title || '整场研究沉淀',
+      content: '',
       quote: '',
       citations: [],
       threadId: thread.id,
       messageId: '',
       isWholeThread: true,
       defaultIntent: 'new_topic',
-      threadMessageCount: thread.messages?.length || thread.message_count || 0,
+      threadMessageCount: doneTurns,
     })
     setWritebackMode('create')
     setWritebackOpen(true)
+  }
+
+  const handleQuickSaveThread = async (thread: QAThread) => {
+    if (!activeWikiId) return null
+    try {
+      const res = await api.quickSaveThreadWriteback({
+        wiki_id: activeWikiId,
+        thread_id: thread.id,
+        intent: 'new_topic',
+        page_type: 'research',
+      })
+      const run = res.run
+      const targetPath =
+        (run.target_paths || []).find(
+          (p) => p.endsWith('.md') && !p.endsWith('log.md') && !p.endsWith('index.md')
+        ) || (run.target_paths || [])[0] || ''
+      const title = res.draft?.title || run.title || thread.title
+      await loadWikiTreeAndEntry(activeWikiId, currentPath, true)
+      notifyToast(
+        `已总结保存整场对话：《${title}》`,
+        targetPath ? '打开笔记' : undefined,
+        targetPath ? () => void handleNavigateFromDesk(targetPath) : undefined
+      )
+      return { run, targetPath, title }
+    } catch (err) {
+      reportError('一键保存整场对话失败', err)
+      return null
+    }
   }
 
   const handleApproveInboxIngest = (doc: InboxDoc, hasQANotes: boolean) => {
@@ -1463,6 +1495,14 @@ export default function App() {
         onOpenFilingLink={(rel) => void handleOpenFilingFromDesk(rel)}
         onOpenWritebackMessage={handleOpenWritebackFromMessage}
         onOpenWritebackThread={handleOpenWritebackFromThread}
+        onQuickSaveThread={handleQuickSaveThread}
+        onOpenWritebackRun={(runId) => {
+          setWritebackInboxDoc(null)
+          setWritebackSeed(null)
+          setWritebackInitialRunId(runId)
+          setWritebackMode('history')
+          setWritebackOpen(true)
+        }}
         onOpenRoutingSettings={() => {
           setSettingsTab('routing')
           setSettingsOpen(true)

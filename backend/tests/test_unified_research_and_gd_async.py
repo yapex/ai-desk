@@ -466,3 +466,141 @@ def test_writeback_draft_compiles_whole_research_thread(tmp_path: Path, monkeypa
     # Negative control: neither content nor thread_id -> 400
     bad = client.post("/api/writeback/draft", json={"wiki_id": "buffett", "intent": "new_topic", "content": ""})
     assert bad.status_code == 400
+
+
+def test_quick_save_whole_thread_synthesizes_and_commits_to_wiki(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    wiki_root, data_dir = _seed_wiki(tmp_path, monkeypatch)
+    (wiki_root / "wiki" / "research").mkdir(parents=True, exist_ok=True)
+    (wiki_root / "wiki" / "log.md").write_text("# Log\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=wiki_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=wiki_root, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=wiki_root, check=True)
+    subprocess.run(["git", "add", "."], cwd=wiki_root, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=wiki_root, check=True, capture_output=True)
+
+    cfg = Settings(data_dir=data_dir)
+    store = DeskStore(cfg)
+    th = store.create_qa_thread(scope_type="wiki", scope_id="buffett", title="苹果2016建仓复盘")
+    store.append_qa_message(thread_id=th["id"], role="user", content="苹果 2016 年情况如何？", mode="overview")
+    store.append_qa_message(
+        thread_id=th["id"],
+        role="assistant",
+        content="【库内已有整合】仅有初步线索。",
+        mode="overview",
+        status="done",
+    )
+    store.append_qa_message(thread_id=th["id"], role="user", content="结合一手财报再核实", mode="qa")
+    store.append_qa_message(
+        thread_id=th["id"],
+        role="assistant",
+        content="L1 财报显示 FY2016 营收 215,639 百万 USD。",
+        mode="qa",
+        status="done",
+        meta={"ir_codes": ["usAAPL"]},
+        citations=[
+            {
+                "rel_path": "usAAPL/AAPL_Apple_2016_an.txt",
+                "title": "AAPL_Apple_2016_an",
+                "snippet": "Total net sales were $215,639 million.",
+                "kind": "filing",
+                "tier": "L1",
+            }
+        ],
+    )
+    store.append_qa_message(thread_id=th["id"], role="user", content="总结核心逻辑", mode="qa")
+    store.append_qa_message(
+        thread_id=th["id"],
+        role="assistant",
+        content="从科技股重定义为消费品生态，详见 [[消费品护城河]]。",
+        mode="qa",
+        status="done",
+    )
+
+    captured_prompts: list[str] = []
+
+    async def fake_t3(**kwargs: Any) -> dict[str, Any]:
+        captured_prompts.append(str(kwargs.get("prompt") or ""))
+        return {
+            "thread_id": "t3-wb-2",
+            "reply": json.dumps(
+                {
+                    "title": "苹果2016建仓复盘",
+                    "intent": "new_topic",
+                    "page_type": "research",
+                    "category": "对话产出",
+                    "company": "苹果",
+                    "target_name": "苹果2016建仓复盘",
+                    "tags": ["apple", "research"],
+                    "sources": ["会话:wiki-desk", "usAAPL/AAPL_Apple_2016_an.txt"],
+                    "summary": "汇总三轮问答与 FY2016 一手数据",
+                    "markdown": "## 核心结论\n- FY2016 营收 215,639 百万 USD，已核实。\n- 关联 [[消费品护城河]]。\n",
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    app = create_app(cfg, t3_ask_fn=fake_t3)
+    client = TestClient(app)
+    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-t3"}})
+
+    bad = client.post(
+        "/api/writeback/thread-quick-save",
+        json={"wiki_id": "buffett", "thread_id": "missing-thread"},
+    )
+    assert bad.status_code == 400
+
+    resp = client.post(
+        "/api/writeback/thread-quick-save",
+        json={"wiki_id": "buffett", "thread_id": th["id"]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(captured_prompts) == 1
+    assert "usAAPL" in captured_prompts[0]
+    assert "filing:usAAPL/AAPL_Apple_2016_an.txt" in captured_prompts[0]
+    run = body["run"]
+    assert run["status"] == "committed"
+    assert run["commit_after"]
+    saved_paths = [p for p in run["target_paths"] if p.endswith(".md") and "log.md" not in p and "index.md" not in p]
+    assert saved_paths
+    disk_file = wiki_root / saved_paths[0]
+    assert disk_file.is_file()
+    assert "215,639 百万 USD" in disk_file.read_text(encoding="utf-8")
+
+    runs_resp = client.get("/api/writeback/runs", params={"wiki_id": "buffett"})
+    assert runs_resp.status_code == 200
+    assert any(r["id"] == run["id"] for r in runs_resp.json()["runs"])
+
+
+def test_writeback_draft_whole_thread_fallback_preserves_compiled_content(tmp_path: Path, monkeypatch) -> None:
+    _, data_dir = _seed_wiki(tmp_path, monkeypatch)
+    cfg = Settings(data_dir=data_dir)
+    store = DeskStore(cfg)
+    th = store.create_qa_thread(scope_type="wiki", scope_id="buffett", title="可口可乐定价权研究")
+    store.append_qa_message(thread_id=th["id"], role="user", content="提价能力如何？", mode="qa")
+    store.append_qa_message(
+        thread_id=th["id"],
+        role="assistant",
+        content="喜诗糖果与可口可乐均具强定价权。",
+        mode="qa",
+        status="done",
+    )
+
+    async def fake_non_json(**_kwargs: Any) -> dict[str, Any]:
+        return {"thread_id": "t3-wb-bad", "reply": "总结失败时的非 JSON 输出"}
+
+    app = create_app(cfg, t3_ask_fn=fake_non_json)
+    client = TestClient(app)
+    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-t3"}})
+
+    resp = client.post(
+        "/api/writeback/draft",
+        json={"wiki_id": "buffett", "intent": "new_topic", "thread_id": th["id"], "content": ""},
+    )
+    assert resp.status_code == 200
+    draft = resp.json()["draft"]
+    assert draft["title"] == "可口可乐定价权研究"
+    assert "喜诗糖果与可口可乐均具强定价权" in draft["markdown"]
+
