@@ -137,6 +137,7 @@ export function MarkdownArticle({
           <a
             href={href}
             className="wikilink-valid"
+            title={`点击查看库内原文：${rawTarget}（可随时一键返回问答）`}
             onClick={(e) => {
               e.preventDefault()
               onResolveWikilink?.(rawTarget)

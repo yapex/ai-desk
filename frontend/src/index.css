@@ -267,6 +267,18 @@ body,
 .ai-reply-prose p {
   margin: 0.45em 0;
 }
+.ai-reply-prose a.wikilink-valid {
+  padding: 0.05em 0.34em;
+  border-radius: 5px;
+  background: var(--wd-accent-soft);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.ai-reply-prose a.wikilink-valid:hover {
+  filter: brightness(0.95);
+}
 
 /* PDF.js selectable TextLayer overlay */
 .pdf-text-layer {

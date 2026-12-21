@@ -660,4 +660,35 @@ test('resolveCmdJAction resumes latest thread on empty open modal and toggles ot
     }),
     { nextModalMode: 'compact', resumeThreadId: null }
   )
+
+  assert.deepEqual(
+    resolveCmdJAction({
+      modalMode: 'minimized',
+      hasActiveThread: false,
+      latestThreadId: 't1',
+      restoreModalMode: 'maximized',
+      returnAnchorThreadId: 't-anchor',
+    }),
+    { nextModalMode: 'maximized', resumeThreadId: 't-anchor' }
+  )
+})
+
+test('resolveMobileFabState shows return-to-QA hint when return anchor is active', () => {
+  const idleSummary = {
+    visible: false,
+    level: 'idle' as const,
+    label: '',
+    targetThreadId: null,
+    count: 0,
+  }
+  const anchored = resolveMobileFabState({
+    coarseSelection: '',
+    scopeType: 'wiki',
+    bgSummary: idleSummary,
+    runningCount: 0,
+    hasReturnAnchor: true,
+  })
+  assert.equal(anchored.tone, 'minimized')
+  assert.equal(anchored.showDot, true)
+  assert.equal(anchored.label, '↩ 回到问答')
 })

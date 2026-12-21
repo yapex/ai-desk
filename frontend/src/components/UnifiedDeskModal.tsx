@@ -66,6 +66,9 @@ const DEFAULT_INBOX_PROMPTS = [
 interface UnifiedDeskModalProps {
   modalMode: UnifiedModalMode
   onChangeModalMode: (next: UnifiedModalMode) => void
+  restoreModalMode?: 'compact' | 'maximized'
+  hasReturnAnchor?: boolean
+  onReturnToQaAnchor?: () => void
   config: AppConfig | null
   scopeType: 'wiki' | 'inbox' | 'filing'
   scopeId: string
@@ -124,6 +127,9 @@ function computeElapsedSec(meta: QAMessageMeta | undefined, nowMs: number, fallb
 export function UnifiedDeskModal({
   modalMode,
   onChangeModalMode,
+  restoreModalMode = 'compact',
+  hasReturnAnchor = false,
+  onReturnToQaAnchor,
   config,
   scopeType,
   scopeId,
@@ -799,8 +805,6 @@ export function UnifiedDeskModal({
 
   const handleJumpAndMinimize = (relPath: string) => {
     onNavigateWikilink(relPath)
-    const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
-    onChangeModalMode(hasSession ? 'minimized' : 'closed')
   }
 
   const currentLive = activeThread?.id
@@ -880,8 +884,9 @@ export function UnifiedDeskModal({
         bgSummary,
         runningCount: runningBadgeItems.length,
         firstRunningElapsedSec: runningBadgeItems[0]?.elapsedSec || 0,
+        hasReturnAnchor,
       }),
-    [coarseSelection, scopeType, filingContext?.pageNumber, bgSummary, runningBadgeItems]
+    [coarseSelection, scopeType, filingContext?.pageNumber, bgSummary, runningBadgeItems, hasReturnAnchor]
   )
 
   const handleStartNewSession = () => {
@@ -1699,10 +1704,7 @@ export function UnifiedDeskModal({
                               <MarkdownArticle
                                 markdown={linkifyAiWikilinks(text)}
                                 onNavigateWikilink={handleJumpAndMinimize}
-                                onResolveWikilink={(raw) => {
-                                  void onResolveWikilink(raw)
-                                  onChangeModalMode('minimized')
-                                }}
+                                onResolveWikilink={(raw) => onResolveWikilink(raw)}
                               />
                             </div>
                             {!overviewExpanded && !isMax && text.length > 260 && (
@@ -1892,10 +1894,7 @@ export function UnifiedDeskModal({
                             <MarkdownArticle
                               markdown={linkifyAiWikilinks(msg.content)}
                               onNavigateWikilink={handleJumpAndMinimize}
-                              onResolveWikilink={(raw) => {
-                                void onResolveWikilink(raw)
-                                onChangeModalMode('minimized')
-                              }}
+                              onResolveWikilink={(raw) => onResolveWikilink(raw)}
                             />
                           </div>
                         )}
@@ -1953,10 +1952,7 @@ export function UnifiedDeskModal({
                           <MarkdownArticle
                             markdown={linkifyAiWikilinks(currentLive.text)}
                             onNavigateWikilink={handleJumpAndMinimize}
-                            onResolveWikilink={(raw) => {
-                              void onResolveWikilink(raw)
-                              onChangeModalMode('minimized')
-                            }}
+                            onResolveWikilink={(raw) => onResolveWikilink(raw)}
                           />
                         </div>
                       ) : (
@@ -2179,7 +2175,7 @@ export function UnifiedDeskModal({
                   onClick={() => {
                     onSelectThread(item.threadId)
                     setMultiListOpen(false)
-                    onChangeModalMode('compact')
+                    onChangeModalMode(restoreModalMode)
                   }}
                   className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-black/5"
                 >
@@ -2199,10 +2195,14 @@ export function UnifiedDeskModal({
                 setMultiListOpen((v) => !v)
                 return
               }
+              if (hasReturnAnchor && onReturnToQaAnchor) {
+                onReturnToQaAnchor()
+                return
+              }
               if (bgSummary.targetThreadId) {
                 onSelectThread(bgSummary.targetThreadId)
               }
-              onChangeModalMode('compact')
+              onChangeModalMode(restoreModalMode)
             }}
             className="flex items-center gap-2 rounded-full border px-3.5 py-2 text-xs font-semibold shadow-xl backdrop-blur-md transition-transform hover:-translate-y-0.5"
             style={{
@@ -2250,7 +2250,7 @@ export function UnifiedDeskModal({
                   onClick={() => {
                     onSelectThread(item.threadId)
                     setMultiListOpen(false)
-                    onChangeModalMode('compact')
+                    onChangeModalMode(restoreModalMode)
                   }}
                   className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left hover:bg-black/5"
                 >
@@ -2271,11 +2271,13 @@ export function UnifiedDeskModal({
                 onAskSelectionFromFab()
               } else if (fabState.hasMultiTasks) {
                 setMultiListOpen((v) => !v)
+              } else if (hasReturnAnchor && onReturnToQaAnchor) {
+                onReturnToQaAnchor()
               } else if (bgSummary.visible && bgSummary.targetThreadId) {
                 onSelectThread(bgSummary.targetThreadId)
-                onChangeModalMode('compact')
+                onChangeModalMode(restoreModalMode)
               } else {
-                onChangeModalMode('compact')
+                onChangeModalMode(restoreModalMode)
               }
             }}
             className="flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold text-white shadow-xl transition-transform active:scale-95"

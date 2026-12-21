@@ -200,6 +200,7 @@ export function resolveMobileFabState(input: {
   bgSummary: ActiveBackgroundSummary
   runningCount: number
   firstRunningElapsedSec?: number
+  hasReturnAnchor?: boolean
 }): MobileFabState {
   if (input.coarseSelection) {
     return {
@@ -237,6 +238,15 @@ export function resolveMobileFabState(input: {
     return {
       tone: 'done',
       label: '研究已完成 · 查看',
+      showSpinner: false,
+      showDot: true,
+      hasMultiTasks: false,
+    }
+  }
+  if (input.hasReturnAnchor) {
+    return {
+      tone: 'minimized',
+      label: '↩ 回到问答',
       showSpinner: false,
       showDot: true,
       hasMultiTasks: false,
@@ -431,6 +441,8 @@ export function resolveCmdJAction(input: {
   modalMode: 'closed' | 'minimized' | 'compact' | 'maximized'
   hasActiveThread: boolean
   latestThreadId: string | null
+  restoreModalMode?: 'compact' | 'maximized'
+  returnAnchorThreadId?: string | null
 }): CmdJAction {
   const isOpen = input.modalMode === 'compact' || input.modalMode === 'maximized'
   if (isOpen) {
@@ -445,8 +457,15 @@ export function resolveCmdJAction(input: {
       resumeThreadId: null,
     }
   }
+  const reopenMode = input.restoreModalMode ?? 'compact'
+  if (input.returnAnchorThreadId) {
+    return {
+      nextModalMode: reopenMode,
+      resumeThreadId: input.returnAnchorThreadId,
+    }
+  }
   return {
-    nextModalMode: 'compact',
+    nextModalMode: reopenMode,
     resumeThreadId: !input.hasActiveThread ? input.latestThreadId : null,
   }
 }

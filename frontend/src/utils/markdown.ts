@@ -41,14 +41,26 @@ export function linkifyAiWikilinks(md: string): string {
         return line
       }
       if (inFence) return line
-      return line.replace(/(?<!!)\[\[([^\[\]\n]+?)\]\]/g, (_m, inner: string) => {
-        const parts = inner.split(/\\\||\|/)
-        const target = (parts[0] || '').trim()
-        const alias = (parts[1] || '').trim()
-        const base = target.split('#')[0].trim()
-        const display = alias || base.split('/').pop() || target
-        return `[${display}](#wikilink-resolve/${encodeURIComponent(target)})`
-      })
+      const withWikilinks = line.replace(
+        /`\[\[([^\[\]\n]+?)\]\]`|(?<!!)\[\[([^\[\]\n]+?)\]\]/g,
+        (_m, wrappedInner: string | undefined, plainInner: string | undefined) => {
+          const inner = wrappedInner ?? plainInner ?? ''
+          const parts = inner.split(/\\\||\|/)
+          const target = (parts[0] || '').trim()
+          const alias = (parts[1] || '').trim()
+          const base = target.split('#')[0].trim()
+          const display = alias || (base.split('/').pop() || target).replace(/\.md$/i, '') || target
+          return `[${display}](#wikilink-resolve/${encodeURIComponent(target)})`
+        }
+      )
+      return withWikilinks.replace(
+        /`((?:[A-Za-z0-9_\u4e00-\u9fff.\-·（）()]+\/)*[A-Za-z0-9_\u4e00-\u9fff.\-·（）()]+\.md(?:#[^`\s]+)?)`/g,
+        (_m, rawPath: string) => {
+          const base = rawPath.split('#')[0].trim()
+          const display = (base.split('/').pop() || rawPath).replace(/\.md$/i, '') || rawPath
+          return `[${display}](#wikilink-resolve/${encodeURIComponent(rawPath)})`
+        }
+      )
     })
     .join('\n')
 }

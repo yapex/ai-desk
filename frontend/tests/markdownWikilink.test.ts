@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { linkifyAiWikilinks } from '../src/utils/markdown.ts'
+
+test('linkifyAiWikilinks converts plain and backtick-wrapped wikilinks and bare md paths', () => {
+  assert.equal(
+    linkifyAiWikilinks('参见 [[wiki/interviews/2017-CNBC采访.md]]'),
+    '参见 [2017-CNBC采访](#wikilink-resolve/wiki%2Finterviews%2F2017-CNBC%E9%87%87%E8%AE%BF.md)'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('出处：`[[raw/interviews/zh/2017年CNBC采访巴菲特.md]]`'),
+    '出处：[2017年CNBC采访巴菲特](#wikilink-resolve/raw%2Finterviews%2Fzh%2F2017%E5%B9%B4CNBC%E9%87%87%E8%AE%BF%E5%B7%B4%E8%8F%B2%E7%89%B9.md)'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('自 `[[wiki/letters/2016-letter.md]]`、`[[wiki/letters/2020-letter.md]]`）。'),
+    '自 [2016-letter](#wikilink-resolve/wiki%2Fletters%2F2016-letter.md)、[2020-letter](#wikilink-resolve/wiki%2Fletters%2F2020-letter.md)）。'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('见 `[[wiki/letters/2016-letter.md|2016年股东信]]`'),
+    '见 [2016年股东信](#wikilink-resolve/wiki%2Fletters%2F2016-letter.md)'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('参考 `wiki/letters/2016-letter.md` 披露'),
+    '参考 [2016-letter](#wikilink-resolve/wiki%2Fletters%2F2016-letter.md) 披露'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('估值 `PE = 15x`，文件 `positions.json`'),
+    '估值 `PE = 15x`，文件 `positions.json`'
+  )
+
+  const fenced = '```md\n`[[wiki/letters/2016-letter.md]]`\n`wiki/letters/2017-letter.md`\n```'
+  assert.equal(linkifyAiWikilinks(fenced), fenced)
+})

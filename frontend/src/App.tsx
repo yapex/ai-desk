@@ -140,6 +140,15 @@ export default function App() {
   )
   const [modalMode, setModalMode] = useState<UnifiedModalMode>('closed')
   const aiOpen = modalMode === 'compact' || modalMode === 'maximized'
+  const [qaReturnAnchor, setQaReturnAnchor] = useState<{
+    threadId: string
+    threadTitle: string
+    wikiId: string
+    priorModalMode: 'compact' | 'maximized'
+    jumpedTarget: string
+    hops: number
+  } | null>(null)
+  const lastOpenModalModeRef = useRef<'compact' | 'maximized'>('compact')
   const [pendingQuote, setPendingQuote] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [coarseSelection, setCoarseSelection] = useState('')
@@ -162,13 +171,31 @@ export default function App() {
     modalMode: UnifiedModalMode
     hasActiveThread: boolean
     latestThreadId: string | null
+    restoreModalMode: 'compact' | 'maximized'
+    returnAnchorThreadId: string | null
     selectThread: (threadId: string | null) => Promise<void>
+    returnToAnchor: () => Promise<void>
   }>({
     modalMode: 'closed',
     hasActiveThread: false,
     latestThreadId: null,
+    restoreModalMode: 'compact',
+    returnAnchorThreadId: null,
     selectThread: async () => {},
+    returnToAnchor: async () => {},
   })
+
+  useEffect(() => {
+    if (modalMode === 'compact' || modalMode === 'maximized') {
+      lastOpenModalModeRef.current = modalMode
+    }
+  }, [modalMode])
+
+  useEffect(() => {
+    if (aiOpen && activeThread && qaReturnAnchor?.threadId === activeThread.id) {
+      setQaReturnAnchor(null)
+    }
+  }, [aiOpen, activeThread, qaReturnAnchor?.threadId])
 
   const openUnifiedModalWithQuery = useCallback((q = '') => {
     setSearchInitialQ(q)
@@ -236,11 +263,18 @@ export default function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault()
         const cur = cmdJStateRef.current
+        const isCurrentlyOpen = cur.modalMode === 'compact' || cur.modalMode === 'maximized'
         const action = resolveCmdJAction({
           modalMode: cur.modalMode,
           hasActiveThread: cur.hasActiveThread,
           latestThreadId: cur.latestThreadId,
+          restoreModalMode: cur.restoreModalMode,
+          returnAnchorThreadId: cur.returnAnchorThreadId,
         })
+        if (!isCurrentlyOpen && cur.returnAnchorThreadId && action.resumeThreadId === cur.returnAnchorThreadId) {
+          void cur.returnToAnchor()
+          return
+        }
         setModalMode(action.nextModalMode)
         if (action.resumeThreadId) {
           void cur.selectThread(action.resumeThreadId)
@@ -585,11 +619,14 @@ export default function App() {
     }
   }
 
-  const handleSelectPage = async (path: string, anchor?: string) => {
+  const handleSelectPage = async (path: string, anchor?: string, opts?: { fromQaJump?: boolean }) => {
     setActiveTab('wiki')
     setActiveFiling(null)
     setPendingQuestion('')
     setCoarseSelection('')
+    if (!opts?.fromQaJump && !aiOpen) {
+      setQaReturnAnchor((prev) => (prev ? { ...prev, hops: prev.hops + 1 } : null))
+    }
     await openWikiPage(activeWikiId, path, { pushHistory: true, anchor })
     if (window.innerWidth < 1024) setSidebarOpen(false)
   }
@@ -599,6 +636,9 @@ export default function App() {
     const nextIndex = navState.index - 1
     const target = navState.entries[nextIndex]
     setNavState((prev) => ({ ...prev, index: nextIndex }))
+    if (!aiOpen) {
+      setQaReturnAnchor((prev) => (prev ? { ...prev, hops: prev.hops + 1 } : null))
+    }
     if (target.wikiId !== activeWikiId) {
       setActiveWikiId(target.wikiId)
       void loadWikiTreeAndEntry(target.wikiId, target.path, false, false)
@@ -612,6 +652,9 @@ export default function App() {
     const nextIndex = navState.index + 1
     const target = navState.entries[nextIndex]
     setNavState((prev) => ({ ...prev, index: nextIndex }))
+    if (!aiOpen) {
+      setQaReturnAnchor((prev) => (prev ? { ...prev, hops: prev.hops + 1 } : null))
+    }
     if (target.wikiId !== activeWikiId) {
       setActiveWikiId(target.wikiId)
       void loadWikiTreeAndEntry(target.wikiId, target.path, false, false)
@@ -643,19 +686,67 @@ export default function App() {
     if (targetEnt) void handleSelectPage(targetEnt)
   }
 
+  const recordQaJumpAnchor = (targetLabel: string) => {
+    if (!activeThread) return
+    setQaReturnAnchor({
+      threadId: activeThread.id,
+      threadTitle: activeThread.title || '当前问答',
+      wikiId: activeWikiId,
+      priorModalMode: modalMode === 'maximized' ? 'maximized' : 'compact',
+      jumpedTarget: targetLabel,
+      hops: 1,
+    })
+  }
+
+  const handleReturnToQaAnchor = async () => {
+    const anchor = qaReturnAnchor
+    if (!anchor) return
+    setQaReturnAnchor(null)
+    if (activeTab !== 'wiki') {
+      setActiveTab('wiki')
+      setActiveFiling(null)
+      setActiveInboxDoc(null)
+    }
+    if (anchor.wikiId && activeWikiId !== anchor.wikiId) {
+      setActiveWikiId(anchor.wikiId)
+      await loadWikiTreeAndEntry(anchor.wikiId)
+    }
+    try {
+      const full = await api.getQAThread(anchor.threadId)
+      setActiveThread(full)
+      setModalMode(anchor.priorModalMode)
+    } catch (err) {
+      setActiveThread(null)
+      setModalMode(anchor.priorModalMode)
+      reportError('恢复问答会话失败', err)
+    }
+  }
+
+  const handleNavigateFromDesk = async (relPath: string) => {
+    const label = relPath.split('/').pop()?.replace(/\.md$/i, '') || relPath
+    recordQaJumpAnchor(label)
+    const hasSession = Boolean(activeThread || activeTasks.length > 0)
+    setModalMode(hasSession ? 'minimized' : 'closed')
+    await handleSelectPage(relPath, undefined, { fromQaJump: true })
+  }
+
   const handleResolveAiLink = async (rawTarget: string) => {
     if (!activeWikiId) return
     const [base, anc] = rawTarget.split('#')
     try {
       const res = await api.resolveWikilink(activeWikiId, base, currentPath)
       if (res.exists && res.resolved_path) {
-        await handleSelectPage(res.resolved_path, anc)
+        const label = base.split('/').pop()?.replace(/\.md$/i, '') || base
+        recordQaJumpAnchor(label)
+        const hasSession = Boolean(activeThread || activeTasks.length > 0)
+        setModalMode(hasSession ? 'minimized' : 'closed')
+        await handleSelectPage(res.resolved_path, anc, { fromQaJump: true })
         return
       }
     } catch {
-      // fall through to unified modal search
+      // fall through to non-destructive toast
     }
-    openUnifiedModalWithQuery(base)
+    notifyToast(`未找到可阅读的 Wiki 页面：${base}`)
   }
 
   const handleChangeTheme = async (nextTheme: ReaderTheme) => {
@@ -695,7 +786,10 @@ export default function App() {
     modalMode,
     hasActiveThread: Boolean(activeThread),
     latestThreadId: threads[0]?.id ?? null,
+    restoreModalMode: qaReturnAnchor?.priorModalMode ?? lastOpenModalModeRef.current,
+    returnAnchorThreadId: qaReturnAnchor?.threadId ?? null,
     selectThread: handleSelectThread,
+    returnToAnchor: handleReturnToQaAnchor,
   }
 
   const activeWiki = wikis.find((w) => w.id === activeWikiId)
@@ -717,6 +811,7 @@ export default function App() {
     try {
       await api.deleteQAThread(threadId)
       if (activeThread?.id === threadId) setActiveThread(null)
+      if (qaReturnAnchor?.threadId === threadId) setQaReturnAnchor(null)
       await loadThreads(aiDeskCtx.scopeType, aiDeskCtx.scopeId, aiDeskCtx.threadListPagePath)
     } catch (err) {
       reportError('删除对话失败', err)
@@ -1085,6 +1180,58 @@ export default function App() {
 
       {/* Main Content Pane */}
       <main ref={mainRef} className="flex min-w-0 flex-1 flex-col">
+        {!aiOpen && qaReturnAnchor && (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+            style={{
+              backgroundColor: 'var(--wd-accent-soft)',
+              borderColor: 'var(--wd-accent)',
+              color: 'var(--wd-ink)',
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {bgTaskStatus === 'running' ? (
+                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500" />
+              ) : bgTaskStatus === 'done' ? (
+                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+              ) : null}
+              <span className="truncate font-medium">
+                ↩ 来自问答「{qaReturnAnchor.threadTitle}」
+              </span>
+              <span
+                className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+                style={{
+                  borderColor: 'var(--wd-border)',
+                  backgroundColor: 'var(--wd-surface)',
+                  color: 'var(--wd-muted)',
+                }}
+              >
+                已查阅 {qaReturnAnchor.hops} 页
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleReturnToQaAnchor()}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold text-white"
+                style={{ backgroundColor: 'var(--wd-accent)' }}
+              >
+                <span>回到问答</span>
+                <kbd className="hidden sm:inline rounded bg-white/20 px-1 py-0.5 font-mono text-[9px]">
+                  ⌘J
+                </kbd>
+              </button>
+              <button
+                type="button"
+                aria-label="关闭返回提示"
+                onClick={() => setQaReturnAnchor(null)}
+                className="rounded-full p-1 opacity-65 hover:bg-black/5 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
         {activeTab === 'wiki' ? (
           <PageView
             page={pageData}
@@ -1247,6 +1394,9 @@ export default function App() {
       <UnifiedDeskModal
         modalMode={modalMode}
         onChangeModalMode={setModalMode}
+        restoreModalMode={qaReturnAnchor?.priorModalMode ?? lastOpenModalModeRef.current}
+        hasReturnAnchor={Boolean(qaReturnAnchor)}
+        onReturnToQaAnchor={() => void handleReturnToQaAnchor()}
         config={config}
         scopeType={aiDeskCtx.scopeType}
         scopeId={aiDeskCtx.scopeId}
@@ -1273,7 +1423,7 @@ export default function App() {
         onThreadUpdated={handleThreadUpdated}
         onActiveTasksChange={setActiveTasks}
         onBgStatusChange={setBgTaskStatus}
-        onNavigateWikilink={(p) => void handleSelectPage(p)}
+        onNavigateWikilink={(p) => void handleNavigateFromDesk(p)}
         onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
         onOpenWritebackMessage={handleOpenWritebackFromMessage}
         onOpenWritebackThread={handleOpenWritebackFromThread}
