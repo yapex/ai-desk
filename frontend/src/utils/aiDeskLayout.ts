@@ -421,3 +421,32 @@ export function resolveSearchHitsExpanded(input: {
   if (input.userOverride !== null) return input.userOverride
   return !input.hasMultiTurn
 }
+
+export interface CmdJAction {
+  nextModalMode: 'closed' | 'minimized' | 'compact' | 'maximized'
+  resumeThreadId: string | null
+}
+
+export function resolveCmdJAction(input: {
+  modalMode: 'closed' | 'minimized' | 'compact' | 'maximized'
+  hasActiveThread: boolean
+  latestThreadId: string | null
+}): CmdJAction {
+  const isOpen = input.modalMode === 'compact' || input.modalMode === 'maximized'
+  if (isOpen) {
+    if (!input.hasActiveThread && input.latestThreadId) {
+      return {
+        nextModalMode: input.modalMode,
+        resumeThreadId: input.latestThreadId,
+      }
+    }
+    return {
+      nextModalMode: input.hasActiveThread ? 'minimized' : 'closed',
+      resumeThreadId: null,
+    }
+  }
+  return {
+    nextModalMode: 'compact',
+    resumeThreadId: !input.hasActiveThread ? input.latestThreadId : null,
+  }
+}

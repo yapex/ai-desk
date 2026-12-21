@@ -12,6 +12,7 @@ import { useEdgeSwipeBack } from './utils/useEdgeSwipeBack'
 import {
   resolveAiDeskContext,
   resolveAiDeskPresentation,
+  resolveCmdJAction,
 } from './utils/aiDeskLayout'
 
 const FilingViewer = lazy(() =>
@@ -157,6 +158,17 @@ export default function App() {
   const [inboxError, setInboxError] = useState<string | null>(null)
   const errorTimerRef = useRef<number | null>(null)
   const infoTimerRef = useRef<number | null>(null)
+  const cmdJStateRef = useRef<{
+    modalMode: UnifiedModalMode
+    hasActiveThread: boolean
+    latestThreadId: string | null
+    selectThread: (threadId: string | null) => Promise<void>
+  }>({
+    modalMode: 'closed',
+    hasActiveThread: false,
+    latestThreadId: null,
+    selectThread: async () => {},
+  })
 
   const openUnifiedModalWithQuery = useCallback((q = '') => {
     setSearchInitialQ(q)
@@ -223,9 +235,16 @@ export default function App() {
         openUnifiedModalWithQuery('')
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault()
-        setModalMode((prev) =>
-          prev === 'compact' || prev === 'maximized' ? 'minimized' : 'compact'
-        )
+        const cur = cmdJStateRef.current
+        const action = resolveCmdJAction({
+          modalMode: cur.modalMode,
+          hasActiveThread: cur.hasActiveThread,
+          latestThreadId: cur.latestThreadId,
+        })
+        setModalMode(action.nextModalMode)
+        if (action.resumeThreadId) {
+          void cur.selectThread(action.resumeThreadId)
+        }
       }
     }
     window.addEventListener('keydown', onKey)
@@ -670,6 +689,13 @@ export default function App() {
       setActiveThread(null)
       reportError('加载对话详情失败', err)
     }
+  }
+
+  cmdJStateRef.current = {
+    modalMode,
+    hasActiveThread: Boolean(activeThread),
+    latestThreadId: threads[0]?.id ?? null,
+    selectThread: handleSelectThread,
   }
 
   const activeWiki = wikis.find((w) => w.id === activeWikiId)

@@ -7,6 +7,7 @@ import {
   resolveActiveBackgroundSummary,
   resolveAiDeskContext,
   resolveAiDeskPresentation,
+  resolveCmdJAction,
   resolveDeskAutoScrollTarget,
   resolveMobileFabState,
   resolveSearchHitsExpanded,
@@ -602,5 +603,61 @@ test('resolveSearchHitsExpanded allows manual expand during multi-turn research'
       hasMultiTurn: false,
     }),
     false
+  )
+})
+
+test('resolveCmdJAction resumes latest thread on empty open modal and toggles otherwise', () => {
+  assert.deepEqual(
+    resolveCmdJAction({
+      modalMode: 'compact',
+      hasActiveThread: false,
+      latestThreadId: 't1',
+    }),
+    { nextModalMode: 'compact', resumeThreadId: 't1' }
+  )
+
+  assert.deepEqual(
+    resolveCmdJAction({
+      modalMode: 'maximized',
+      hasActiveThread: false,
+      latestThreadId: 't1',
+    }),
+    { nextModalMode: 'maximized', resumeThreadId: 't1' }
+  )
+
+  assert.deepEqual(
+    resolveCmdJAction({
+      modalMode: 'compact',
+      hasActiveThread: true,
+      latestThreadId: 't1',
+    }),
+    { nextModalMode: 'minimized', resumeThreadId: null }
+  )
+
+  assert.deepEqual(
+    resolveCmdJAction({
+      modalMode: 'compact',
+      hasActiveThread: false,
+      latestThreadId: null,
+    }),
+    { nextModalMode: 'closed', resumeThreadId: null }
+  )
+
+  assert.deepEqual(
+    resolveCmdJAction({
+      modalMode: 'closed',
+      hasActiveThread: false,
+      latestThreadId: 't1',
+    }),
+    { nextModalMode: 'compact', resumeThreadId: 't1' }
+  )
+
+  assert.deepEqual(
+    resolveCmdJAction({
+      modalMode: 'minimized',
+      hasActiveThread: true,
+      latestThreadId: 't1',
+    }),
+    { nextModalMode: 'compact', resumeThreadId: null }
   )
 })
