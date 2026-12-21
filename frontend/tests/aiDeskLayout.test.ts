@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   formatCoarseSelectionFabLabel,
+  formatIrDownloadStage,
   formatResearchStatusLabel,
   getInitialAiDeskOpen,
   resolveActiveBackgroundSummary,
@@ -691,4 +692,19 @@ test('resolveMobileFabState shows return-to-QA hint when return anchor is active
   assert.equal(anchored.tone, 'minimized')
   assert.equal(anchored.showDot, true)
   assert.equal(anchored.label, '↩ 回到问答')
+})
+
+test('formatIrDownloadStage returns clear headlines for IR async download stages', () => {
+  const dl = formatIrDownloadStage('downloading', 12)
+  assert.match(dl.headline, /拉取/)
+  assert.match(dl.detail, /12s/)
+
+  const idx = formatIrDownloadStage('indexing', 24)
+  assert.match(idx.headline, /索引/)
+
+  const done = formatIrDownloadStage('done', 28)
+  assert.match(done.headline, /就绪/)
+
+  const err = formatIrDownloadStage('error', 15)
+  assert.match(err.headline, /失败/)
 })

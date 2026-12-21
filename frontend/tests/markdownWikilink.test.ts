@@ -35,4 +35,14 @@ test('linkifyAiWikilinks converts plain and backtick-wrapped wikilinks and bare 
 
   const fenced = '```md\n`[[wiki/letters/2016-letter.md]]`\n`wiki/letters/2017-letter.md`\n```'
   assert.equal(linkifyAiWikilinks(fenced), fenced)
+
+  assert.equal(
+    linkifyAiWikilinks('L1 出处 [[filing:usAAPL/AAPL_Apple_2016_an.txt]]'),
+    'L1 出处 [📄 AAPL_Apple_2016_an](#filing-open/usAAPL%2FAAPL_Apple_2016_an.txt)'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('详见 `[[filing:hk00700/00700_腾讯控股_2025_an.pdf|腾讯2025年报]]`'),
+    '详见 [📄 腾讯2025年报](#filing-open/hk00700%2F00700_%E8%85%BE%E8%AE%AF%E6%8E%A7%E8%82%A1_2025_an.pdf)'
+  )
 })

@@ -48,6 +48,12 @@ export function linkifyAiWikilinks(md: string): string {
           const parts = inner.split(/\\\||\|/)
           const target = (parts[0] || '').trim()
           const alias = (parts[1] || '').trim()
+          if (/^filing:/i.test(target)) {
+            const filingPath = target.slice('filing:'.length).trim()
+            const base = filingPath.split('#')[0].trim()
+            const display = alias || (base.split('/').pop() || filingPath).replace(/\.(md|txt|pdf)$/i, '') || filingPath
+            return `[📄 ${display}](#filing-open/${encodeURIComponent(filingPath)})`
+          }
           const base = target.split('#')[0].trim()
           const display = alias || (base.split('/').pop() || target).replace(/\.md$/i, '') || target
           return `[${display}](#wikilink-resolve/${encodeURIComponent(target)})`

@@ -279,6 +279,23 @@ body,
 .ai-reply-prose a.wikilink-valid:hover {
   filter: brightness(0.95);
 }
+.ai-reply-prose a.filing-link-valid {
+  padding: 0.05em 0.36em;
+  border-radius: 5px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+html[data-theme="dark"] .ai-reply-prose a.filing-link-valid {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.2);
+}
+.ai-reply-prose a.filing-link-valid:hover {
+  filter: brightness(0.94);
+}
 
 /* PDF.js selectable TextLayer overlay */
 .pdf-text-layer {

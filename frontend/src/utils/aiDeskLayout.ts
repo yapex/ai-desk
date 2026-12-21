@@ -469,3 +469,39 @@ export function resolveCmdJAction(input: {
     resumeThreadId: !input.hasActiveThread ? input.latestThreadId : null,
   }
 }
+
+export function formatIrDownloadStage(
+  stage: string,
+  elapsedSec: number
+): { headline: string; detail: string } {
+  const sec = Math.max(0, Math.round(elapsedSec))
+  const s = (stage || '').toLowerCase()
+  if (s === 'indexing') {
+    return {
+      headline: '正在刷新本地语义索引',
+      detail: `为刚拉取的原件建立 zg 检索索引 · 已用 ${sec}s`,
+    }
+  }
+  if (s === 'done') {
+    return {
+      headline: '一手材料已就绪',
+      detail: `共耗时 ${sec}s，已自动挂载并准备续答`,
+    }
+  }
+  if (s === 'error') {
+    return {
+      headline: '拉取一手材料失败',
+      detail: `已运行 ${sec}s，可调整代码或期次后重试`,
+    }
+  }
+  if (s === 'cancelled') {
+    return {
+      headline: '已取消拉取',
+      detail: `已用 ${sec}s`,
+    }
+  }
+  return {
+    headline: '正在拉取一手原件（CNINFO/HKEX/SEC）',
+    detail: `调用本机 data-pipeline 下载并转写 · 已用 ${sec}s`,
+  }
+}

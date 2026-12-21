@@ -5,6 +5,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  Download,
   ExternalLink,
   FilePlus2,
   FileText,
@@ -28,6 +29,8 @@ import { api } from '../api/client'
 import type {
   ActiveQATask,
   AppConfig,
+  IrDownloadJob,
+  IrSuggestion,
   LLMTaskSlot,
   QACitation,
   QAMessage,
@@ -39,6 +42,7 @@ import type {
   WikiSearchResponse,
 } from '../types'
 import {
+  formatIrDownloadStage,
   formatResearchStatusLabel,
   resolveActiveBackgroundSummary,
   resolveDeskAutoScrollTarget,
@@ -102,6 +106,7 @@ interface UnifiedDeskModalProps {
   onBgStatusChange?: (status: 'idle' | 'running' | 'done') => void
   onNavigateWikilink: (relPath: string) => void
   onResolveWikilink: (rawTarget: string) => void
+  onOpenFilingLink?: (relPath: string) => void
   onOpenWritebackMessage: (msg: QAMessage) => void
   onOpenWritebackThread: (thread: QAThread) => void
   onOpenRoutingSettings: () => void
@@ -158,6 +163,7 @@ export function UnifiedDeskModal({
   onBgStatusChange,
   onNavigateWikilink,
   onResolveWikilink,
+  onOpenFilingLink,
   onOpenWritebackMessage,
   onOpenWritebackThread,
   onOpenRoutingSettings,
@@ -176,6 +182,20 @@ export function UnifiedDeskModal({
   const [composerMode, setComposerMode] = useState<QAMode>('qa')
   const [followupInput, setFollowupInput] = useState('')
   const [expandedCits, setExpandedCits] = useState<Record<string, boolean>>({})
+
+  // Opt-in firsthand ir-materials + invest-db state
+  const [attachedIrCodes, setAttachedIrCodes] = useState<string[]>([])
+  const [irSuggestion, setIrSuggestion] = useState<IrSuggestion | null>(null)
+  const [dismissedIrKey, setDismissedIrKey] = useState('')
+  const [activeIrJob, setActiveIrJob] = useState<IrDownloadJob | null>(null)
+  const [irDownloadAutoContinue, setIrDownloadAutoContinue] = useState(true)
+  const [dlSymbol, setDlSymbol] = useState('')
+  const [dlMode, setDlMode] = useState<'prepare' | 'filings' | 'transcript'>('prepare')
+  const [dlYear, setDlYear] = useState('')
+  const [dlPeriod, setDlPeriod] = useState('')
+  const [dlFilingKind, setDlFilingKind] = useState('annual')
+  const [dlIncludeBundle, setDlIncludeBundle] = useState(false)
+  const [irDlStarting, setIrDlStarting] = useState(false)
 
   // Live streaming state keyed by threadId (or temp key while starting) so minimizing NEVER aborts
   const [liveStreams, setLiveStreams] = useState<
@@ -234,8 +254,9 @@ export function UnifiedDeskModal({
   const hasAnyRunning = useMemo(() => {
     if (Object.keys(liveStreams).length > 0) return true
     if (activeTasks.length > 0) return true
+    if (activeIrJob && activeIrJob.status === 'running') return true
     return Boolean(activeThread?.messages?.some((m) => m.role === 'assistant' && m.status === 'running'))
-  }, [liveStreams, activeTasks, activeThread])
+  }, [liveStreams, activeTasks, activeIrJob, activeThread])
 
   useEffect(() => {
     if (!hasAnyRunning) return
@@ -470,8 +491,17 @@ export function UnifiedDeskModal({
         elapsedSec: computeElapsedSec(ls.meta, nowMs),
       })
     }
+    if (activeIrJob && activeIrJob.status === 'running') {
+      byTid.set(`ir:${activeIrJob.id}`, {
+        messageId: activeIrJob.id,
+        threadId: activeThread?.id || '',
+        title: `拉取 ${activeIrJob.code} 一手材料`,
+        stage: activeIrJob.stage === 'indexing' ? 'indexing' : 'downloading',
+        elapsedSec: computeElapsedSec({ started_at: activeIrJob.started_at }, nowMs),
+      })
+    }
     return Array.from(byTid.values())
-  }, [activeTasks, liveStreams, nowMs, activeThread])
+  }, [activeTasks, liveStreams, activeIrJob, nowMs, activeThread])
 
   const minimizedThreadInfo = useMemo(() => {
     if (!activeThread || modalMode !== 'minimized') return null
@@ -526,6 +556,7 @@ export function UnifiedDeskModal({
       threadId?: string | null
       profileId?: string
       newThread?: boolean
+      irCodesOverride?: string[]
     }) => {
       const qText = opts.question.trim()
       if (!qText && !opts.presetId) return
@@ -535,6 +566,8 @@ export function UnifiedDeskModal({
       const usedQuote = (opts.quote ?? pendingQuote).trim()
       const targetThreadId = opts.newThread ? null : (opts.threadId ?? activeThread?.id ?? null)
       const displayQ = qText || presets.find((p) => p.id === opts.presetId)?.label || '执行分析'
+      const effectiveIrCodes =
+        scopeType === 'wiki' ? (opts.irCodesOverride ?? attachedIrCodes) : []
 
       if (opts.mode === 'overview') {
         setOverviewExpanded(false)
@@ -588,6 +621,7 @@ export function UnifiedDeskModal({
                 ? filingContext.pageNumber
                 : undefined,
             entity_path: scopeType === 'filing' ? filingContext?.entityPath || undefined : undefined,
+            ir_codes: effectiveIrCodes.length > 0 ? effectiveIrCodes : undefined,
           },
           {
             onMeta: (meta) => {
@@ -705,6 +739,7 @@ export function UnifiedDeskModal({
       activeThread?.id,
       presets,
       includeCurrentPage,
+      attachedIrCodes,
       filingContext,
       onClearQuote,
       onSelectThread,
@@ -714,6 +749,174 @@ export function UnifiedDeskModal({
       notifyCompletionIfHidden,
     ]
   )
+
+  // Proactive local ir-materials / invest-db detection (never auto-attaches without user consent)
+  const effectiveIrProbeQuery = useMemo(() => {
+    const typed = query.trim()
+    if (typed) return typed
+    const firstUserMsg = activeThread?.messages?.find((m) => m.role === 'user')?.content || ''
+    return firstUserMsg || activeThread?.title || ''
+  }, [query, activeThread?.messages, activeThread?.title])
+
+  useEffect(() => {
+    if (!isOpen || scopeType !== 'wiki' || !wikiId) {
+      return
+    }
+    if (!effectiveIrProbeQuery && !currentPagePath) {
+      setIrSuggestion(null)
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.suggestIrMaterials({
+          query: effectiveIrProbeQuery,
+          wikiId,
+          pagePath: currentPagePath,
+        })
+        if (cancelled) return
+        if (res.detected && res.code) {
+          setIrSuggestion(res)
+          if (res.suggested_download) {
+            setDlSymbol(res.suggested_download.symbol || res.symbol || res.code)
+            setDlMode(res.suggested_download.mode)
+            setDlYear(res.suggested_download.year ? String(res.suggested_download.year) : '')
+            setDlPeriod(res.suggested_download.period || '')
+            setDlFilingKind(res.suggested_download.filing_kind || 'annual')
+            setDlIncludeBundle(Boolean(res.suggested_download.include_bundle))
+          } else {
+            setDlSymbol(res.symbol || res.code)
+          }
+        } else {
+          setIrSuggestion(null)
+        }
+      } catch {
+        // non-blocking proactive hint
+      }
+    }, 260)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [isOpen, scopeType, wikiId, effectiveIrProbeQuery, currentPagePath])
+
+  // Poll async data-pipeline download job and auto-continue Q&A when ready
+  useEffect(() => {
+    if (!activeIrJob || activeIrJob.status !== 'running') return
+    let cancelled = false
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await api.getIrJob(activeIrJob.id)
+        if (cancelled) return
+        const nextJob = res.job
+        setActiveIrJob(nextJob)
+        if (nextJob.status === 'done') {
+          const nextCodes = attachedIrCodes.includes(nextJob.code)
+            ? attachedIrCodes
+            : [...attachedIrCodes, nextJob.code]
+          setAttachedIrCodes(nextCodes)
+          if (nextJob.inventory && nextJob.inventory.detected) {
+            setIrSuggestion(nextJob.inventory)
+          }
+          if (modalModeRef.current !== 'compact' && modalModeRef.current !== 'maximized') {
+            onNotifyToast(`已拉取 ${nextJob.code} 一手材料`, '立即查看', () => {
+              onChangeModalMode(restoreModalMode)
+            })
+          } else {
+            onNotifyToast(`已拉取 ${nextJob.code} 一手材料并挂载`)
+          }
+          if (irDownloadAutoContinue) {
+            const baseQ =
+              query.trim() ||
+              activeThreadRef.current?.messages?.find((m) => m.role === 'user')?.content ||
+              activeThreadRef.current?.title ||
+              ''
+            if (baseQ) {
+              void sendTurn({
+                question: activeThreadRef.current
+                  ? `已完成 ${nextJob.code} 一手材料拉取并授权关联，请结合刚下载的财报/电话会与 invest-db 数据补充回答上述问题：${baseQ}`
+                  : baseQ,
+                mode: activeThreadRef.current ? 'qa' : 'overview',
+                newThread: !activeThreadRef.current,
+                irCodesOverride: nextCodes,
+              })
+            }
+          }
+        } else if (nextJob.status === 'error') {
+          onNotifyToast(`拉取 ${nextJob.code} 失败：${nextJob.error || '请检查参数或网络'}`)
+        }
+      } catch {
+        // silent retry
+      }
+    }, 1500)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [
+    activeIrJob,
+    attachedIrCodes,
+    irDownloadAutoContinue,
+    query,
+    sendTurn,
+    onNotifyToast,
+    onChangeModalMode,
+    restoreModalMode,
+  ])
+
+  const handleAttachIrAndQuery = (code: string) => {
+    const nextCodes = attachedIrCodes.includes(code) ? attachedIrCodes : [...attachedIrCodes, code]
+    setAttachedIrCodes(nextCodes)
+    if (activeThread) {
+      const firstQ = activeThread.messages?.find((m) => m.role === 'user')?.content || activeThread.title
+      void sendTurn({
+        question: `请结合已授权关联的 ${code} 本机一手财报、电话会与 invest-db 财务数据，补充核验并回答：${firstQ}`,
+        mode: 'qa',
+        irCodesOverride: nextCodes,
+      })
+    } else if (query.trim()) {
+      scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+      void sendTurn({
+        question: query.trim(),
+        mode: composerMode === 'research' ? 'research' : 'overview',
+        newThread: true,
+        irCodesOverride: nextCodes,
+      })
+    }
+  }
+
+  const handleStartIrDownload = async () => {
+    const sym = dlSymbol.trim() || irSuggestion?.symbol || irSuggestion?.code || ''
+    if (!sym) return
+    setIrDlStarting(true)
+    try {
+      const parsedYear = dlYear.trim() ? Number.parseInt(dlYear.trim(), 10) : null
+      const res = await api.startIrDownload({
+        symbol: sym,
+        mode: dlMode,
+        year: dlMode === 'filings' && parsedYear && !Number.isNaN(parsedYear) ? parsedYear : null,
+        filing_kind: dlFilingKind,
+        period: dlMode === 'transcript' ? dlPeriod.trim().toUpperCase() : '',
+        include_bundle: dlMode === 'prepare' ? dlIncludeBundle : false,
+      })
+      setActiveIrJob(res.job)
+    } catch (err) {
+      onNotifyToast(err instanceof Error ? err.message : '启动拉取失败')
+    } finally {
+      setIrDlStarting(false)
+    }
+  }
+
+  const handleCancelIrDownload = async () => {
+    if (!activeIrJob) return
+    try {
+      const res = await api.cancelIrJob(activeIrJob.id)
+      setActiveIrJob(res.job)
+      onNotifyToast('已取消一手材料拉取')
+    } catch (err) {
+      onNotifyToast(err instanceof Error ? err.message : '取消失败')
+    }
+  }
 
   const handleOmniSubmit = () => {
     const q = query.trim()
@@ -894,6 +1097,8 @@ export function UnifiedDeskModal({
     setQuery('')
     setHitsExpandedOverride(null)
     setOverviewExpanded(false)
+    setAttachedIrCodes([])
+    setDismissedIrKey('')
     setMobileHistoryOpen(false)
     window.setTimeout(() => omniInputRef.current?.focus(), 60)
   }
@@ -1312,6 +1517,19 @@ export function UnifiedDeskModal({
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                {scopeType === 'wiki' &&
+                  attachedIrCodes.map((code) => (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => setAttachedIrCodes((prev) => prev.filter((c) => c !== code))}
+                      title={`点击移除一手资料库关联：${code}`}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-400/70 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300"
+                    >
+                      <span>📄 一手库：{code}</span>
+                      <X className="h-3 w-3" />
+                    </button>
+                  ))}
                 {currentPagePath && (
                   <button
                     type="button"
@@ -1525,6 +1743,191 @@ export function UnifiedDeskModal({
                     </div>
                   )}
 
+                  {/* Active async IR material download card */}
+                  {activeIrJob && activeIrJob.status === 'running' && (() => {
+                    const elapsed = computeElapsedSec({ started_at: activeIrJob.started_at }, nowMs)
+                    const stInfo = formatIrDownloadStage(activeIrJob.stage, elapsed)
+                    return (
+                      <div
+                        className="rounded-xl border p-3 text-xs space-y-2"
+                        style={{
+                          borderColor: 'rgba(16, 185, 129, 0.55)',
+                          backgroundColor: 'rgba(16, 185, 129, 0.08)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 font-semibold text-emerald-800 dark:text-emerald-300">
+                          <span className="flex items-center gap-1.5">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>{stInfo.headline} · {activeIrJob.code}</span>
+                          </span>
+                          <span className="font-mono text-[11px] opacity-70">{elapsed}s</span>
+                        </div>
+                        <div className="text-[11px] opacity-80">{stInfo.detail}</div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onChangeModalMode('minimized')}
+                            className="rounded-lg border px-2.5 py-1 text-[11px] hover:bg-black/5"
+                            style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                          >
+                            先回正文阅读（后台继续拉取）
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelIrDownload()}
+                            className="rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1 text-[11px] text-rose-700 hover:bg-rose-100"
+                          >
+                            取消拉取
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })()}
+
+                  {/* Proactive opt-in suggestion card for local ir-materials / invest-db & on-demand downloads */}
+                  {scopeType === 'wiki' &&
+                    irSuggestion?.detected &&
+                    irSuggestion.code &&
+                    (!activeIrJob || activeIrJob.status !== 'running') && (() => {
+                      const code = irSuggestion.code
+                      const isAttached = attachedIrCodes.includes(code)
+                      const suggestDl = irSuggestion.suggested_download
+                      const key = `${code}:${suggestDl ? `${suggestDl.mode}-${suggestDl.year || ''}-${suggestDl.period || ''}` : 'local'}`
+                      if (dismissedIrKey === key) return null
+                      const showLocalOptIn = Boolean(irSuggestion.has_local_materials || irSuggestion.has_invest_db) && !isAttached
+                      const showDownloadOptIn = Boolean(suggestDl)
+                      if (!showLocalOptIn && !showDownloadOptIn) return null
+                      return (
+                        <div className="rounded-xl border border-emerald-400/60 bg-emerald-500/8 p-3 text-xs space-y-2.5">
+                          {showLocalOptIn && (
+                            <div className="space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-emerald-800 dark:text-emerald-300">
+                                  📄 检测到本机一手资料库有「{irSuggestion.display_name || code}」
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setDismissedIrKey(key)}
+                                  className="text-[11px] opacity-60 hover:opacity-100"
+                                >
+                                  暂不
+                                </button>
+                              </div>
+                              <div className="text-[11px] opacity-80">{irSuggestion.summary_text}</div>
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleAttachIrAndQuery(code)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                                >
+                                  ✓ 关联并查询一手库
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAttachedIrCodes((prev) => (prev.includes(code) ? prev : [...prev, code]))
+                                  }
+                                  className="rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-black/5"
+                                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                                >
+                                  仅挂载
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {showDownloadOptIn && suggestDl && (
+                            <div className={`space-y-2 ${showLocalOptIn ? 'border-t pt-2 border-emerald-400/30' : ''}`}>
+                              <div className="flex items-center justify-between gap-2 font-semibold text-sky-800 dark:text-sky-300">
+                                <span className="flex items-center gap-1.5">
+                                  <Download className="h-3.5 w-3.5" />
+                                  {suggestDl.label}
+                                </span>
+                                {!showLocalOptIn && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDismissedIrKey(key)}
+                                    className="text-[11px] font-normal opacity-60 hover:opacity-100"
+                                  >
+                                    暂不
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                <input
+                                  type="text"
+                                  value={dlSymbol}
+                                  onChange={(e) => setDlSymbol(e.target.value)}
+                                  placeholder="代码 如 AAPL / 00700.HK"
+                                  className="w-28 rounded-lg border px-2 py-1 font-mono outline-none"
+                                  style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                                />
+                                <select
+                                  value={dlMode}
+                                  onChange={(e) => setDlMode(e.target.value as 'prepare' | 'filings' | 'transcript')}
+                                  className="rounded-lg border px-2 py-1 outline-none"
+                                  style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                                >
+                                  <option value="prepare">最新财报+电话会</option>
+                                  <option value="filings">指定年份财报</option>
+                                  <option value="transcript">指定季度电话会</option>
+                                </select>
+                                {dlMode === 'filings' && (
+                                  <>
+                                    <input
+                                      type="text"
+                                      value={dlYear}
+                                      onChange={(e) => setDlYear(e.target.value)}
+                                      placeholder="年份 2025"
+                                      className="w-20 rounded-lg border px-2 py-1 font-mono outline-none"
+                                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                                    />
+                                    <select
+                                      value={dlFilingKind}
+                                      onChange={(e) => setDlFilingKind(e.target.value)}
+                                      className="rounded-lg border px-2 py-1 outline-none"
+                                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                                    >
+                                      <option value="annual">年报</option>
+                                      <option value="interim">中报</option>
+                                      <option value="quarterly">季报</option>
+                                    </select>
+                                  </>
+                                )}
+                                {dlMode === 'transcript' && (
+                                  <input
+                                    type="text"
+                                    value={dlPeriod}
+                                    onChange={(e) => setDlPeriod(e.target.value)}
+                                    placeholder="2026Q3"
+                                    className="w-24 rounded-lg border px-2 py-1 font-mono outline-none"
+                                    style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                                  />
+                                )}
+                                <label className="inline-flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={irDownloadAutoContinue}
+                                    onChange={(e) => setIrDownloadAutoContinue(e.target.checked)}
+                                  />
+                                  <span>拉完自动续答</span>
+                                </label>
+                                <button
+                                  type="button"
+                                  disabled={irDlStarting}
+                                  onClick={() => void handleStartIrDownload()}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                                >
+                                  <Download className="h-3 w-3" />
+                                  {irDlStarting ? '启动中…' : '确认拉取一手材料'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })()}
+
                   {/* Empty state: Resume last thread + Quick presets */}
                   {!query.trim() && !activeThread && !currentLive && (
                     <div className="space-y-3">
@@ -1705,6 +2108,7 @@ export function UnifiedDeskModal({
                                 markdown={linkifyAiWikilinks(text)}
                                 onNavigateWikilink={handleJumpAndMinimize}
                                 onResolveWikilink={(raw) => onResolveWikilink(raw)}
+                                onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
                               />
                             </div>
                             {!overviewExpanded && !isMax && text.length > 260 && (
@@ -1830,10 +2234,17 @@ export function UnifiedDeskModal({
                         }}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                          <span className="flex items-center gap-1.5 font-semibold" style={isWeb ? { color: '#0284c7' } : undefined}>
-                            {isWeb ? <Globe className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5 text-amber-500" />}
-                            {isWeb ? '外网深挖查证' : '库内回答'}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="flex items-center gap-1.5 font-semibold" style={isWeb ? { color: '#0284c7' } : undefined}>
+                              {isWeb ? <Globe className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5 text-amber-500" />}
+                              {isWeb ? '外网深挖查证' : '库内回答'}
+                            </span>
+                            {Array.isArray(msg.meta?.ir_codes) && msg.meta.ir_codes.length > 0 && (
+                              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                📄 已关联 {msg.meta.ir_codes.join(', ')}
+                              </span>
+                            )}
+                          </div>
                           {msg.citations && msg.citations.length > 0 && (
                             <button
                               type="button"
@@ -1848,17 +2259,30 @@ export function UnifiedDeskModal({
                         </div>
                         {citsOpen && msg.citations && (
                           <div className="flex flex-wrap gap-1.5 border-b pb-2" style={{ borderColor: 'var(--wd-border)' }}>
-                            {msg.citations.map((c) => (
-                              <button
-                                key={c.rel_path}
-                                type="button"
-                                onClick={() => handleJumpAndMinimize(c.rel_path)}
-                                className="rounded px-2 py-0.5 text-[10px] font-medium hover:underline"
-                                style={{ backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }}
-                              >
-                                {c.title}
-                              </button>
-                            ))}
+                            {msg.citations.map((c) => {
+                              const isFilingCit = c.kind === 'filing'
+                              return (
+                                <button
+                                  key={`${c.kind || 'wiki'}:${c.rel_path}`}
+                                  type="button"
+                                  onClick={() => {
+                                    if (isFilingCit) {
+                                      onOpenFilingLink?.(c.rel_path)
+                                    } else {
+                                      handleJumpAndMinimize(c.rel_path)
+                                    }
+                                  }}
+                                  className="rounded px-2 py-0.5 text-[10px] font-medium hover:underline"
+                                  style={
+                                    isFilingCit
+                                      ? { backgroundColor: 'rgba(16, 185, 129, 0.14)', color: '#047857' }
+                                      : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
+                                  }
+                                >
+                                  {isFilingCit ? `📄 ${c.tier ? `[${c.tier}] ` : ''}${c.title}` : c.title}
+                                </button>
+                              )
+                            })}
                           </div>
                         )}
                         {msg.status === 'error' || msg.status === 'cancelled' ? (
@@ -1895,6 +2319,7 @@ export function UnifiedDeskModal({
                               markdown={linkifyAiWikilinks(msg.content)}
                               onNavigateWikilink={handleJumpAndMinimize}
                               onResolveWikilink={(raw) => onResolveWikilink(raw)}
+                              onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
                             />
                           </div>
                         )}
@@ -1953,6 +2378,7 @@ export function UnifiedDeskModal({
                             markdown={linkifyAiWikilinks(currentLive.text)}
                             onNavigateWikilink={handleJumpAndMinimize}
                             onResolveWikilink={(raw) => onResolveWikilink(raw)}
+                            onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
                           />
                         </div>
                       ) : (

@@ -749,6 +749,41 @@ export default function App() {
     notifyToast(`未找到可阅读的 Wiki 页面：${base}`)
   }
 
+  const handleOpenFilingFromDesk = async (relPath: string) => {
+    const clean = (relPath || '').replace(/^filing:/i, '').split('#')[0].trim()
+    if (!clean) return
+    const parts = clean.split('/')
+    const code = parts[0] || ''
+    const fileName = parts[parts.length - 1] || clean
+    const dotIdx = fileName.lastIndexOf('.')
+    const ext = dotIdx >= 0 ? fileName.slice(dotIdx).toLowerCase() : ''
+    const title = dotIdx >= 0 ? fileName.slice(0, dotIdx) : fileName
+    const kind: FilingMaterialItem['kind'] =
+      ext === '.pdf'
+        ? 'pdf'
+        : clean.toLowerCase().includes('/transcripts/') || clean.toLowerCase().includes('transcript')
+          ? 'transcript'
+          : 'report'
+    recordQaJumpAnchor(title)
+    const hasSession = Boolean(activeThread || activeTasks.length > 0)
+    setModalMode(hasSession ? 'minimized' : 'closed')
+    const item: FilingMaterialItem = {
+      rel_path: clean,
+      name: fileName,
+      title,
+      code,
+      kind,
+      ext,
+      size_bytes: 0,
+      mtime: 0,
+    }
+    await openFilingMaterial(
+      item,
+      activeTab === 'wiki' ? currentPath : '',
+      activeTab === 'wiki' ? pageData?.title || '' : ''
+    )
+  }
+
   const handleChangeTheme = async (nextTheme: ReaderTheme) => {
     if (!config) return
     const nextPrefs = { ...config.reader_prefs, theme: nextTheme }
@@ -1425,6 +1460,7 @@ export default function App() {
         onBgStatusChange={setBgTaskStatus}
         onNavigateWikilink={(p) => void handleNavigateFromDesk(p)}
         onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
+        onOpenFilingLink={(rel) => void handleOpenFilingFromDesk(rel)}
         onOpenWritebackMessage={handleOpenWritebackFromMessage}
         onOpenWritebackThread={handleOpenWritebackFromThread}
         onOpenRoutingSettings={() => {

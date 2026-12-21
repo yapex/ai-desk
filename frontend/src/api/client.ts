@@ -14,6 +14,8 @@ import type {
   InboxIngestPlan,
   InboxReviewStatus,
   InboxStatusCounts,
+  IrDownloadJob,
+  IrSuggestion,
   LLMProfileInput,
   LLMTaskRoutes,
   PageMaterialsResponse,
@@ -205,6 +207,7 @@ export const api = {
       filing_path?: string
       page_number?: number
       entity_path?: string
+      ir_codes?: string[]
     },
     handlers: AskStreamHandlers,
     signal?: AbortSignal
@@ -565,4 +568,36 @@ export const api = {
       `/api/filings/annotations/${encodeURIComponent(annId)}`,
       { method: 'DELETE' }
     ),
+
+  suggestIrMaterials: (params: { query?: string; wikiId?: string; pagePath?: string }) => {
+    const qs = new URLSearchParams()
+    if (params.query) qs.set('query', params.query)
+    if (params.wikiId) qs.set('wiki_id', params.wikiId)
+    if (params.pagePath) qs.set('page_path', params.pagePath)
+    return reqJson<IrSuggestion>(`/api/ir/suggest?${qs.toString()}`)
+  },
+
+  startIrDownload: (payload: {
+    symbol: string
+    mode: 'prepare' | 'filings' | 'transcript'
+    year?: number | null
+    filing_kind?: string
+    period?: string
+    include_bundle?: boolean
+  }) =>
+    reqJson<{ job: IrDownloadJob }>('/api/ir/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listIrJobs: () => reqJson<{ jobs: IrDownloadJob[] }>('/api/ir/jobs'),
+
+  getIrJob: (jobId: string) =>
+    reqJson<{ job: IrDownloadJob }>(`/api/ir/jobs/${encodeURIComponent(jobId)}`),
+
+  cancelIrJob: (jobId: string) =>
+    reqJson<{ job: IrDownloadJob }>(`/api/ir/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+    }),
 }

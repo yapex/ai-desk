@@ -246,7 +246,68 @@ export interface QACitation {
   page_type: string
   heading: string
   snippet: string
-  engine: string
+  engine?: string
+  kind?: 'wiki' | 'filing'
+  tier?: string
+}
+
+export interface IrDownloadSuggestion {
+  mode: 'prepare' | 'filings' | 'transcript'
+  symbol: string
+  code: string
+  year: number | null
+  filing_kind: string
+  period: string
+  include_bundle: boolean
+  label: string
+}
+
+export interface IrInvestDbSummary {
+  exists: boolean
+  dir_name: string
+  has_bundle: boolean
+  bundle_periods: string[]
+  disclosure_periods: string[]
+  quote_periods: string[]
+  has_db_md: boolean
+}
+
+export interface IrSuggestion {
+  detected: boolean
+  code?: string
+  symbol?: string
+  market?: string
+  display_name?: string
+  has_local_materials?: boolean
+  has_invest_db?: boolean
+  has_zg_index?: boolean
+  filing_count?: number
+  transcript_count?: number
+  years_covered?: number[]
+  missing_years?: number[]
+  missing_transcript?: boolean
+  sample_filings?: string[]
+  sample_transcripts?: string[]
+  invest_db_summary?: IrInvestDbSummary
+  summary_text?: string
+  suggested_download?: IrDownloadSuggestion | null
+}
+
+export interface IrDownloadJob {
+  id: string
+  code: string
+  symbol: string
+  mode: 'prepare' | 'filings' | 'transcript'
+  year: number | null
+  filing_kind: string
+  period: string
+  status: 'running' | 'done' | 'error' | 'cancelled'
+  stage: string
+  started_at: string
+  finished_at: string | null
+  log_tail: string
+  error: string
+  inventory: IrSuggestion | null
 }
 
 export interface QAMessageMeta {
@@ -257,6 +318,7 @@ export interface QAMessageMeta {
   model?: string
   allow_web?: boolean
   has_gap?: boolean
+  ir_codes?: string[]
   gd_job_id?: string
   gd_base_url?: string
   queue_waiting?: number

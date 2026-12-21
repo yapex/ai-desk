@@ -10,6 +10,7 @@ interface MarkdownArticleProps {
   onNavigateWikilink?: (relPath: string, anchor?: string) => void
   onResolveWikilink?: (rawTarget: string) => void
   onMissingWikilink?: (rawTarget: string) => void
+  onOpenFilingLink?: (relPath: string) => void
 }
 
 function extractText(node: ReactNode): string {
@@ -36,6 +37,7 @@ export function MarkdownArticle({
   onNavigateWikilink,
   onResolveWikilink,
   onMissingWikilink,
+  onOpenFilingLink,
 }: MarkdownArticleProps) {
   const [lightboxSrc, setLightboxSrc] = useState<{ src: string; alt: string } | null>(null)
 
@@ -125,6 +127,22 @@ export function MarkdownArticle({
             onClick={(e) => {
               e.preventDefault()
               onMissingWikilink?.(rawTarget)
+            }}
+          >
+            {children}
+          </a>
+        )
+      }
+      if (href.startsWith('#filing-open/')) {
+        const filingRel = decodeURIComponent(href.slice('#filing-open/'.length))
+        return (
+          <a
+            href={href}
+            className="filing-link-valid"
+            title={`点击在财报精读台打开一手原文：${filingRel}（可随时一键返回问答）`}
+            onClick={(e) => {
+              e.preventDefault()
+              onOpenFilingLink?.(filingRel)
             }}
           >
             {children}
