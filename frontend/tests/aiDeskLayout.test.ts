@@ -9,6 +9,7 @@ import {
   resolveAiDeskPresentation,
   resolveDeskAutoScrollTarget,
   resolveMobileFabState,
+  resolveSearchHitsExpanded,
   resolveUnifiedModalLayout,
 } from '../src/utils/aiDeskLayout.ts'
 import { sanitizeTaskRoutes } from '../src/utils/settingsProfiles.ts'
@@ -558,5 +559,48 @@ test('resolveDeskAutoScrollTarget keeps first-turn overview at top and scrolls f
       liveMode: null,
     }),
     'none'
+  )
+})
+
+test('resolveSearchHitsExpanded allows manual expand during multi-turn research', () => {
+  assert.equal(
+    resolveSearchHitsExpanded({
+      hasSearchResult: false,
+      userOverride: true,
+      hasMultiTurn: false,
+    }),
+    false
+  )
+  assert.equal(
+    resolveSearchHitsExpanded({
+      hasSearchResult: true,
+      userOverride: null,
+      hasMultiTurn: false,
+    }),
+    true
+  )
+  assert.equal(
+    resolveSearchHitsExpanded({
+      hasSearchResult: true,
+      userOverride: null,
+      hasMultiTurn: true,
+    }),
+    false
+  )
+  assert.equal(
+    resolveSearchHitsExpanded({
+      hasSearchResult: true,
+      userOverride: true,
+      hasMultiTurn: true,
+    }),
+    true
+  )
+  assert.equal(
+    resolveSearchHitsExpanded({
+      hasSearchResult: true,
+      userOverride: false,
+      hasMultiTurn: false,
+    }),
+    false
   )
 })

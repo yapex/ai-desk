@@ -411,3 +411,13 @@ export function resolveDeskAutoScrollTarget(input: {
   }
   return 'none'
 }
+
+export function resolveSearchHitsExpanded(input: {
+  hasSearchResult: boolean
+  userOverride: boolean | null
+  hasMultiTurn: boolean
+}): boolean {
+  if (!input.hasSearchResult) return false
+  if (input.userOverride !== null) return input.userOverride
+  return !input.hasMultiTurn
+}

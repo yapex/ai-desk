@@ -43,6 +43,7 @@ import {
   resolveActiveBackgroundSummary,
   resolveDeskAutoScrollTarget,
   resolveMobileFabState,
+  resolveSearchHitsExpanded,
   resolveUnifiedModalLayout,
   type BackgroundTaskItem,
   type UnreadDoneItem,
@@ -162,7 +163,7 @@ export function UnifiedDeskModal({
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchResult, setSearchResult] = useState<WikiSearchResponse | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
-  const [hitsCollapsed, setHitsCollapsed] = useState(false)
+  const [hitsExpandedOverride, setHitsExpandedOverride] = useState<boolean | null>(null)
   const [overviewExpanded, setOverviewExpanded] = useState(false)
 
   const [includeCurrentPage, setIncludeCurrentPage] = useState(true)
@@ -209,6 +210,7 @@ export function UnifiedDeskModal({
   const omniInputRef = useRef<HTMLInputElement>(null)
   const followupRef = useRef<HTMLTextAreaElement>(null)
   const scrollBodyRef = useRef<HTMLDivElement>(null)
+  const hitsSectionRef = useRef<HTMLElement>(null)
   const streamEndRef = useRef<HTMLDivElement>(null)
   const backdropPointerDownRef = useRef(false)
   const handleTouchStartYRef = useRef<number | null>(null)
@@ -239,7 +241,7 @@ export function UnifiedDeskModal({
   useEffect(() => {
     if (initialQueryCounter > 0) {
       setQuery(initialQuery)
-      setHitsCollapsed(false)
+      setHitsExpandedOverride(null)
       if (initialQuery.trim()) {
         onSelectThread(null)
       }
@@ -530,9 +532,9 @@ export function UnifiedDeskModal({
 
       if (opts.mode === 'overview') {
         setOverviewExpanded(false)
-        setHitsCollapsed(false)
+        setHitsExpandedOverride(null)
       } else {
-        setHitsCollapsed(true)
+        setHitsExpandedOverride(false)
         setFollowupInput('')
       }
       onClearQuote()
@@ -747,7 +749,7 @@ export function UnifiedDeskModal({
       ''
     if (!baseQ) return
     setComposerMode('research')
-    setHitsCollapsed(true)
+    setHitsExpandedOverride(false)
     void sendTurn({
       question: topicOverride
         ? topicOverride
@@ -812,7 +814,11 @@ export function UnifiedDeskModal({
 
   const hasMultiTurn = otherMessages.length > 0 || Boolean(currentLive && currentLive.mode !== 'overview')
   const isOverviewActive = Boolean(overviewMsg || currentLive?.mode === 'overview')
-  const shouldShowHitsExpanded = Boolean(searchResult) && !hitsCollapsed && !hasMultiTurn
+  const shouldShowHitsExpanded = resolveSearchHitsExpanded({
+    hasSearchResult: Boolean(searchResult),
+    userOverride: hitsExpandedOverride,
+    hasMultiTurn,
+  })
 
   const liveMode = currentLive?.mode ?? null
   const hasOverview = Boolean(overviewMsg)
@@ -881,7 +887,7 @@ export function UnifiedDeskModal({
   const handleStartNewSession = () => {
     onSelectThread(null)
     setQuery('')
-    setHitsCollapsed(false)
+    setHitsExpandedOverride(null)
     setOverviewExpanded(false)
     setMobileHistoryOpen(false)
     window.setTimeout(() => omniInputRef.current?.focus(), 60)
@@ -1166,7 +1172,7 @@ export function UnifiedDeskModal({
                   value={query}
                   onChange={(e) => {
                     setQuery(e.target.value)
-                    setHitsCollapsed(false)
+                    setHitsExpandedOverride(null)
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
@@ -1970,12 +1976,21 @@ export function UnifiedDeskModal({
                   {/* Lower Half: Native Hybrid Search Results */}
                   {searchError && <div className="text-xs text-rose-500">{searchError}</div>}
                   {searchResult && (searchResult.page_hits.length > 0 || searchResult.content_hits.length > 0) && (
-                    <section className="space-y-2 pt-1">
+                    <section ref={hitsSectionRef} className="space-y-2 pt-1">
                       <div className="flex items-center justify-between text-[11px] font-semibold opacity-65">
                         <button
                           type="button"
-                          onClick={() => setHitsCollapsed((v) => !v)}
-                          className="flex items-center gap-1 hover:opacity-100"
+                          aria-expanded={shouldShowHitsExpanded}
+                          onClick={() => {
+                            const next = !shouldShowHitsExpanded
+                            setHitsExpandedOverride(next)
+                            if (next) {
+                              window.requestAnimationFrame(() => {
+                                hitsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                              })
+                            }
+                          }}
+                          className="flex cursor-pointer items-center gap-1 hover:opacity-100"
                         >
                           {shouldShowHitsExpanded ? (
                             <ChevronDown className="h-3.5 w-3.5" />
@@ -1993,8 +2008,11 @@ export function UnifiedDeskModal({
                               key={m}
                               type="button"
                               disabled={m === 'zg' && !hasZgIndex}
-                              onClick={() => setSearchMode(m)}
-                              className="rounded px-1.5 py-0.5 text-[10px] disabled:opacity-40"
+                              onClick={() => {
+                                setSearchMode(m)
+                                setHitsExpandedOverride(true)
+                              }}
+                              className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] disabled:opacity-40"
                               style={
                                 searchMode === m
                                   ? { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
