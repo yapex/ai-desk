@@ -55,7 +55,9 @@ import {
   type UnreadDoneItem,
 } from '../utils/aiDeskLayout'
 import { linkifyAiWikilinks } from '../utils/markdown'
+import { extractMessageVisuals } from '../utils/qaVisuals'
 import { MarkdownArticle } from './MarkdownArticle'
+import { QaVisualCard } from './QaVisualCard'
 
 const DEFAULT_FILING_PROMPTS = [
   '对照 Wiki 既有判断，这条披露是否构成印证或证伪？',
@@ -2266,25 +2268,34 @@ export function UnifiedDeskModal({
                             {errTxt}
                           </div>
                         ) : text ? (
-                          <div className={`relative ${!overviewExpanded && !isMax ? 'max-h-[220px] overflow-hidden' : ''}`}>
-                            <div className="ai-reply-prose text-xs">
-                              <MarkdownArticle
-                                markdown={linkifyAiWikilinks(text)}
-                                onNavigateWikilink={handleJumpAndMinimize}
-                                onResolveWikilink={(raw) => onResolveWikilink(raw)}
-                                onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
-                              />
-                            </div>
-                            {!overviewExpanded && !isMax && text.length > 260 && (
-                              <div
-                                className="pointer-events-none absolute inset-x-0 bottom-0 h-10"
-                                style={{
-                                  background:
-                                    'linear-gradient(transparent, var(--wd-accent-soft))',
-                                }}
-                              />
+                          <>
+                            {extractMessageVisuals(overviewMsg?.meta).length > 0 && (
+                              <div className="space-y-2.5">
+                                {extractMessageVisuals(overviewMsg?.meta).map((v) => (
+                                  <QaVisualCard key={v.id} visual={v} isMobileSheet={isMobileSheet} />
+                                ))}
+                              </div>
                             )}
-                          </div>
+                            <div className={`relative ${!overviewExpanded && !isMax ? 'max-h-[220px] overflow-hidden' : ''}`}>
+                              <div className="ai-reply-prose text-xs">
+                                <MarkdownArticle
+                                  markdown={linkifyAiWikilinks(text)}
+                                  onNavigateWikilink={handleJumpAndMinimize}
+                                  onResolveWikilink={(raw) => onResolveWikilink(raw)}
+                                  onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
+                                />
+                              </div>
+                              {!overviewExpanded && !isMax && text.length > 260 && (
+                                <div
+                                  className="pointer-events-none absolute inset-x-0 bottom-0 h-10"
+                                  style={{
+                                    background:
+                                      'linear-gradient(transparent, var(--wd-accent-soft))',
+                                  }}
+                                />
+                              )}
+                            </div>
+                          </>
                         ) : (
                           <div className="flex items-center gap-2 text-xs opacity-70">
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2499,13 +2510,22 @@ export function UnifiedDeskModal({
                             </div>
                           </div>
                         ) : (
-                          <div className="ai-reply-prose">
-                            <MarkdownArticle
-                              markdown={linkifyAiWikilinks(msg.content)}
-                              onNavigateWikilink={handleJumpAndMinimize}
-                              onResolveWikilink={(raw) => onResolveWikilink(raw)}
-                              onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
-                            />
+                          <div className="space-y-2.5">
+                            {extractMessageVisuals(msg.meta).length > 0 && (
+                              <div className="space-y-2.5">
+                                {extractMessageVisuals(msg.meta).map((v) => (
+                                  <QaVisualCard key={v.id} visual={v} isMobileSheet={isMobileSheet} />
+                                ))}
+                              </div>
+                            )}
+                            <div className="ai-reply-prose">
+                              <MarkdownArticle
+                                markdown={linkifyAiWikilinks(msg.content)}
+                                onNavigateWikilink={handleJumpAndMinimize}
+                                onResolveWikilink={(raw) => onResolveWikilink(raw)}
+                                onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
+                              />
+                            </div>
                           </div>
                         )}
                         {msg.status === 'done' && (

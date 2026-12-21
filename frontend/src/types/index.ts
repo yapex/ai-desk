@@ -310,6 +310,16 @@ export interface IrDownloadJob {
   inventory: IrSuggestion | null
 }
 
+export interface QAVisual {
+  id: string
+  kind: 'html'
+  title: string
+  url: string
+  source_name?: string
+  height?: number
+  created_at?: string
+}
+
 export interface QAMessageMeta {
   stage?: string
   started_at?: string
@@ -319,6 +329,7 @@ export interface QAMessageMeta {
   allow_web?: boolean
   has_gap?: boolean
   ir_codes?: string[]
+  visuals?: QAVisual[]
   gd_job_id?: string
   gd_base_url?: string
   queue_waiting?: number

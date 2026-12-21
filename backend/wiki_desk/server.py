@@ -13,6 +13,7 @@ import mimetypes
 from pathlib import Path
 import re
 import socket
+import time
 from typing import Any, Awaitable, Callable
 
 mimetypes.add_type("application/javascript", ".mjs")
@@ -73,6 +74,13 @@ from .inbox_store import (
 from .llm import LLMAPIError, close_pooled_clients, list_remote_models, stream_llm_reply, test_llm_profile
 from .ir_downloader import IrDownloadManager, IrDownloadValidationError
 from .ir_materials_qa import detect_ir_suggestion
+from .qa_visuals import (
+    VISUAL_ID_RE,
+    capture_t3_visuals,
+    list_t3_html_attachment_names,
+    read_qa_visual_html,
+    sync_thread_t3_visuals,
+)
 from .rag_context import (
     WIKI_PRESETS,
     build_filing_qa_context,
@@ -957,7 +965,25 @@ def create_app(
                                 status="error",
                             )
                         thread = store.get_qa_thread(thread_id) or thread
+        if t3_tid and inflight_qa_counts.get(thread["id"], 0) == 0:
+            thread = sync_thread_t3_visuals(cfg, store, thread)
         return thread
+
+    @app.get("/api/qa/visuals/{visual_id}")
+    async def get_qa_visual(visual_id: str) -> Response:
+        if not VISUAL_ID_RE.match((visual_id or "").strip()):
+            raise HTTPException(status_code=400, detail="无效的图表 ID")
+        raw_bytes = read_qa_visual_html(cfg, visual_id)
+        if raw_bytes is None:
+            raise HTTPException(status_code=404, detail="图表不存在")
+        return Response(
+            content=raw_bytes,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "private, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.delete("/api/qa/threads/{thread_id}")
     async def delete_qa_thread(thread_id: str) -> dict[str, Any]:
@@ -1145,10 +1171,13 @@ def create_app(
             full_parts: list[str] = []
             t3_tid = thread.get("t3_thread_id")
             t3_link = thread.get("t3_thread_link")
+            t3_captured_visuals: list[dict[str, Any]] = []
             gd_conv_id = str(thread.get("gd_conv_id") or "").strip()
             t0_mono = asyncio.get_running_loop().time()
             try:
                 if protocol == "t3":
+                    t3_turn_started_ts = time.time()
+                    t3_before_names = list_t3_html_attachment_names(cfg, t3_tid) if t3_tid else set()
                     t3_opts = filter_supported_options(
                         cfg.t3_model_catalog,
                         profile.get("provider"),
@@ -1187,6 +1216,12 @@ def create_app(
                             t3_thread_id=t3_tid,
                             t3_thread_link=t3_link,
                             backend_id=profile["id"],
+                        )
+                        t3_captured_visuals = capture_t3_visuals(
+                            cfg,
+                            t3_tid,
+                            exclude_names=t3_before_names,
+                            min_mtime=t3_turn_started_ts - 5.0,
                         )
                     if reply_text:
                         full_parts.append(reply_text)
@@ -1330,6 +1365,8 @@ def create_app(
                 }
                 if eff_mode == "overview":
                     done_meta["has_gap"] = detect_overview_gap(final_reply, citations)
+                if t3_captured_visuals:
+                    done_meta["visuals"] = t3_captured_visuals
 
                 saved_msg = store.update_qa_message(
                     msg_id_str,

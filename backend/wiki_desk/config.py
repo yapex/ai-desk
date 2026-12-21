@@ -457,6 +457,18 @@ def _default_gemini_dock_archive_dir() -> Path:
     return Path.home() / "workspace" / "gemini-dock" / "sandbox" / "archive"
 
 
+def _default_t3_attachments_dir() -> Path | None:
+    env_dir = os.environ.get("WIKI_DESK_T3_ATTACHMENTS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    t3_home = os.environ.get("T3CODE_HOME", "").strip()
+    if t3_home:
+        return Path(t3_home).expanduser() / "userdata" / "attachments"
+    return Path.home() / ".t3" / "userdata" / "attachments"
+
+
 @dataclass
 class Settings:
     data_dir: Path = field(default_factory=_default_data_dir)
@@ -483,6 +495,7 @@ class Settings:
     )
     t3_bin: str = field(default_factory=_default_t3_bin)
     t3_project: str = field(default="")
+    t3_attachments_dir: Path | None = field(default_factory=_default_t3_attachments_dir)
     t3_provider: str = field(
         default_factory=lambda: os.environ.get("WIKI_DESK_T3_PROVIDER", DEFAULT_T3_PROVIDER)
     )
@@ -550,7 +563,12 @@ class Settings:
             room = Path(self.t3_project).expanduser().resolve()
         room.mkdir(parents=True, exist_ok=True)
         self.t3_project = str(room)
+        if self.t3_attachments_dir is None:
+            self.t3_attachments_dir = (self.data_dir / "_t3_attachments").resolve()
+        else:
+            self.t3_attachments_dir = Path(self.t3_attachments_dir).expanduser().resolve()
         self.inbox_docs_dir.mkdir(parents=True, exist_ok=True)
+        self.qa_visuals_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def db_path(self) -> Path:
@@ -559,3 +577,7 @@ class Settings:
     @property
     def inbox_docs_dir(self) -> Path:
         return self.data_dir / "inbox_docs"
+
+    @property
+    def qa_visuals_dir(self) -> Path:
+        return self.data_dir / "qa_visuals"
