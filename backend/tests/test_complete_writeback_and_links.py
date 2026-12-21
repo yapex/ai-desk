@@ -99,6 +99,14 @@ def test_complete_quick_save_persists_note_transcript_chart_external_links_and_i
     (buffett_root / "wiki" / "research" / "既有研究.md").write_text(
         "---\ntitle: 既有研究\ntype: research\n---\n\n# 既有研究\n[[转换成本]]\n", encoding="utf-8"
     )
+    (buffett_root / "wiki" / "research" / "index.md").write_text(
+        "---\ntype: index\n---\n\n# 深度研究\n\n## 研究笔记\n\n"
+        "| 主题 | 链接 | 字数 | 完成时间 |\n"
+        "|------|------|------|----------|\n"
+        "| 既有研究 | [研究笔记](./既有研究.md) | 1KB | 2026-04-13 |\n\n"
+        "## 案例研究\n",
+        encoding="utf-8",
+    )
     (other_root / "entities" / "苹果.md").write_text(
         "---\ntitle: 苹果\ntype: entity\n---\n\n# 苹果\n3R 实测。\n", encoding="utf-8"
     )
@@ -207,11 +215,13 @@ def test_complete_quick_save_persists_note_transcript_chart_external_links_and_i
     assert len(transcript_paths) == 1
     assert len(chart_paths) == 1
     assert "index.md" in touched
+    assert "wiki/research/index.md" in touched
 
     main_txt = (buffett_root / touched[0]).read_text(encoding="utf-8")
     transcript_txt = (buffett_root / transcript_paths[0]).read_text(encoding="utf-8")
     chart_disk_bytes = (buffett_root / chart_paths[0]).read_text(encoding="utf-8")
     index_txt = (buffett_root / "index.md").read_text(encoding="utf-8")
+    sub_index_txt = (buffett_root / "wiki" / "research" / "index.md").read_text(encoding="utf-8")
 
     # Exact chart bytes persisted
     assert chart_disk_bytes == chart_html
@@ -229,8 +239,9 @@ def test_complete_quick_save_persists_note_transcript_chart_external_links_and_i
     assert "[[filing:usAAPL/AAPL_2022.txt]]" in transcript_txt
     assert "[[wiki:yapex_ob/entities/苹果.md|" in transcript_txt
     assert "file://" not in transcript_txt
-    # Buffett index.md updated
+    # Buffett root index.md AND wiki/research/index.md updated
     assert touched[0] in index_txt
+    assert "| 巴菲特买卖苹果复盘 | [研究笔记](./巴菲特买卖苹果复盘.md) |" in sub_index_txt
 
     # Reading the saved main note via API rewrites chart, filing, cross-wiki & preserves https
     page_resp = client.get(
@@ -304,3 +315,134 @@ def test_wiki_index_preprocess_external_filing_cross_wiki_and_data_assets(tmp_pa
     assert "/api/wikis/warren_buffett_wiki/asset?path=raw/positions.json" in proc
     # Backtick ~/workspace/ir-materials/... rewritten to #filing-open/
     assert "[📄 AAPL_2016_an.txt](#filing-open/usAAPL/AAPL_2016_an.txt)" in proc
+
+
+def test_yapex_ob_quick_save_routes_html_charts_via_wiki_py_asset_cli(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    ob_root = workspace / "yapex_ob"
+    ir_root = workspace / "ir-materials"
+    (ob_root / "entities").mkdir(parents=True)
+    (ob_root / "research").mkdir(parents=True)
+    (ob_root / "raw" / "ideas" / "对话产出").mkdir(parents=True)
+    (ir_root / "usAAPL").mkdir(parents=True)
+
+    (ob_root / "AGENTS.md").write_text("所有写入必须走 ob-wiki/scripts/wiki.py。\n", encoding="utf-8")
+    (ob_root / "log.md").write_text("# Log\n", encoding="utf-8")
+    (ob_root / "index.md").write_text(
+        "# Index\n\n## Entities\n- [[苹果]]\n\n## Research\n",
+        encoding="utf-8",
+    )
+    (ob_root / "entities" / "苹果.md").write_text(
+        "---\ntitle: 苹果\ncreated: 2026-12-01\nupdated: 2026-12-01\ntype: entity\ntags: [apple]\nsources: [会话:wiki-desk]\n---\n\n# 苹果\n消费生态。\n",
+        encoding="utf-8",
+    )
+    (ir_root / "usAAPL" / "AAPL_2022.txt").write_text("10-K\n", encoding="utf-8")
+    _init_git_repo(ob_root)
+
+    data_dir = tmp_path / "state"
+    monkeypatch.setenv("WIKI_DESK_DATA_DIR", str(data_dir))
+    monkeypatch.setenv(
+        "WIKI_DESK_WIKIS_JSON",
+        json.dumps([{"id": "yapex_ob", "name": "Yapex OB", "root_path": str(ob_root)}]),
+    )
+    cfg = Settings(data_dir=data_dir, ir_materials_dir=ir_root, writeback_trigger_hooks=False)
+    store = DeskStore(cfg)
+
+    vis_id = "vis_obchart98765432"
+    chart_html = "<!DOCTYPE html><html><head><title>苹果盈利对照图</title></head><body>ok</body></html>"
+    (cfg.qa_visuals_dir / f"{vis_id}.html").write_text(chart_html, encoding="utf-8")
+
+    th = store.create_qa_thread(
+        scope_type="wiki",
+        scope_id="yapex_ob",
+        page_path="entities/苹果.md",
+        title="苹果估值复盘",
+        backend_id="builtin-t3",
+    )
+    store.append_qa_message(thread_id=th["id"], role="user", content="苹果回购效率变化？", mode="qa")
+    store.append_qa_message(
+        thread_id=th["id"],
+        role="assistant",
+        content=(
+            "参考 [WSJ](https://blogs.wsj.com/apple) 及 "
+            f"[AAPL_2022.txt](file://{ir_root / 'usAAPL' / 'AAPL_2022.txt'})。"
+        ),
+        mode="qa",
+        status="done",
+        meta={
+            "protocol": "t3",
+            "visuals": [
+                {
+                    "id": vis_id,
+                    "kind": "html",
+                    "title": "苹果盈利对照图",
+                    "url": f"/api/qa/visuals/{vis_id}",
+                }
+            ],
+        },
+    )
+
+    async def fake_t3(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "thread_id": "t3-ob-1",
+            "reply": json.dumps(
+                {
+                    "title": "苹果估值复盘",
+                    "intent": "new_topic",
+                    "page_type": "research",
+                    "category": "对话产出",
+                    "company": "苹果",
+                    "target_name": "苹果估值复盘",
+                    "tags": ["apple"],
+                    "sources": ["会话:wiki-desk"],
+                    "summary": "苹果回购效率与估值对照",
+                    "markdown": "## 结论\n- 关联 [[苹果]]，消费生态稳固。\n",
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    app = create_app(cfg, t3_ask_fn=fake_t3)
+    client = TestClient(app)
+    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-t3"}})
+
+    resp = client.post(
+        "/api/writeback/thread-quick-save",
+        json={"wiki_id": "yapex_ob", "thread_id": th["id"]},
+    )
+    assert resp.status_code == 200, resp.text
+    run = resp.json()["run"]
+    assert run["status"] == "committed"
+    assert run["lint_report"]["engine"] == "lint_extended"
+    assert run["lint_report"]["regressed"] is False, run["lint_report"]["regressions"]
+
+    touched = run["target_paths"]
+    assert touched[0] == "research/苹果估值复盘.md"
+    # Saved via wiki.py asset directly into assets/qa-visual-*.html (NOT assets/qa-visuals/)
+    chart_paths = [p for p in touched if p.startswith("assets/qa-visual-") and p.endswith(".html")]
+    assert len(chart_paths) == 1
+    assert not (ob_root / "assets" / "qa-visuals").exists()
+    assert (ob_root / chart_paths[0]).read_text(encoding="utf-8") == chart_html
+    assert "asset" in (ob_root / "log.md").read_text(encoding="utf-8")
+
+    # Verbatim transcript stored via wiki.py idea
+    tr_paths = [p for p in touched if p.startswith("raw/ideas/对话产出/") and p.endswith("-对话实录.md")]
+    assert len(tr_paths) == 1
+
+    # Main note links the CLI-stored chart, transcript, external URL, and filing ref
+    main_txt = (ob_root / touched[0]).read_text(encoding="utf-8")
+    assert f"../{chart_paths[0]}" in main_txt
+    assert tr_paths[0] in main_txt
+    assert "https://blogs.wsj.com/apple" in main_txt
+    assert "[[filing:usAAPL/AAPL_2022.txt]]" in main_txt
+
+    # Reading page & asset returns rewritten #wiki-visual/ and sandboxed HTML
+    pr = client.get("/api/wikis/yapex_ob/page", params={"path": touched[0]})
+    assert pr.status_code == 200
+    assert "#wiki-visual/%2Fapi%2Fwikis%2Fyapex_ob%2Fasset%3Fpath%3D" in pr.json()["processed_markdown"]
+    ar = client.get("/api/wikis/yapex_ob/asset", params={"path": chart_paths[0]})
+    assert ar.status_code == 200
+    assert "text/html" in ar.headers.get("content-type", "")
+    assert "sandbox" in ar.headers.get("content-security-policy", "")

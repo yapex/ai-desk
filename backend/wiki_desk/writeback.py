@@ -681,6 +681,74 @@ def _copy_thread_visuals_to_wiki(
     return copied
 
 
+async def _copy_yapex_ob_visuals_via_cli(
+    settings: Settings,
+    root: Path,
+    visuals: list[dict[str, Any]],
+    *,
+    company: str = "",
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    if not visuals:
+        return {}, []
+    wiki_py = settings.ob_wiki_scripts_dir / "wiki.py"
+    if not wiki_py.is_file():
+        raise WritebackError(f"找不到 ob-wiki 写入脚本：{wiki_py}")
+
+    env = _build_yapex_ob_env(settings, root)
+    pre_meta = _snapshot_file_texts(root, ("log.md",))
+    pre_arch = _snapshot_dir_relpaths(root, "assets/_archive")
+    copied: dict[str, tuple[str, str]] = {}
+    touched: list[str] = []
+
+    for item in visuals:
+        vid = str(item.get("id") or "").strip()
+        if not vid or read_qa_visual_html(settings, vid) is None:
+            continue
+        src_path = (settings.qa_visuals_dir / f"{vid}.html").resolve()
+        if not src_path.is_file():
+            continue
+        title = str(item.get("title") or "交互图表").strip() or "交互图表"
+        asset_name = f"qa-visual-{re.sub(r'[^a-z0-9]+', '-', vid.lower()).strip('-')}"[:60].strip("-")
+        cmd = [
+            sys.executable,
+            str(wiki_py),
+            "asset",
+            "--file",
+            str(src_path),
+            "--name",
+            asset_name,
+            "--overwrite",
+        ]
+        if company.strip():
+            cmd.extend(["--company", company.strip()])
+        rc, out, err = await _run_cmd(cmd, cwd=root, env=env, timeout=30.0)
+        if rc != 0:
+            raise WritebackError(f"wiki.py asset 写入失败 ({rc})：{err.strip() or out.strip()}")
+
+        out_lines = [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
+        written_path = Path(out_lines[-1]) if out_lines else None
+        if written_path is None or not written_path.is_file():
+            raise WritebackError(f"wiki.py asset 未返回有效路径：{out.strip()}")
+        try:
+            rel_path = written_path.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError as exc:
+            raise WritebackError(f"wiki.py asset 路径超出 Vault：{written_path}") from exc
+        copied[vid] = (rel_path, title)
+        if rel_path not in touched:
+            touched.append(rel_path)
+
+    post_arch = _snapshot_dir_relpaths(root, "assets/_archive")
+    for new_arch in sorted(post_arch - pre_arch):
+        if new_arch not in touched:
+            touched.append(new_arch)
+
+    post_meta = _snapshot_file_texts(root, ("log.md",))
+    if post_meta.get("log.md") != pre_meta.get("log.md") and (root / "log.md").is_file():
+        if "log.md" not in touched:
+            touched.append("log.md")
+    return copied, touched
+
+
 def render_verbatim_thread_markdown(
     thread: dict[str, Any],
     *,
@@ -838,6 +906,50 @@ def _register_buffett_index_entry_sync(
     lines.insert(last_table_row + 1, row)
     trailing = "\n" if txt.endswith("\n") else ""
     idx_path.write_text("\n".join(lines) + trailing, encoding="utf-8")
+    return True
+
+
+def _register_buffett_research_subindex_sync(
+    root: Path,
+    *,
+    note_rel: str,
+    title: str,
+) -> bool:
+    sub_idx = root / "wiki" / "research" / "index.md"
+    if not sub_idx.is_file() or not note_rel.startswith("wiki/research/"):
+        return False
+    txt = sub_idx.read_text(encoding="utf-8", errors="replace")
+    filename = Path(note_rel).name
+    if filename in txt:
+        return False
+
+    lines = txt.splitlines()
+    sec_idx = -1
+    for i, ln in enumerate(lines):
+        if re.match(r"^##\s+研究笔记\b", ln.strip()):
+            sec_idx = i
+            break
+    if sec_idx < 0:
+        return False
+
+    last_table_row = -1
+    for i in range(sec_idx + 1, len(lines)):
+        s = lines[i].strip()
+        if s.startswith("## "):
+            break
+        if s.startswith("|") and s.endswith("|"):
+            last_table_row = i
+    if last_table_row < 0:
+        return False
+
+    note_path = root / note_rel
+    size_kb = max(1, round(note_path.stat().st_size / 1024)) if note_path.is_file() else 1
+    today_iso = date.today().isoformat()
+    clean_title = re.sub(r"[\r\n|]+", " ", title).strip()
+    row = f"| {clean_title} | [研究笔记](./{filename}) | {size_kb}KB | {today_iso} |"
+    lines.insert(last_table_row + 1, row)
+    trailing = "\n" if txt.endswith("\n") else ""
+    sub_idx.write_text("\n".join(lines) + trailing, encoding="utf-8")
     return True
 
 
@@ -1635,6 +1747,7 @@ async def apply_writeback(
             other_wikis = _other_wikis_for_refs(store, wiki_id)
             thread_obj: dict[str, Any] | None = None
             copied_visuals: dict[str, tuple[str, str]] = {}
+            visual_cli_touched: list[str] = []
             transcript_rel = ""
             ext_urls: list[tuple[str, str]] = []
             portable_ext_links: list[str] = []
@@ -1645,13 +1758,21 @@ async def apply_writeback(
                 if loaded_thread:
                     thread_obj = sync_thread_t3_visuals(settings, store, loaded_thread)
                     thread_visuals = extract_thread_visuals(thread_obj)
-                    copied_visuals = await asyncio.to_thread(
-                        _copy_thread_visuals_to_wiki,
-                        settings,
-                        root,
-                        adapter,
-                        thread_visuals,
-                    )
+                    if adapter == "yapex_ob":
+                        copied_visuals, visual_cli_touched = await _copy_yapex_ob_visuals_via_cli(
+                            settings,
+                            root,
+                            thread_visuals,
+                            company=company,
+                        )
+                    else:
+                        copied_visuals = await asyncio.to_thread(
+                            _copy_thread_visuals_to_wiki,
+                            settings,
+                            root,
+                            adapter,
+                            thread_visuals,
+                        )
                     done_msgs = [
                         m
                         for m in (thread_obj.get("messages") or [])
@@ -1821,16 +1942,25 @@ async def apply_writeback(
                 )
                 if added_idx:
                     extra_meta_touched.append("index.md")
+                added_sub_idx = await asyncio.to_thread(
+                    _register_buffett_research_subindex_sync,
+                    root,
+                    note_rel=main_note_rel,
+                    title=clean_title,
+                )
+                if added_sub_idx:
+                    extra_meta_touched.append("wiki/research/index.md")
 
             visual_rels = [v_rel for v_rel, _vtitle in copied_visuals.values()]
-            meta_names = {"index.md", "log.md", "wiki/log.md"}
+            meta_names = {"index.md", "log.md", "wiki/log.md", "wiki/research/index.md"}
             ordered_touched: list[str] = []
             for p in [
                 main_note_rel,
                 *[x for x in main_touched if x not in meta_names],
                 *[x for x in transcript_touched if x not in meta_names],
                 *visual_rels,
-                *[x for x in [*main_touched, *transcript_touched, *extra_meta_touched] if x in meta_names],
+                *[x for x in visual_cli_touched if x not in meta_names],
+                *[x for x in [*main_touched, *transcript_touched, *visual_cli_touched, *extra_meta_touched] if x in meta_names],
             ]:
                 if p and p not in ordered_touched:
                     ordered_touched.append(p)
