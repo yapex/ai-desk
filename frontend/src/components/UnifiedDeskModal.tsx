@@ -9,6 +9,7 @@ import {
   FilePlus2,
   FileText,
   Globe,
+  History,
   Loader2,
   Maximize2,
   Minimize2,
@@ -40,6 +41,8 @@ import type {
 import {
   formatResearchStatusLabel,
   resolveActiveBackgroundSummary,
+  resolveMobileFabState,
+  resolveUnifiedModalLayout,
   type BackgroundTaskItem,
   type UnreadDoneItem,
 } from '../utils/aiDeskLayout'
@@ -187,6 +190,16 @@ export function UnifiedDeskModal({
   const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({})
   const [unreadDone, setUnreadDone] = useState<UnreadDoneItem[]>([])
   const [multiListOpen, setMultiListOpen] = useState(false)
+  const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false)
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  )
+  const [isCoarsePointer, setIsCoarsePointer] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
+      : false
+  )
+  const [visualViewportHeight, setVisualViewportHeight] = useState<number | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
@@ -196,6 +209,7 @@ export function UnifiedDeskModal({
   const followupRef = useRef<HTMLTextAreaElement>(null)
   const streamEndRef = useRef<HTMLDivElement>(null)
   const backdropPointerDownRef = useRef(false)
+  const handleTouchStartYRef = useRef<number | null>(null)
   const abortMapRef = useRef<Record<string, AbortController>>({})
   const modalModeRef = useRef(modalMode)
   modalModeRef.current = modalMode
@@ -235,10 +249,13 @@ export function UnifiedDeskModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialQueryCounter])
 
-  // Auto-focus when opening modal
+  // Clear unread badge and reset transient popovers when modal opens/closes
   useEffect(() => {
-    if (!isOpen) return
-    // Clear unread badge when user opens the corresponding thread
+    if (!isOpen) {
+      setMobileHistoryOpen(false)
+      return
+    }
+    setMultiListOpen(false)
     if (activeThread?.id) {
       setUnreadDone((prev) => prev.filter((item) => item.threadId !== activeThread.id))
     }
@@ -250,6 +267,41 @@ export function UnifiedDeskModal({
       }
     }, 60)
   }, [isOpen, activeThread?.id])
+
+  // Reactive viewport width and coarse pointer detection (supports iPad rotation & split view)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const updateViewport = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', updateViewport)
+    window.addEventListener('orientationchange', updateViewport)
+
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(pointer: coarse), (any-pointer: coarse)')
+        : null
+    const updatePointer = () => {
+      if (mq) setIsCoarsePointer(mq.matches)
+    }
+    if (mq) {
+      setIsCoarsePointer(mq.matches)
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', updatePointer)
+      } else {
+        mq.addListener(updatePointer)
+      }
+    }
+    return () => {
+      window.removeEventListener('resize', updateViewport)
+      window.removeEventListener('orientationchange', updateViewport)
+      if (mq) {
+        if (typeof mq.removeEventListener === 'function') {
+          mq.removeEventListener('change', updatePointer)
+        } else {
+          mq.removeListener(updatePointer)
+        }
+      }
+    }
+  }, [])
 
   // Incoming pendingQuestion (e.g. from filing annotation card)
   useEffect(() => {
@@ -768,7 +820,77 @@ export function UnifiedDeskModal({
   const researchRouteLabel = getSlotLabel(config, 'research')
   const overviewRouteLabel = getSlotLabel(config, 'overview')
 
-  const isCoarseOrNarrow = typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+  const hasSessionView = Boolean(activeThread || currentLive)
+  const modalLayout = resolveUnifiedModalLayout({
+    viewportWidth,
+    isCoarsePointer,
+    modalMode,
+    hasActiveThread: hasSessionView,
+  })
+  const isMobileSheet = modalLayout.isMobileSheet
+  const canWritebackThread = Boolean(
+    activeThread && messages.some((m) => m.role === 'assistant' && m.status === 'done')
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !isOpen || !isMobileSheet || !window.visualViewport) {
+      setVisualViewportHeight(null)
+      return
+    }
+    const vv = window.visualViewport
+    const syncVv = () => {
+      setVisualViewportHeight(Math.round(vv.height))
+    }
+    syncVv()
+    vv.addEventListener('resize', syncVv)
+    return () => {
+      vv.removeEventListener('resize', syncVv)
+    }
+  }, [isOpen, isMobileSheet])
+
+  const fabState = useMemo(
+    () =>
+      resolveMobileFabState({
+        coarseSelection,
+        scopeType,
+        filingPageNumber: filingContext?.pageNumber,
+        bgSummary,
+        runningCount: runningBadgeItems.length,
+        firstRunningElapsedSec: runningBadgeItems[0]?.elapsedSec || 0,
+      }),
+    [coarseSelection, scopeType, filingContext?.pageNumber, bgSummary, runningBadgeItems]
+  )
+
+  const handleStartNewSession = () => {
+    onSelectThread(null)
+    setQuery('')
+    setHitsCollapsed(false)
+    setOverviewExpanded(false)
+    setMobileHistoryOpen(false)
+    window.setTimeout(() => omniInputRef.current?.focus(), 60)
+  }
+
+  const handleMobileHandleTouchStart = (e: React.TouchEvent<HTMLButtonElement>) => {
+    handleTouchStartYRef.current = e.touches[0]?.clientY ?? null
+  }
+
+  const handleMobileHandleTouchEnd = (e: React.TouchEvent<HTMLButtonElement>) => {
+    const startY = handleTouchStartYRef.current
+    handleTouchStartYRef.current = null
+    const endY = e.changedTouches[0]?.clientY
+    if (startY === null || endY === undefined) return
+    const deltaY = endY - startY
+    if (deltaY < -36) {
+      onChangeModalMode('maximized')
+    } else if (deltaY > 44) {
+      if (isMax) {
+        onChangeModalMode('compact')
+      } else {
+        const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
+        onChangeModalMode(hasSession ? 'minimized' : 'closed')
+      }
+    }
+  }
 
   const renderResearchProgressCard = (
     meta: QAMessageMeta | undefined,
@@ -856,7 +978,13 @@ export function UnifiedDeskModal({
         <div
           data-wd-modal="true"
           className={`fixed inset-0 z-50 flex justify-center bg-black/40 backdrop-blur-[2px] ${
-            isMax ? 'items-stretch p-2 sm:p-3' : 'items-start p-3 pt-[6vh] sm:p-4 sm:pt-[7vh]'
+            isMobileSheet
+              ? isMax
+                ? 'items-stretch p-0'
+                : 'items-end p-0'
+              : isMax
+                ? 'items-stretch p-2 sm:p-3'
+                : 'items-start p-3 pt-[6vh] sm:p-4 sm:pt-[7vh]'
           }`}
           onPointerDown={(e) => {
             backdropPointerDownRef.current = e.target === e.currentTarget
@@ -870,100 +998,245 @@ export function UnifiedDeskModal({
           }}
         >
           <div
-            className={`flex w-full flex-col overflow-hidden rounded-2xl border shadow-2xl transition-all ${
-              isMax ? 'h-full max-w-none' : 'max-h-[84vh] max-w-3xl'
+            className={`flex w-full flex-col overflow-hidden transition-all ${
+              isMobileSheet
+                ? isMax
+                  ? 'rounded-none border-0 shadow-none h-[100dvh]'
+                  : 'wd-sheet-slide-up rounded-t-3xl border-t shadow-2xl h-[78dvh] max-h-[90dvh]'
+                : isMax
+                  ? 'h-full max-w-none rounded-2xl border shadow-2xl'
+                  : 'max-h-[84vh] max-w-3xl rounded-2xl border shadow-2xl'
             }`}
             style={{
               backgroundColor: 'var(--wd-surface)',
               borderColor: 'var(--wd-border)',
               color: 'var(--wd-ink)',
+              ...(isMobileSheet && isMax
+                ? {
+                    height: visualViewportHeight ? `${visualViewportHeight}px` : '100dvh',
+                    paddingTop: 'env(safe-area-inset-top, 0px)',
+                  }
+                : isMobileSheet && !isMax && visualViewportHeight
+                  ? {
+                      maxHeight: `${Math.max(320, Math.round(visualViewportHeight - 16))}px`,
+                      height: `${Math.min(Math.round(visualViewportHeight * 0.88), Math.round(visualViewportHeight - 16))}px`,
+                    }
+                  : {}),
             }}
           >
-            {/* Unified Omnibox Header */}
-            <div
-              className="flex items-center gap-2 border-b px-3.5 py-2.5"
-              style={{ borderColor: 'var(--wd-border)' }}
-            >
-              {composerMode === 'research' ? (
-                <Globe className="h-4 w-4 shrink-0 text-sky-500" />
-              ) : (
-                <Sparkles className="h-4 w-4 shrink-0 text-amber-500" />
-              )}
-              <input
-                ref={omniInputRef}
-                type="text"
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value)
-                  setHitsCollapsed(false)
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
-                    handleOmniSubmit()
-                  }
-                }}
-                placeholder={
-                  scopeType === 'wiki'
-                    ? `在「${wikiName}」用自然语言提问或检索…（打字直跳 · 回车先快整合）`
-                    : scopeType === 'filing'
-                      ? `围绕当前财报${filingContext?.pageNumber ? ` p.${filingContext.pageNumber}` : ''}提问或查全库…`
-                      : `围绕当前稿件提问或查「${wikiName}」…`
-                }
-                className="min-w-0 flex-1 bg-transparent text-sm outline-none"
-              />
-              {searchLoading && <Loader2 className="h-4 w-4 shrink-0 animate-spin opacity-60" />}
-
-              {activeThread && messages.some((m) => m.role === 'assistant' && m.status === 'done') && (
-                <button
-                  type="button"
-                  onClick={() => onOpenWritebackThread(activeThread)}
-                  title="将整场研究会话整理沉淀到 Wiki"
-                  className="hidden sm:inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-semibold hover:bg-black/5"
-                  style={{
-                    borderColor: 'var(--wd-accent)',
-                    backgroundColor: 'var(--wd-accent-soft)',
-                    color: 'var(--wd-accent)',
-                  }}
-                >
-                  <FilePlus2 className="h-3.5 w-3.5" />
-                  整理入库
-                </button>
-              )}
-
+            {/* Mobile Sheet Drag / Expand Handle */}
+            {isMobileSheet && (
               <button
                 type="button"
                 onClick={() => onChangeModalMode(isMax ? 'compact' : 'maximized')}
-                title={isMax ? '还原小窗 (⌘⇧F)' : '最大化深聊 (⌘⇧F)'}
-                className="rounded-lg border p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
+                onTouchStart={handleMobileHandleTouchStart}
+                onTouchEnd={handleMobileHandleTouchEnd}
+                aria-label={isMax ? '还原为底部半屏' : '展开为全屏'}
+                className="flex w-full shrink-0 items-center justify-center py-2 touch-none"
+              >
+                <span className="h-1 w-10 rounded-full bg-current opacity-25" />
+              </button>
+            )}
+
+            {/* Unified Omnibox Header (or WeChat single-input thread header on mobile) */}
+            {modalLayout.collapseTopOmnibox ? (
+              <div
+                className="flex items-center gap-1.5 border-b px-3 pb-2.5 pt-1"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
-                {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
-                  onChangeModalMode(hasSession ? 'minimized' : 'closed')
-                }}
-                title="收起到后台保活（不断流 · Esc）"
-                className="rounded-lg border p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
+                <button
+                  type="button"
+                  onClick={() => setMobileHistoryOpen((v) => !v)}
+                  aria-label="打开历史会话"
+                  className="relative inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium hover:bg-black/5"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  <History className="h-3.5 w-3.5" />
+                  <span className="font-mono text-[10px]">{threads.length}</span>
+                  {runningBadgeItems.length > 0 && (
+                    <span className="h-1.5 w-1.5 rounded-full animate-pulse bg-amber-500" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMobileHistoryOpen(true)}
+                  className="min-w-0 flex-1 truncate px-1 text-left text-sm font-semibold"
+                >
+                  {activeThread?.title || currentLive?.question || '研究中…'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleStartNewSession}
+                  aria-label="新研究提问或检索"
+                  title="新研究提问 / 检索"
+                  className="shrink-0 rounded-lg border p-1.5 opacity-80 hover:bg-black/5"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+
+                {canWritebackThread && activeThread && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenWritebackThread(activeThread)}
+                    title="将整场研究会话整理沉淀到 Wiki"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold"
+                    style={{
+                      borderColor: 'var(--wd-accent)',
+                      backgroundColor: 'var(--wd-accent-soft)',
+                      color: 'var(--wd-accent)',
+                    }}
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5" />
+                    <span>入库</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onChangeModalMode(isMax ? 'compact' : 'maximized')}
+                  aria-label={isMax ? '还原小窗' : '全屏深聊'}
+                  className="shrink-0 rounded-lg border p-1.5 opacity-75 hover:bg-black/5"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
+                    onChangeModalMode(hasSession ? 'minimized' : 'closed')
+                  }}
+                  aria-label="收起到后台保活"
+                  className="shrink-0 rounded-lg border p-1.5 opacity-75 hover:bg-black/5"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : (
+              <div
+                className="flex items-center gap-2 border-b px-3.5 py-2.5"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
-                <Minus className="h-3.5 w-3.5" />
-              </button>
-            </div>
+                {isMobileSheet && threads.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileHistoryOpen((v) => !v)}
+                    aria-label="打开历史会话"
+                    className="relative inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium hover:bg-black/5"
+                    style={{ borderColor: 'var(--wd-border)' }}
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    <span className="font-mono text-[10px]">{threads.length}</span>
+                    {runningBadgeItems.length > 0 && (
+                      <span className="h-1.5 w-1.5 rounded-full animate-pulse bg-amber-500" />
+                    )}
+                  </button>
+                )}
+
+                {composerMode === 'research' ? (
+                  <Globe className="h-4 w-4 shrink-0 text-sky-500" />
+                ) : (
+                  <Sparkles className="h-4 w-4 shrink-0 text-amber-500" />
+                )}
+                <input
+                  ref={omniInputRef}
+                  type="text"
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value)
+                    setHitsCollapsed(false)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      handleOmniSubmit()
+                    }
+                  }}
+                  placeholder={
+                    scopeType === 'wiki'
+                      ? modalLayout.showKeyboardHints
+                        ? `在「${wikiName}」用自然语言提问或检索…（打字直跳 · 回车先快整合）`
+                        : `在「${wikiName}」提问或检索…`
+                      : scopeType === 'filing'
+                        ? `围绕当前财报${filingContext?.pageNumber ? ` p.${filingContext.pageNumber}` : ''}提问或查全库…`
+                        : `围绕当前稿件提问或查「${wikiName}」…`
+                  }
+                  className="min-w-0 flex-1 bg-transparent text-[16px] md:text-sm outline-none"
+                />
+                {searchLoading && <Loader2 className="h-4 w-4 shrink-0 animate-spin opacity-60" />}
+
+                {query.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleOmniSubmit}
+                    className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
+                    style={{ backgroundColor: composerMode === 'research' ? '#0284c7' : 'var(--wd-accent)' }}
+                  >
+                    {composerMode === 'research' ? '深挖' : '整合'}
+                  </button>
+                )}
+
+                {canWritebackThread && activeThread && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenWritebackThread(activeThread)}
+                    title="将整场研究会话整理沉淀到 Wiki"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-xs font-semibold hover:bg-black/5"
+                    style={{
+                      borderColor: 'var(--wd-accent)',
+                      backgroundColor: 'var(--wd-accent-soft)',
+                      color: 'var(--wd-accent)',
+                    }}
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">整理入库</span>
+                    <span className="sm:hidden">入库</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onChangeModalMode(isMax ? 'compact' : 'maximized')}
+                  title={isMax ? '还原小窗 (⌘⇧F)' : '最大化深聊 (⌘⇧F)'}
+                  className="shrink-0 rounded-lg border p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
+                    onChangeModalMode(hasSession ? 'minimized' : 'closed')
+                  }}
+                  title="收起到后台保活（不断流 · Esc）"
+                  className="shrink-0 rounded-lg border p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
 
             {/* Mode + Context Subbar */}
             <div
-              className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px]"
+              className={
+                isMobileSheet
+                  ? 'wd-no-scrollbar flex items-center gap-1.5 overflow-x-auto whitespace-nowrap border-b px-3 py-2 text-[11px]'
+                  : 'flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px]'
+              }
               style={{
                 backgroundColor: 'var(--wd-surface-soft)',
                 borderColor: 'var(--wd-border)',
                 color: 'var(--wd-muted)',
               }}
             >
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className={isMobileSheet ? 'flex shrink-0 items-center gap-1.5' : 'flex flex-wrap items-center gap-1.5'}>
                 {(['overview', 'qa', 'research'] as const).map((m) => {
                   const active = composerMode === m
                   return (
@@ -971,7 +1244,7 @@ export function UnifiedDeskModal({
                       key={m}
                       type="button"
                       onClick={() => setComposerMode(m)}
-                      className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium transition-colors"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium transition-colors"
                       style={
                         active
                           ? m === 'research'
@@ -1000,7 +1273,7 @@ export function UnifiedDeskModal({
                   type="button"
                   onClick={onOpenRoutingSettings}
                   title="点击切换场景模型路由"
-                  className="ml-1 truncate max-w-[160px] rounded px-1.5 py-0.5 opacity-75 hover:underline"
+                  className="ml-1 shrink-0 truncate max-w-[160px] rounded px-1.5 py-0.5 opacity-75 hover:underline"
                 >
                   {composerMode === 'overview'
                     ? overviewRouteLabel
@@ -1010,12 +1283,12 @@ export function UnifiedDeskModal({
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1.5">
                 {currentPagePath && (
                   <button
                     type="button"
                     onClick={() => setIncludeCurrentPage((v) => !v)}
-                    className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 font-medium"
                     style={
                       includeCurrentPage
                         ? {
@@ -1041,11 +1314,11 @@ export function UnifiedDeskModal({
               </div>
             </div>
 
-            {/* Body Split (History Sidebar shown in Maximized Mode) */}
-            <div className="flex min-h-0 flex-1 overflow-hidden">
-              {isMax && (
+            {/* Body Split (Desktop History Sidebar in Maximized Mode / Mobile Overlay History Drawer) */}
+            <div className="relative flex min-h-0 flex-1 overflow-hidden">
+              {modalLayout.showDesktopHistorySidebar && (
                 <aside
-                  className="hidden w-[220px] shrink-0 flex-col border-r p-2.5 md:flex overflow-y-auto space-y-2"
+                  className="flex w-[220px] shrink-0 flex-col border-r p-2.5 overflow-y-auto space-y-2"
                   style={{
                     backgroundColor: 'var(--wd-surface-soft)',
                     borderColor: 'var(--wd-border)',
@@ -1053,13 +1326,7 @@ export function UnifiedDeskModal({
                 >
                   <button
                     type="button"
-                    onClick={() => {
-                      onSelectThread(null)
-                      setQuery('')
-                      setHitsCollapsed(false)
-                      setOverviewExpanded(false)
-                      omniInputRef.current?.focus()
-                    }}
+                    onClick={handleStartNewSession}
                     className="flex w-full items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-white"
                     style={{ backgroundColor: 'var(--wd-accent)' }}
                   >
@@ -1115,9 +1382,107 @@ export function UnifiedDeskModal({
                 </aside>
               )}
 
+              {isMobileSheet && mobileHistoryOpen && (
+                <div className="absolute inset-0 z-20 flex">
+                  <div
+                    className="flex h-full w-[84%] max-w-[300px] flex-col border-r p-3 shadow-2xl space-y-2.5"
+                    style={{
+                      backgroundColor: 'var(--wd-surface)',
+                      borderColor: 'var(--wd-border)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold">历史研究（{threads.length}）</span>
+                      <button
+                        type="button"
+                        onClick={() => setMobileHistoryOpen(false)}
+                        aria-label="关闭历史会话"
+                        className="rounded-lg p-1.5 opacity-70 hover:bg-black/5"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleStartNewSession}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-white"
+                      style={{ backgroundColor: 'var(--wd-accent)' }}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      新研究提问 / 检索
+                    </button>
+                    <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
+                      {threads.map((t) => {
+                        const active = activeThread?.id === t.id
+                        const running = runningBadgeItems.some((r) => r.threadId === t.id)
+                        const doneUnread = unreadDone.some((d) => d.threadId === t.id)
+                        return (
+                          <div
+                            key={t.id}
+                            className="flex items-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs"
+                            style={
+                              active
+                                ? {
+                                    backgroundColor: 'var(--wd-accent-soft)',
+                                    borderColor: 'var(--wd-accent)',
+                                    color: 'var(--wd-accent)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--wd-surface-soft)',
+                                    borderColor: 'var(--wd-border)',
+                                  }
+                            }
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelectThread(t.id)
+                                setMobileHistoryOpen(false)
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                            >
+                              {running ? (
+                                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500" />
+                              ) : doneUnread ? (
+                                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                              ) : null}
+                              <span className="truncate font-medium">{t.title}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteThread(t.id)}
+                              aria-label="删除会话"
+                              className="shrink-0 rounded-lg p-1.5 opacity-60 hover:bg-black/5 hover:text-rose-500 hover:opacity-100"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )
+                      })}
+                      {threads.length === 0 && (
+                        <div className="py-6 text-center text-xs opacity-55">暂无历史会话</div>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="关闭历史抽屉遮罩"
+                    onClick={() => setMobileHistoryOpen(false)}
+                    className="flex-1 bg-black/30"
+                  />
+                </div>
+              )}
+
               {/* Right Main Single-Flow Stream */}
               <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-                <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5">
+                <div
+                  className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5"
+                  style={
+                    isMobileSheet && !(activeThread || currentLive || pendingQuote || isMax)
+                      ? { paddingBottom: 'max(24px, calc(env(safe-area-inset-bottom, 12px) + 12px))' }
+                      : undefined
+                  }
+                >
                   {webRouteError && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50/90 px-3 py-2 text-xs text-amber-800">
                       <span>{webRouteError}</span>
@@ -1151,9 +1516,11 @@ export function UnifiedDeskModal({
                             <span className="truncate font-semibold" style={{ color: 'var(--wd-accent)' }}>
                               ✦ {threads[0].title}
                             </span>
-                            <kbd className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px]">
-                              ⌘J
-                            </kbd>
+                            {modalLayout.showKeyboardHints && (
+                              <kbd className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px]">
+                                ⌘J
+                              </kbd>
+                            )}
                           </button>
                         </div>
                       )}
@@ -1237,15 +1604,19 @@ export function UnifiedDeskModal({
                     >
                       <div>
                         <div className="text-xs font-bold" style={{ color: 'var(--wd-accent)' }}>
-                          ✦ 按 Enter 触发快模型整合：「{query.trim()}」
+                          ✦ {modalLayout.showKeyboardHints ? '按 Enter 触发快模型整合' : '点此触发快模型整合'}：「{query.trim()}」
                         </div>
                         <div className="text-[11px] opacity-70">
-                          打字时仅跑本地极速检索，点击下方命中可零延迟直跳；回车即在上方整合并诊断缺口
+                          {modalLayout.showKeyboardHints
+                            ? '打字时仅跑本地极速检索，点击下方命中可零延迟直跳；回车即在上方整合并诊断缺口'
+                            : '打字时仅跑本地极速检索，点下方命中直跳；点此即可整合并诊断缺口'}
                         </div>
                       </div>
-                      <kbd className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px]">
-                        Enter
-                      </kbd>
+                      {modalLayout.showKeyboardHints && (
+                        <kbd className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px]">
+                          Enter
+                        </kbd>
+                      )}
                     </button>
                   )}
 
@@ -1696,6 +2067,7 @@ export function UnifiedDeskModal({
                     style={{
                       backgroundColor: 'var(--wd-surface-soft)',
                       borderColor: 'var(--wd-border)',
+                      paddingBottom: isMobileSheet ? 'max(10px, env(safe-area-inset-bottom, 10px))' : undefined,
                     }}
                   >
                     {pendingQuote && (
@@ -1726,10 +2098,14 @@ export function UnifiedDeskModal({
                         }}
                         placeholder={
                           composerMode === 'research'
-                            ? '继续外网深挖追问（异步执行，可按 Esc 回正文阅读）…'
-                            : '顺着结论继续追问…（Enter 发送 · Esc 收起保活）'
+                            ? modalLayout.showKeyboardHints
+                              ? '继续外网深挖追问（异步执行，可按 Esc 回正文阅读）…'
+                              : '继续外网深挖追问（后台执行，可先回正文阅读）…'
+                            : modalLayout.showKeyboardHints
+                              ? '顺着结论继续追问…（Enter 发送 · Esc 收起保活）'
+                              : '顺着结论继续追问…'
                         }
-                        className="flex-1 resize-none bg-transparent text-xs outline-none leading-relaxed"
+                        className="flex-1 resize-none bg-transparent text-[16px] md:text-xs outline-none leading-relaxed"
                       />
                       <button
                         type="button"
@@ -1750,8 +2126,8 @@ export function UnifiedDeskModal({
       )}
 
       {/* Docked WeChat-style Background Pill (Desktop) */}
-      {!isOpen && bgSummary.visible && (
-        <div className="fixed right-5 bottom-5 z-40 hidden lg:flex flex-col items-end gap-2">
+      {!modalLayout.useTouchFab && !isOpen && bgSummary.visible && (
+        <div className="fixed right-5 bottom-5 z-40 flex flex-col items-end gap-2">
           {multiListOpen && runningBadgeItems.length > 1 && (
             <div
               className="w-64 rounded-xl border p-2 shadow-xl space-y-1 text-xs"
@@ -1818,45 +2194,78 @@ export function UnifiedDeskModal({
       )}
 
       {/* Mobile / Touch Unified Floating Action Button */}
-      {isCoarseOrNarrow && (!isOpen || Boolean(coarseSelection)) && (
-        <button
-          type="button"
-          onClick={() => {
-            if (coarseSelection) {
-              onAskSelectionFromFab()
-            } else if (bgSummary.visible && bgSummary.targetThreadId) {
-              onSelectThread(bgSummary.targetThreadId)
-              onChangeModalMode('compact')
-            } else {
-              onChangeModalMode('compact')
-            }
-          }}
-          className="fixed right-4 bottom-5 z-30 flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold text-white shadow-xl transition-transform active:scale-95 lg:hidden"
-          style={{
-            backgroundColor: coarseSelection
-              ? '#D97706'
-              : bgSummary.level === 'done'
-                ? '#059669'
-                : 'var(--wd-accent)',
-          }}
+      {modalLayout.useTouchFab && (!isOpen || Boolean(coarseSelection)) && (
+        <div
+          className="fixed right-4 z-30 flex flex-col items-end gap-2"
+          style={{ bottom: 'max(18px, calc(env(safe-area-inset-bottom, 0px) + 14px))' }}
         >
-          {bgSummary.level === 'running' && !coarseSelection ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Sparkles className="h-4 w-4" />
+          {multiListOpen && fabState.hasMultiTasks && runningBadgeItems.length > 1 && (
+            <div
+              className="w-64 max-w-[calc(100vw-32px)] rounded-xl border p-2 shadow-xl space-y-1 text-xs"
+              style={{
+                backgroundColor: 'var(--wd-surface)',
+                borderColor: 'var(--wd-border)',
+              }}
+            >
+              {runningBadgeItems.map((item) => (
+                <button
+                  key={item.messageId}
+                  type="button"
+                  onClick={() => {
+                    onSelectThread(item.threadId)
+                    setMultiListOpen(false)
+                    onChangeModalMode('compact')
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left hover:bg-black/5"
+                >
+                  <span className="truncate">{item.title}</span>
+                  <span className="shrink-0 font-mono text-[10px] opacity-65">
+                    {item.stage === 'queued' ? '排队' : `${item.elapsedSec}s`}
+                  </span>
+                </button>
+              ))}
+            </div>
           )}
-          <span>
-            {coarseSelection
-              ? `引用选中提问 (${coarseSelection.length}字${
-                  scopeType === 'filing' && filingContext?.pageNumber ? ` · p.${filingContext.pageNumber}` : ''
-                })`
-              : bgSummary.level === 'running'
-                ? `运行中 · ${runningBadgeItems[0]?.elapsedSec || 0}s`
-                : bgSummary.level === 'done'
-                  ? '研究已完成 · 查看'
-                  : '问库 / 检索'}
-          </span>
-        </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (coarseSelection) {
+                setMultiListOpen(false)
+                onAskSelectionFromFab()
+              } else if (fabState.hasMultiTasks) {
+                setMultiListOpen((v) => !v)
+              } else if (bgSummary.visible && bgSummary.targetThreadId) {
+                onSelectThread(bgSummary.targetThreadId)
+                onChangeModalMode('compact')
+              } else {
+                onChangeModalMode('compact')
+              }
+            }}
+            className="flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold text-white shadow-xl transition-transform active:scale-95"
+            style={{
+              backgroundColor:
+                fabState.tone === 'selection'
+                  ? '#D97706'
+                  : fabState.tone === 'done'
+                    ? '#059669'
+                    : 'var(--wd-accent)',
+            }}
+          >
+            {fabState.showSpinner ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : fabState.showDot ? (
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  fabState.tone === 'done' ? 'bg-emerald-200' : 'bg-sky-200'
+                }`}
+              />
+            ) : (
+              <Sparkles className="h-4 w-4" />
+            )}
+            <span>{fabState.label}</span>
+          </button>
+        </div>
       )}
     </>
   )

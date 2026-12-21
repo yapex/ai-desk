@@ -280,6 +280,8 @@ export function PageView({
           <button
             type="button"
             onClick={onToggleAi}
+            aria-label="问库 / 检索"
+            title="问库 / 检索"
             className="flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition-colors"
             style={
               aiOpen
@@ -296,7 +298,7 @@ export function PageView({
             ) : (
               <Sparkles className="h-3.5 w-3.5" />
             )}
-            <span>问库 / 检索</span>
+            <span className="hidden sm:inline">问库 / 检索</span>
             <kbd className="hidden sm:inline rounded bg-black/10 px-1 py-0.5 font-mono text-[10px]">
               ⌘K
             </kbd>

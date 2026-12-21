@@ -1,5 +1,6 @@
 import type { QAMessageMeta } from '../types'
 
+export const MOBILE_SHEET_MAX_WIDTH = 768
 export const DESKTOP_SIDEBAR_MIN_WIDTH = 1024
 export const DESKTOP_AI_AUTO_OPEN_MIN_WIDTH = 1280
 export const SLOW_RESEARCH_WARN_SEC = 150
@@ -41,6 +42,29 @@ export interface AiDeskPresentation {
   drawerMode: 'hidden' | 'modal'
   showMobileFab: boolean
   swipeClosesAiDrawer: boolean
+}
+
+export interface UnifiedModalLayoutInput {
+  viewportWidth: number
+  isCoarsePointer: boolean
+  modalMode: 'closed' | 'minimized' | 'compact' | 'maximized'
+  hasActiveThread: boolean
+}
+
+export interface UnifiedModalLayout {
+  isMobileSheet: boolean
+  useTouchFab: boolean
+  showKeyboardHints: boolean
+  collapseTopOmnibox: boolean
+  showDesktopHistorySidebar: boolean
+}
+
+export interface MobileFabState {
+  tone: 'selection' | 'running' | 'done' | 'minimized' | 'default'
+  label: string
+  showSpinner: boolean
+  showDot: boolean
+  hasMultiTasks: boolean
 }
 
 export interface ResearchStatusLabel {
@@ -141,14 +165,98 @@ export function resolveAiDeskPresentation(input: {
   aiOpen: boolean
   viewportWidth: number
   coarseSelection: string
+  isCoarsePointer?: boolean
 }): AiDeskPresentation {
-  const isDesktop = input.viewportWidth >= DESKTOP_SIDEBAR_MIN_WIDTH
+  const isTouchOrNarrow =
+    input.viewportWidth < DESKTOP_SIDEBAR_MIN_WIDTH || Boolean(input.isCoarsePointer)
   const renderDrawer = input.available && input.aiOpen
   return {
     renderDrawer,
     drawerMode: renderDrawer ? 'modal' : 'hidden',
-    showMobileFab: input.available && !isDesktop && (!input.aiOpen || Boolean(input.coarseSelection)),
-    swipeClosesAiDrawer: input.available && input.aiOpen && !isDesktop,
+    showMobileFab: input.available && isTouchOrNarrow && (!input.aiOpen || Boolean(input.coarseSelection)),
+    swipeClosesAiDrawer: input.available && input.aiOpen && isTouchOrNarrow,
+  }
+}
+
+export function resolveUnifiedModalLayout(input: UnifiedModalLayoutInput): UnifiedModalLayout {
+  const isMobileSheet = input.viewportWidth < MOBILE_SHEET_MAX_WIDTH
+  const useTouchFab = input.viewportWidth < DESKTOP_SIDEBAR_MIN_WIDTH || input.isCoarsePointer
+  const showKeyboardHints = !input.isCoarsePointer && input.viewportWidth >= DESKTOP_SIDEBAR_MIN_WIDTH
+  const collapseTopOmnibox = isMobileSheet && input.hasActiveThread
+  const showDesktopHistorySidebar = !isMobileSheet && input.modalMode === 'maximized'
+  return {
+    isMobileSheet,
+    useTouchFab,
+    showKeyboardHints,
+    collapseTopOmnibox,
+    showDesktopHistorySidebar,
+  }
+}
+
+export function resolveMobileFabState(input: {
+  coarseSelection: string
+  scopeType: 'wiki' | 'inbox' | 'filing'
+  filingPageNumber?: number
+  bgSummary: ActiveBackgroundSummary
+  runningCount: number
+  firstRunningElapsedSec?: number
+}): MobileFabState {
+  if (input.coarseSelection) {
+    return {
+      tone: 'selection',
+      label: formatCoarseSelectionFabLabel(
+        input.coarseSelection,
+        input.scopeType,
+        input.filingPageNumber || 0
+      ),
+      showSpinner: false,
+      showDot: false,
+      hasMultiTasks: false,
+    }
+  }
+  if (input.runningCount > 1) {
+    return {
+      tone: 'running',
+      label: `${input.runningCount} 个研究运行中`,
+      showSpinner: true,
+      showDot: false,
+      hasMultiTasks: true,
+    }
+  }
+  if (input.runningCount === 1 || input.bgSummary.level === 'running') {
+    const sec = Math.max(0, Math.round(input.firstRunningElapsedSec || 0))
+    return {
+      tone: 'running',
+      label: `运行中 · ${sec}s`,
+      showSpinner: true,
+      showDot: false,
+      hasMultiTasks: false,
+    }
+  }
+  if (input.bgSummary.level === 'done') {
+    return {
+      tone: 'done',
+      label: '研究已完成 · 查看',
+      showSpinner: false,
+      showDot: true,
+      hasMultiTasks: false,
+    }
+  }
+  if (input.bgSummary.visible && input.bgSummary.level === 'idle') {
+    return {
+      tone: 'minimized',
+      label: '继续研究',
+      showSpinner: false,
+      showDot: true,
+      hasMultiTasks: false,
+    }
+  }
+  return {
+    tone: 'default',
+    label: '问库 / 检索',
+    showSpinner: false,
+    showDot: false,
+    hasMultiTasks: false,
   }
 }
 

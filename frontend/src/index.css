@@ -290,3 +290,33 @@ body,
 .pdf-text-layer ::selection {
   background: rgba(245, 158, 11, 0.34);
 }
+
+/* Mobile sheet & horizontal pill strip utilities */
+.wd-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.wd-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes wdSheetUp {
+  from {
+    transform: translateY(18px);
+    opacity: 0.92;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.wd-sheet-slide-up {
+  animation: wdSheetUp 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wd-sheet-slide-up {
+    animation: none;
+  }
+}

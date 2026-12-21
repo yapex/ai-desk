@@ -875,6 +875,10 @@ export default function App() {
         aiOpen,
         viewportWidth: window.innerWidth,
         coarseSelection,
+        isCoarsePointer:
+          typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches,
       })
       if (aiPresentation.swipeClosesAiDrawer) {
         return { label: '返回正文', run: () => setModalMode('minimized') }

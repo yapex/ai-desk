@@ -7,6 +7,8 @@ import {
   resolveActiveBackgroundSummary,
   resolveAiDeskContext,
   resolveAiDeskPresentation,
+  resolveMobileFabState,
+  resolveUnifiedModalLayout,
 } from '../src/utils/aiDeskLayout.ts'
 import { sanitizeTaskRoutes } from '../src/utils/settingsProfiles.ts'
 import type { DraftProfile } from '../src/utils/settingsProfiles.ts'
@@ -306,4 +308,192 @@ test('sanitizeTaskRoutes preserves valid 5-slot routes and clears unknown ids', 
       annotate: 'builtin-magpie-flash',
     }
   )
+})
+
+test('resolveUnifiedModalLayout differentiates phone, iPad landscape, and desktop', () => {
+  assert.deepEqual(
+    resolveUnifiedModalLayout({
+      viewportWidth: 390,
+      isCoarsePointer: true,
+      modalMode: 'compact',
+      hasActiveThread: false,
+    }),
+    {
+      isMobileSheet: true,
+      useTouchFab: true,
+      showKeyboardHints: false,
+      collapseTopOmnibox: false,
+      showDesktopHistorySidebar: false,
+    }
+  )
+
+  assert.equal(
+    resolveUnifiedModalLayout({
+      viewportWidth: 390,
+      isCoarsePointer: true,
+      modalMode: 'compact',
+      hasActiveThread: true,
+    }).collapseTopOmnibox,
+    true
+  )
+
+  const phoneMax = resolveUnifiedModalLayout({
+    viewportWidth: 390,
+    isCoarsePointer: true,
+    modalMode: 'maximized',
+    hasActiveThread: true,
+  })
+  assert.equal(phoneMax.isMobileSheet, true)
+  assert.equal(phoneMax.showDesktopHistorySidebar, false)
+
+  assert.deepEqual(
+    resolveUnifiedModalLayout({
+      viewportWidth: 1133,
+      isCoarsePointer: true,
+      modalMode: 'maximized',
+      hasActiveThread: true,
+    }),
+    {
+      isMobileSheet: false,
+      useTouchFab: true,
+      showKeyboardHints: false,
+      collapseTopOmnibox: false,
+      showDesktopHistorySidebar: true,
+    }
+  )
+
+  assert.deepEqual(
+    resolveUnifiedModalLayout({
+      viewportWidth: 1440,
+      isCoarsePointer: false,
+      modalMode: 'maximized',
+      hasActiveThread: true,
+    }),
+    {
+      isMobileSheet: false,
+      useTouchFab: false,
+      showKeyboardHints: true,
+      collapseTopOmnibox: false,
+      showDesktopHistorySidebar: true,
+    }
+  )
+})
+
+test('resolveAiDeskPresentation treats coarse pointer landscape iPad as touch', () => {
+  assert.equal(
+    resolveAiDeskPresentation({
+      available: true,
+      aiOpen: false,
+      viewportWidth: 1133,
+      coarseSelection: '',
+      isCoarsePointer: true,
+    }).showMobileFab,
+    true
+  )
+  assert.equal(
+    resolveAiDeskPresentation({
+      available: true,
+      aiOpen: true,
+      viewportWidth: 1133,
+      coarseSelection: '',
+      isCoarsePointer: true,
+    }).swipeClosesAiDrawer,
+    true
+  )
+})
+
+test('resolveMobileFabState prioritizes selection, running, done, minimized, and default', () => {
+  const idleSummary = {
+    visible: false,
+    level: 'idle' as const,
+    label: '',
+    targetThreadId: null,
+    count: 0,
+  }
+  const runningSummary = {
+    visible: true,
+    level: 'running' as const,
+    label: '巴菲特苹果 · 42s',
+    targetThreadId: 't1',
+    count: 1,
+  }
+  const doneSummary = {
+    visible: true,
+    level: 'done' as const,
+    label: '苹果查证 · 已完成，点此查看',
+    targetThreadId: 't2',
+    count: 1,
+  }
+  const minimizedSummary = {
+    visible: true,
+    level: 'idle' as const,
+    label: '继续对话：腾讯资本开支',
+    targetThreadId: 't3',
+    count: 0,
+  }
+
+  const sel = resolveMobileFabState({
+    coarseSelection: '苹果回购',
+    scopeType: 'filing',
+    filingPageNumber: 12,
+    bgSummary: runningSummary,
+    runningCount: 2,
+    firstRunningElapsedSec: 42,
+  })
+  assert.equal(sel.tone, 'selection')
+  assert.match(sel.label, /4字/)
+  assert.match(sel.label, /p\.12/)
+  assert.equal(sel.hasMultiTasks, false)
+
+  const singleRun = resolveMobileFabState({
+    coarseSelection: '',
+    scopeType: 'wiki',
+    bgSummary: runningSummary,
+    runningCount: 1,
+    firstRunningElapsedSec: 42,
+  })
+  assert.equal(singleRun.tone, 'running')
+  assert.equal(singleRun.showSpinner, true)
+  assert.equal(singleRun.hasMultiTasks, false)
+  assert.match(singleRun.label, /运行中 · 42s/)
+
+  const multiRun = resolveMobileFabState({
+    coarseSelection: '',
+    scopeType: 'wiki',
+    bgSummary: runningSummary,
+    runningCount: 2,
+    firstRunningElapsedSec: 12,
+  })
+  assert.equal(multiRun.tone, 'running')
+  assert.equal(multiRun.hasMultiTasks, true)
+  assert.match(multiRun.label, /2 个研究运行中/)
+
+  const done = resolveMobileFabState({
+    coarseSelection: '',
+    scopeType: 'wiki',
+    bgSummary: doneSummary,
+    runningCount: 0,
+  })
+  assert.equal(done.tone, 'done')
+  assert.equal(done.showDot, true)
+  assert.match(done.label, /研究已完成/)
+
+  const minimized = resolveMobileFabState({
+    coarseSelection: '',
+    scopeType: 'wiki',
+    bgSummary: minimizedSummary,
+    runningCount: 0,
+  })
+  assert.equal(minimized.tone, 'minimized')
+  assert.equal(minimized.showDot, true)
+  assert.equal(minimized.label, '继续研究')
+
+  const def = resolveMobileFabState({
+    coarseSelection: '',
+    scopeType: 'wiki',
+    bgSummary: idleSummary,
+    runningCount: 0,
+  })
+  assert.equal(def.tone, 'default')
+  assert.equal(def.label, '问库 / 检索')
 })
