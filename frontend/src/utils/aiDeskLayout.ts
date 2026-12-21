@@ -505,3 +505,31 @@ export function formatIrDownloadStage(
     detail: `调用本机 data-pipeline 下载并转写 · 已用 ${sec}s`,
   }
 }
+
+export interface AutoGrowHeightInput {
+  scrollHeight: number
+  minHeight: number
+  maxHeight: number
+  isEmpty?: boolean
+}
+
+export interface AutoGrowHeightResult {
+  height: number
+  overflowY: 'hidden' | 'auto'
+}
+
+export function computeAutoGrowHeight(input: AutoGrowHeightInput): AutoGrowHeightResult {
+  const minH = Math.max(0, Math.round(input.minHeight))
+  const maxH = Math.max(minH, Math.round(input.maxHeight))
+  if (input.isEmpty) {
+    return { height: minH, overflowY: 'hidden' }
+  }
+  const raw = Number.isFinite(input.scrollHeight) ? Math.ceil(input.scrollHeight) : minH
+  if (raw <= minH) {
+    return { height: minH, overflowY: 'hidden' }
+  }
+  if (raw > maxH) {
+    return { height: maxH, overflowY: 'auto' }
+  }
+  return { height: raw, overflowY: 'hidden' }
+}

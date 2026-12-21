@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  computeAutoGrowHeight,
   formatCoarseSelectionFabLabel,
   formatIrDownloadStage,
   formatResearchStatusLabel,
@@ -707,4 +708,39 @@ test('formatIrDownloadStage returns clear headlines for IR async download stages
 
   const err = formatIrDownloadStage('error', 15)
   assert.match(err.headline, /失败/)
+})
+
+test('computeAutoGrowHeight grows within bounds, caps with scroll, and resets when empty', () => {
+  assert.deepEqual(
+    computeAutoGrowHeight({ scrollHeight: 88, minHeight: 26, maxHeight: 132, isEmpty: true }),
+    { height: 26, overflowY: 'hidden' }
+  )
+  assert.deepEqual(
+    computeAutoGrowHeight({ scrollHeight: 0, minHeight: 26, maxHeight: 132 }),
+    { height: 26, overflowY: 'hidden' }
+  )
+  assert.deepEqual(
+    computeAutoGrowHeight({ scrollHeight: -10, minHeight: 26, maxHeight: 132 }),
+    { height: 26, overflowY: 'hidden' }
+  )
+  assert.deepEqual(
+    computeAutoGrowHeight({ scrollHeight: 78, minHeight: 26, maxHeight: 132 }),
+    { height: 78, overflowY: 'hidden' }
+  )
+  assert.deepEqual(
+    computeAutoGrowHeight({ scrollHeight: 132, minHeight: 26, maxHeight: 132 }),
+    { height: 132, overflowY: 'hidden' }
+  )
+  assert.deepEqual(
+    computeAutoGrowHeight({ scrollHeight: 210, minHeight: 26, maxHeight: 132 }),
+    { height: 132, overflowY: 'auto' }
+  )
+  assert.deepEqual(
+    computeAutoGrowHeight({ scrollHeight: 50, minHeight: 44, maxHeight: 28 }),
+    { height: 44, overflowY: 'auto' }
+  )
+  assert.deepEqual(
+    computeAutoGrowHeight({ scrollHeight: 30, minHeight: 44, maxHeight: 28 }),
+    { height: 44, overflowY: 'hidden' }
+  )
 })

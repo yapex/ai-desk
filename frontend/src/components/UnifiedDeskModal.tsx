@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Bell,
@@ -43,6 +43,7 @@ import type {
   WritebackRun,
 } from '../types'
 import {
+  computeAutoGrowHeight,
   formatIrDownloadStage,
   formatResearchStatusLabel,
   resolveActiveBackgroundSummary,
@@ -130,6 +131,36 @@ function computeElapsedSec(meta: QAMessageMeta | undefined, nowMs: number, fallb
   const ts = Date.parse(iso)
   if (Number.isNaN(ts)) return typeof meta?.elapsed_sec === 'number' ? meta.elapsed_sec : 0
   return Math.max(0, Math.floor((nowMs - ts) / 1000))
+}
+
+function syncTextareaHeight(
+  el: HTMLTextAreaElement | null,
+  minHeight: number,
+  maxHeight: number
+): void {
+  if (!el) return
+  if (!el.value) {
+    const res = computeAutoGrowHeight({
+      scrollHeight: minHeight,
+      minHeight,
+      maxHeight,
+      isEmpty: true,
+    })
+    el.style.height = `${res.height}px`
+    el.style.overflowY = res.overflowY
+    return
+  }
+  // Reset to 0px so scrollHeight measures exact wrapped text + vertical padding
+  // without being inflated by rows attribute or prior inline height.
+  el.style.height = '0px'
+  const res = computeAutoGrowHeight({
+    scrollHeight: el.scrollHeight,
+    minHeight,
+    maxHeight,
+    isEmpty: false,
+  })
+  el.style.height = `${res.height}px`
+  el.style.overflowY = res.overflowY
 }
 
 export function UnifiedDeskModal({
@@ -244,7 +275,7 @@ export function UnifiedDeskModal({
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
   )
 
-  const omniInputRef = useRef<HTMLInputElement>(null)
+  const omniInputRef = useRef<HTMLTextAreaElement>(null)
   const followupRef = useRef<HTMLTextAreaElement>(null)
   const scrollBodyRef = useRef<HTMLDivElement>(null)
   const hitsSectionRef = useRef<HTMLElement>(null)
@@ -1100,6 +1131,45 @@ export function UnifiedDeskModal({
     }
   }, [isOpen, isMobileSheet])
 
+  const omniMinHeight = 28
+  const omniMaxHeight = isMobileSheet
+    ? Math.min(112, Math.max(76, Math.round((visualViewportHeight ?? 640) * 0.24)))
+    : 96
+  const followupMinHeight = isMax && !isMobileSheet ? 44 : 26
+  const followupMaxHeight = isMobileSheet
+    ? Math.min(144, Math.max(88, Math.round((visualViewportHeight ?? 640) * 0.3)))
+    : 168
+  const hasCurrentLive = Boolean(currentLive)
+  const hasPendingQuote = Boolean(pendingQuote)
+
+  useLayoutEffect(() => {
+    syncTextareaHeight(omniInputRef.current, omniMinHeight, omniMaxHeight)
+  }, [
+    query,
+    isOpen,
+    isMax,
+    viewportWidth,
+    visualViewportHeight,
+    modalLayout.collapseTopOmnibox,
+    omniMinHeight,
+    omniMaxHeight,
+  ])
+
+  useLayoutEffect(() => {
+    syncTextareaHeight(followupRef.current, followupMinHeight, followupMaxHeight)
+  }, [
+    followupInput,
+    isOpen,
+    isMax,
+    viewportWidth,
+    visualViewportHeight,
+    activeThread?.id,
+    hasCurrentLive,
+    hasPendingQuote,
+    followupMinHeight,
+    followupMaxHeight,
+  ])
+
   const fabState = useMemo(
     () =>
       resolveMobileFabState({
@@ -1319,7 +1389,7 @@ export function UnifiedDeskModal({
             {/* Unified Omnibox Header (or WeChat single-input thread header on mobile) */}
             {modalLayout.collapseTopOmnibox ? (
               <div
-                className="flex items-center gap-1.5 border-b px-3 pb-2.5 pt-1"
+                className="flex shrink-0 items-center gap-1.5 border-b px-3 pb-2.5 pt-1"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
                 <button
@@ -1402,7 +1472,7 @@ export function UnifiedDeskModal({
               </div>
             ) : (
               <div
-                className="flex items-center gap-2 border-b px-3.5 py-2.5"
+                className="flex shrink-0 items-start gap-2 border-b px-3.5 py-2.5"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
                 {isMobileSheet && threads.length > 0 && (
@@ -1422,20 +1492,25 @@ export function UnifiedDeskModal({
                 )}
 
                 {composerMode === 'research' ? (
-                  <Globe className="h-4 w-4 shrink-0 text-sky-500" />
+                  <Globe className="mt-1.5 h-4 w-4 shrink-0 text-sky-500" />
                 ) : (
-                  <Sparkles className="h-4 w-4 shrink-0 text-amber-500" />
+                  <Sparkles className="mt-1.5 h-4 w-4 shrink-0 text-amber-500" />
                 )}
-                <input
+                <textarea
                   ref={omniInputRef}
-                  type="text"
+                  rows={1}
+                  enterKeyHint="search"
                   value={query}
                   onChange={(e) => {
                     setQuery(e.target.value)
                     setHitsExpandedOverride(null)
+                    syncTextareaHeight(e.currentTarget, omniMinHeight, omniMaxHeight)
+                  }}
+                  onCompositionEnd={(e) => {
+                    syncTextareaHeight(e.currentTarget, omniMinHeight, omniMaxHeight)
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault()
                       handleOmniSubmit()
                     }
@@ -1449,9 +1524,9 @@ export function UnifiedDeskModal({
                         ? `围绕当前财报${filingContext?.pageNumber ? ` p.${filingContext.pageNumber}` : ''}提问或查全库…`
                         : `围绕当前稿件提问或查「${wikiName}」…`
                   }
-                  className="min-w-0 flex-1 bg-transparent text-[16px] md:text-sm outline-none"
+                  className="min-w-0 flex-1 resize-none overflow-hidden bg-transparent py-0.5 text-[16px] leading-6 md:text-sm md:leading-6 outline-none"
                 />
-                {searchLoading && <Loader2 className="h-4 w-4 shrink-0 animate-spin opacity-60" />}
+                {searchLoading && <Loader2 className="mt-1.5 h-4 w-4 shrink-0 animate-spin opacity-60" />}
 
                 {query.trim() && (
                   <button
@@ -1515,8 +1590,8 @@ export function UnifiedDeskModal({
             <div
               className={
                 isMobileSheet
-                  ? 'wd-no-scrollbar flex items-center gap-1.5 overflow-x-auto whitespace-nowrap border-b px-3 py-2 text-[11px]'
-                  : 'flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px]'
+                  ? 'wd-no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto whitespace-nowrap border-b px-3 py-2 text-[11px]'
+                  : 'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px]'
               }
               style={{
                 backgroundColor: 'var(--wd-surface-soft)',
@@ -1778,7 +1853,7 @@ export function UnifiedDeskModal({
               <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
                 <div
                   ref={scrollBodyRef}
-                  className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5"
+                  className="min-h-0 flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5"
                   style={
                     isMobileSheet && !(activeThread || currentLive || pendingQuote || isMax)
                       ? { paddingBottom: 'max(24px, calc(env(safe-area-inset-bottom, 12px) + 12px))' }
@@ -2647,7 +2722,7 @@ export function UnifiedDeskModal({
                 {/* Follow-up Composer Dock */}
                 {(activeThread || currentLive || pendingQuote || isMax) && (
                   <div
-                    className="border-t p-2.5 space-y-1.5"
+                    className="shrink-0 border-t p-2.5 space-y-1.5"
                     style={{
                       backgroundColor: 'var(--wd-surface-soft)',
                       borderColor: 'var(--wd-border)',
@@ -2671,9 +2746,16 @@ export function UnifiedDeskModal({
                     >
                       <textarea
                         ref={followupRef}
-                        rows={isMax ? 2 : 1}
+                        rows={isMax && !isMobileSheet ? 2 : 1}
+                        enterKeyHint="send"
                         value={followupInput}
-                        onChange={(e) => setFollowupInput(e.target.value)}
+                        onChange={(e) => {
+                          setFollowupInput(e.target.value)
+                          syncTextareaHeight(e.currentTarget, followupMinHeight, followupMaxHeight)
+                        }}
+                        onCompositionEnd={(e) => {
+                          syncTextareaHeight(e.currentTarget, followupMinHeight, followupMaxHeight)
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                             e.preventDefault()
@@ -2689,7 +2771,7 @@ export function UnifiedDeskModal({
                               ? '顺着结论继续追问…（Enter 发送 · Esc 收起保活）'
                               : '顺着结论继续追问…'
                         }
-                        className="flex-1 resize-none bg-transparent text-[16px] md:text-xs outline-none leading-relaxed"
+                        className="flex-1 resize-none overflow-hidden bg-transparent text-[16px] md:text-xs outline-none leading-relaxed"
                       />
                       <button
                         type="button"
