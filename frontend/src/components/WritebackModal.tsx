@@ -31,10 +31,13 @@ export interface WritebackInboxDocInfo {
   hasQANotes?: boolean
 }
 
-interface WritebackModalProps {
+export interface WritebackModalProps {
   open: boolean
   initialMode: 'create' | 'history'
   initialRunId?: string | null
+  defaultIntent?: WritebackIntent
+  isWholeThread?: boolean
+  threadMessageCount?: number
   wikis: WikiProfile[]
   activeWikiId: string
   tree: WikiTreeNode[]
@@ -94,6 +97,9 @@ export function WritebackModal({
   open,
   initialMode,
   initialRunId = null,
+  defaultIntent,
+  isWholeThread = false,
+  threadMessageCount = 0,
   wikis,
   activeWikiId,
   tree,
@@ -194,6 +200,11 @@ export function WritebackModal({
       setDraftWarnings([])
       setPreviewPath('')
     } else {
+      const nextIntent: WritebackIntent = defaultIntent || (isWholeThread ? 'new_topic' : 'raw')
+      setIntent(nextIntent)
+      if (nextIntent === 'new_topic') {
+        setPageType('research')
+      }
       const firstLine = (sourceContent || '').trim().split('\n')[0]?.replace(/^#+\s*/, '') || '问答沉淀'
       setTitle(firstLine.slice(0, 36))
       setSourcesInput(
@@ -207,7 +218,7 @@ export function WritebackModal({
       setPreviewPath('')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialMode, initialRunId, inboxDoc?.docId])
+  }, [open, initialMode, initialRunId, inboxDoc?.docId, isWholeThread, defaultIntent, threadId])
 
   useEffect(() => {
     if (open && tab === 'history') {
@@ -229,7 +240,7 @@ export function WritebackModal({
   }
 
   const handleGenerateDraft = async () => {
-    if (!targetWikiId || (!inboxDoc && !sourceContent.trim())) return
+    if (!targetWikiId || (!inboxDoc && !sourceContent.trim() && !(isWholeThread && threadId))) return
     setDrafting(true)
     setErrorMsg(null)
     try {
@@ -248,7 +259,8 @@ export function WritebackModal({
         : await api.draftWriteback({
             wiki_id: targetWikiId,
             intent,
-            content: sourceContent,
+            content: isWholeThread && threadId ? '' : sourceContent,
+            thread_id: isWholeThread && threadId ? threadId : undefined,
             page_path: currentPagePath,
             quote: sourceQuote,
             citations: sourceCitations as unknown as Record<string, unknown>[],
@@ -477,6 +489,21 @@ export function WritebackModal({
         {/* Body */}
         {tab === 'create' ? (
           <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+            {isWholeThread && threadId && (
+              <div
+                className="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+                style={{
+                  backgroundColor: 'var(--wd-accent-soft)',
+                  borderColor: 'var(--wd-accent)',
+                  color: 'var(--wd-accent)',
+                }}
+              >
+                <span>
+                  将整场研究会话（{threadMessageCount || '多'} 条消息与查证来源）提炼为合规专题笔记
+                </span>
+                <span className="text-[11px] opacity-80">推荐：新专题</span>
+              </div>
+            )}
             {/* Target Wiki + Intent */}
             <div className="grid gap-3 sm:grid-cols-2">
               <div>

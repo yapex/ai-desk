@@ -38,6 +38,7 @@ interface InboxViewProps {
   listError?: string | null
   prefs: ReaderPrefs
   aiOpen: boolean
+  bgTaskStatus?: 'idle' | 'running' | 'done'
   qaThreadCount: number
   onChangeStatusFilter: (status: 'all' | InboxReviewStatus) => void
   onRefreshList: (q?: string, status?: 'all' | InboxReviewStatus) => Promise<void>
@@ -86,6 +87,7 @@ export function InboxView({
   listError = null,
   prefs,
   aiOpen,
+  bgTaskStatus = 'idle',
   qaThreadCount,
   onChangeStatusFilter,
   onRefreshList,
@@ -451,15 +453,26 @@ export function InboxView({
               <button
                 type="button"
                 onClick={onToggleAi}
-                className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors"
+                className="flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition-colors"
                 style={
                   aiOpen
-                    ? { backgroundColor: 'var(--wd-accent)', color: '#fff' }
-                    : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
+                    ? { backgroundColor: 'var(--wd-accent)', borderColor: 'var(--wd-accent)', color: '#fff' }
+                    : { backgroundColor: 'var(--wd-accent-soft)', borderColor: 'var(--wd-accent)', color: 'var(--wd-accent)' }
                 }
               >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>AI 案头</span>
+                {bgTaskStatus !== 'idle' && !aiOpen ? (
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      bgTaskStatus === 'done' ? 'bg-emerald-500' : 'animate-pulse bg-amber-500'
+                    }`}
+                  />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                <span>问库 / 检索</span>
+                <kbd className="hidden sm:inline rounded bg-black/10 px-1 py-0.5 font-mono text-[10px]">
+                  ⌘K
+                </kbd>
               </button>
             </>
           ) : (

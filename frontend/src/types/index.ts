@@ -1,5 +1,7 @@
 export type LLMProtocol = 't3' | 'gemini_dock' | 'openai_compatible' | 'anthropic' | 'gemini'
-export type LLMTaskSlot = 'qa' | 'writeback' | 'annotate'
+export type LLMTaskSlot = 'overview' | 'qa' | 'research' | 'writeback' | 'annotate'
+export type QAMode = 'overview' | 'qa' | 'research'
+export type UnifiedModalMode = 'closed' | 'minimized' | 'compact' | 'maximized'
 export type LLMReasoningEffort = '' | 'none' | 'low' | 'medium' | 'high'
 export type ReaderTheme = 'warm' | 'clean' | 'dark'
 
@@ -46,7 +48,9 @@ export interface LLMProfileInput {
 }
 
 export interface LLMTaskRoutes {
+  overview?: string | null
   qa: string | null
+  research?: string | null
   writeback: string | null
   annotate: string | null
 }
@@ -245,6 +249,24 @@ export interface QACitation {
   engine: string
 }
 
+export interface QAMessageMeta {
+  stage?: string
+  started_at?: string
+  finished_at?: string
+  protocol?: string
+  model?: string
+  allow_web?: boolean
+  has_gap?: boolean
+  gd_job_id?: string
+  gd_base_url?: string
+  queue_waiting?: number
+  active_slots?: number
+  total_slots?: number
+  elapsed_sec?: number
+  error?: string
+  [key: string]: unknown
+}
+
 export interface QAMessage {
   id: string
   thread_id: string
@@ -255,6 +277,22 @@ export interface QAMessage {
   citations: QACitation[]
   model_label: string
   status: string
+  mode?: QAMode
+  meta?: QAMessageMeta
+  created_at: string
+}
+
+export interface ActiveQATask {
+  message_id: string
+  thread_id: string
+  thread_title: string
+  scope_type: 'wiki' | 'inbox' | 'filing'
+  scope_id: string
+  page_path: string
+  mode: QAMode
+  status: string
+  model_label: string
+  meta: QAMessageMeta
   created_at: string
 }
 
@@ -267,6 +305,7 @@ export interface QAThread {
   backend_id: string
   t3_thread_id: string | null
   t3_thread_link: string | null
+  gd_conv_id?: string | null
   created_at: string
   updated_at: string
   message_count?: number

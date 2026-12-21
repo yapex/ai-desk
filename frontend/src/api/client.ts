@@ -1,4 +1,5 @@
 import type {
+  ActiveQATask,
   AppConfig,
   FilingAnnotation,
   FilingAnnotationsResponse,
@@ -18,6 +19,8 @@ import type {
   PageMaterialsResponse,
   QACitation,
   QAMessage,
+  QAMessageMeta,
+  QAMode,
   QAThread,
   ReaderPrefs,
   WikiPageData,
@@ -47,9 +50,25 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
 export interface AskStreamHandlers {
   onMeta?: (meta: {
     thread_id: string
+    message_id?: string
+    mode?: QAMode
+    meta?: QAMessageMeta
     citations: QACitation[]
     model_label: string
     protocol: string
+  }) => void
+  onStatus?: (status: {
+    thread_id: string
+    message_id?: string
+    stage: string
+    status?: string
+    elapsed_sec?: number
+    queue_waiting?: number
+    active_slots?: number
+    total_slots?: number
+    gd_job_id?: string
+    model?: string
+    detail?: string
   }) => void
   onDelta?: (delta: string) => void
   onDone?: (done: {
@@ -161,6 +180,13 @@ export const api = {
       method: 'DELETE',
     }),
 
+  listActiveQA: () => reqJson<{ tasks: ActiveQATask[] }>('/api/qa/active'),
+
+  cancelQAMessage: (messageId: string) =>
+    reqJson<QAMessage>(`/api/qa/messages/${encodeURIComponent(messageId)}/cancel`, {
+      method: 'POST',
+    }),
+
   async askQAStream(
     payload: {
       scope_type: 'wiki' | 'inbox' | 'filing'
@@ -174,6 +200,8 @@ export const api = {
       thread_id?: string | null
       profile_id?: string
       model?: string
+      mode?: QAMode
+      allow_web?: boolean
       filing_path?: string
       page_number?: number
       entity_path?: string
@@ -222,6 +250,7 @@ export const api = {
         return
       }
       if (evName === 'meta') handlers.onMeta?.(parsed)
+      else if (evName === 'status') handlers.onStatus?.(parsed)
       else if (evName === 'delta') handlers.onDelta?.(String(parsed.text || ''))
       else if (evName === 'done') handlers.onDone?.(parsed)
       else if (evName === 'error') handlers.onError?.(String(parsed.detail || '未知错误'))
@@ -374,7 +403,8 @@ export const api = {
   draftWriteback: (payload: {
     wiki_id: string
     intent: WritebackIntent
-    content: string
+    content?: string
+    thread_id?: string
     page_path?: string
     quote?: string
     citations?: Record<string, unknown>[]

@@ -1,5 +1,8 @@
+import type { QAMessageMeta } from '../types'
+
 export const DESKTOP_SIDEBAR_MIN_WIDTH = 1024
 export const DESKTOP_AI_AUTO_OPEN_MIN_WIDTH = 1280
+export const SLOW_RESEARCH_WARN_SEC = 150
 
 export interface AiDeskContextInput {
   activeTab: 'wiki' | 'inbox' | 'filings'
@@ -35,13 +38,43 @@ export interface AiDeskContext {
 
 export interface AiDeskPresentation {
   renderDrawer: boolean
-  drawerMode: 'hidden' | 'docked-desktop' | 'overlay-mobile'
+  drawerMode: 'hidden' | 'modal'
   showMobileFab: boolean
   swipeClosesAiDrawer: boolean
 }
 
-export function getInitialAiDeskOpen(viewportWidth: number): boolean {
-  return viewportWidth >= DESKTOP_AI_AUTO_OPEN_MIN_WIDTH
+export interface ResearchStatusLabel {
+  headline: string
+  detail: string
+  canCancel: boolean
+  isSlow: boolean
+  slowHint: string
+}
+
+export interface BackgroundTaskItem {
+  messageId: string
+  threadId: string
+  title: string
+  stage: string
+  elapsedSec: number
+}
+
+export interface UnreadDoneItem {
+  threadId: string
+  title: string
+}
+
+export interface ActiveBackgroundSummary {
+  visible: boolean
+  level: 'idle' | 'running' | 'done'
+  label: string
+  targetThreadId: string | null
+  count: number
+}
+
+/** Default closed across all viewports so the reading canvas remains full-width. */
+export function getInitialAiDeskOpen(_viewportWidth: number): boolean {
+  return false
 }
 
 export function resolveAiDeskContext(input: AiDeskContextInput): AiDeskContext {
@@ -113,7 +146,7 @@ export function resolveAiDeskPresentation(input: {
   const renderDrawer = input.available && input.aiOpen
   return {
     renderDrawer,
-    drawerMode: !renderDrawer ? 'hidden' : isDesktop ? 'docked-desktop' : 'overlay-mobile',
+    drawerMode: renderDrawer ? 'modal' : 'hidden',
     showMobileFab: input.available && !isDesktop && (!input.aiOpen || Boolean(input.coarseSelection)),
     swipeClosesAiDrawer: input.available && input.aiOpen && !isDesktop,
   }
@@ -124,9 +157,131 @@ export function formatCoarseSelectionFabLabel(
   scopeType: 'wiki' | 'inbox' | 'filing',
   filingPageNumber = 0
 ): string {
-  if (!coarseSelection) return '问 AI'
+  if (!coarseSelection) return '问库 / 检索'
   if (scopeType === 'filing' && filingPageNumber > 0) {
     return `引用选中提问 (${coarseSelection.length}字 · p.${filingPageNumber})`
   }
   return `引用选中提问 (${coarseSelection.length}字)`
+}
+
+export function formatResearchStatusLabel(
+  meta: QAMessageMeta | undefined,
+  elapsedSec: number
+): ResearchStatusLabel {
+  const stage = String(meta?.stage || 'running').toLowerCase()
+  const sec = Math.max(0, Math.round(elapsedSec))
+  const model = String(meta?.model || '').trim()
+  const err = String(meta?.error || '').trim()
+
+  if (stage === 'queued') {
+    const waiting = typeof meta?.queue_waiting === 'number' ? meta.queue_waiting : undefined
+    const active = typeof meta?.active_slots === 'number' ? meta.active_slots : undefined
+    const total = typeof meta?.total_slots === 'number' ? meta.total_slots : undefined
+    const slotText =
+      active !== undefined && total !== undefined ? `槽位 ${active}/${total} 占用` : '等待可用槽位'
+    const waitText = waiting && waiting > 0 ? `排队 ${waiting} 项 · ` : ''
+    return {
+      headline: '排队中 · 等待 Gemini.app',
+      detail: `${waitText}${slotText} · 已等待 ${sec}s`,
+      canCancel: true,
+      isSlow: sec >= SLOW_RESEARCH_WARN_SEC,
+      slowHint: sec >= SLOW_RESEARCH_WARN_SEC ? '排队时间较长，可继续阅读正文或取消排队' : '',
+    }
+  }
+
+  if (stage === 'preparing' || stage === 'starting') {
+    return {
+      headline: '正在打包库内底稿与缺口清单',
+      detail: `准备送入联网研究引擎 · 已用 ${sec}s`,
+      canCancel: false,
+      isSlow: false,
+      slowHint: '',
+    }
+  }
+
+  if (stage === 'cancelled') {
+    return {
+      headline: '已取消本次外网查证',
+      detail: '未消耗槽位，可随时重试或切换后端',
+      canCancel: false,
+      isSlow: false,
+      slowHint: '',
+    }
+  }
+
+  if (stage === 'failed' || stage === 'error') {
+    return {
+      headline: '外网查证失败',
+      detail: err || '执行遇到异常，可重试或改用 T3 Code 查证',
+      canCancel: false,
+      isSlow: false,
+      slowHint: '',
+    }
+  }
+
+  const isSlow = sec >= SLOW_RESEARCH_WARN_SEC
+  const labelModel = model ? `（${model}）` : ''
+  return {
+    headline: `Gemini.app 外网查证中${labelModel}`,
+    detail: `已运行 ${sec}s · 深度查证通常需 30–120s`,
+    canCancel: false,
+    isSlow,
+    slowHint: isSlow ? '仍在深度查证，可继续后台等待，或检查 Gemini.app 是否停在确认卡' : '',
+  }
+}
+
+export function resolveActiveBackgroundSummary(
+  runningTasks: BackgroundTaskItem[],
+  minimizedThread: { threadId: string; title: string } | null,
+  unreadDone: UnreadDoneItem[]
+): ActiveBackgroundSummary {
+  if (runningTasks.length > 1) {
+    return {
+      visible: true,
+      level: 'running',
+      label: `${runningTasks.length} 个研究任务后台运行中`,
+      targetThreadId: runningTasks[0].threadId,
+      count: runningTasks.length,
+    }
+  }
+  if (runningTasks.length === 1) {
+    const t = runningTasks[0]
+    const shortTitle = t.title.slice(0, 14) || '外网深挖'
+    const tag = t.stage === 'queued' ? '排队中' : `${Math.max(0, Math.round(t.elapsedSec))}s`
+    return {
+      visible: true,
+      level: 'running',
+      label: `${shortTitle} · ${tag}`,
+      targetThreadId: t.threadId,
+      count: 1,
+    }
+  }
+  if (unreadDone.length > 0) {
+    const d = unreadDone[0]
+    const shortTitle = d.title.slice(0, 14) || '研究任务'
+    return {
+      visible: true,
+      level: 'done',
+      label: `${shortTitle} · 已完成，点此查看`,
+      targetThreadId: d.threadId,
+      count: unreadDone.length,
+    }
+  }
+  if (minimizedThread) {
+    const shortTitle = minimizedThread.title.slice(0, 14) || '上次对话'
+    return {
+      visible: true,
+      level: 'idle',
+      label: `继续对话：${shortTitle}`,
+      targetThreadId: minimizedThread.threadId,
+      count: 0,
+    }
+  }
+  return {
+    visible: false,
+    level: 'idle',
+    label: '',
+    targetThreadId: null,
+    count: 0,
+  }
 }

@@ -74,7 +74,9 @@ export function sanitizeTaskRoutes(
   const pick = (cand: string | null | undefined): string | null =>
     cand && ids.has(cand) ? cand : null
   return {
+    overview: pick(routes?.overview),
     qa: pick(routes?.qa),
+    research: pick(routes?.research),
     writeback: pick(routes?.writeback),
     annotate: pick(routes?.annotate),
   }

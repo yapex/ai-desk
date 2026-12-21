@@ -70,16 +70,28 @@ const REASONING_EFFORT_OPTIONS: { value: LLMReasoningEffort; label: string }[] =
   { value: 'high', label: '深度' },
 ]
 
+const WEB_RESEARCH_PROTOCOLS = new Set<LLMProtocol>(['gemini_dock', 't3', 'gemini'])
+
 const TASK_ROUTE_META: { slot: LLMTaskSlot; title: string; desc: string }[] = [
   {
+    slot: 'overview',
+    title: '快速预整合（⌘K 首答）',
+    desc: '推荐 Magpie Flash 免 Key 极速模型：回车 1–2s 盘点库内已有记录并显式诊断缺口',
+  },
+  {
     slot: 'qa',
-    title: '划词与全库问答 (Phase 1)',
-    desc: '右侧 AI 案头流式提问与知识挖掘默认使用的模型',
+    title: '库内深度追问 (Phase 1)',
+    desc: '围绕当前页、全库笔记或财报原文展开多轮讨论的默认后端',
+  },
+  {
+    slot: 'research',
+    title: '外网深挖研究（联网查证）',
+    desc: '仅支持具备真实联网能力的后端（GeminiDock / T3 Code / Gemini 原生），默认异步排队不阻塞阅读',
   },
   {
     slot: 'writeback',
-    title: '合规写回与挖掘整理 (Phase 2)',
-    desc: '按库 SCHEMA / wiki.py 执行自动落盘、Lint 体检与 Diff 审查的后端',
+    title: '合规写回与整场研究沉淀 (Phase 2)',
+    desc: '按库 SCHEMA / wiki.py 提炼整场研究或单条问答并执行 Lint 体检与 Diff 审查的后端',
   },
   {
     slot: 'annotate',
@@ -691,11 +703,15 @@ export function SettingsModal({
                     style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
                   >
                     <option value="">跟随默认后端</option>
-                    {profiles.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
+                    {profiles.map((p) => {
+                      const noWeb = item.slot === 'research' && !WEB_RESEARCH_PROTOCOLS.has(p.protocol)
+                      return (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                          {noWeb ? '（无联网能力）' : ''}
+                        </option>
+                      )
+                    })}
                   </select>
                 </div>
               ))}

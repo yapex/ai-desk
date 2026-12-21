@@ -1,17 +1,15 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
-import { Loader2, Sparkles, X } from 'lucide-react'
+import { Loader2, X } from 'lucide-react'
 import { api } from './api/client'
-import { AiDeskDrawer } from './components/AiDeskDrawer'
 import { EdgeSwipeBackIndicator } from './components/EdgeSwipeBackIndicator'
 import { InboxView } from './components/InboxView'
 import { PageView } from './components/PageView'
+import { UnifiedDeskModal } from './components/UnifiedDeskModal'
 import { WikiSidebar } from './components/WikiSidebar'
 import type { WritebackInboxDocInfo } from './components/WritebackModal'
 import { initPwaAutoUpdate } from './utils/pwaUpdate'
 import { useEdgeSwipeBack } from './utils/useEdgeSwipeBack'
 import {
-  formatCoarseSelectionFabLabel,
-  getInitialAiDeskOpen,
   resolveAiDeskContext,
   resolveAiDeskPresentation,
 } from './utils/aiDeskLayout'
@@ -22,9 +20,6 @@ const FilingViewer = lazy(() =>
 const InboxIngestModal = lazy(() =>
   import('./components/InboxIngestModal').then((m) => ({ default: m.InboxIngestModal }))
 )
-const SearchModal = lazy(() =>
-  import('./components/SearchModal').then((m) => ({ default: m.SearchModal }))
-)
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 )
@@ -32,6 +27,7 @@ const WritebackModal = lazy(() =>
   import('./components/WritebackModal').then((m) => ({ default: m.WritebackModal }))
 )
 import type {
+  ActiveQATask,
   AppConfig,
   FilingAnnotation,
   FilingCatalogCompany,
@@ -46,10 +42,12 @@ import type {
   QAMessage,
   QAThread,
   ReaderTheme,
+  UnifiedModalMode,
   WikiPageData,
   WikiPinnedItem,
   WikiProfile,
   WikiTreeNode,
+  WritebackIntent,
 } from './types'
 
 const DEFAULT_FILING_PREFS: FilingPrefs = {
@@ -106,6 +104,9 @@ export default function App() {
     citations: QACitation[]
     threadId: string
     messageId: string
+    isWholeThread?: boolean
+    defaultIntent?: WritebackIntent
+    threadMessageCount?: number
   } | null>(null)
   const [inboxIngestOpen, setInboxIngestOpen] = useState(false)
   const [inboxIngestDoc, setInboxIngestDoc] = useState<WritebackInboxDocInfo | null>(null)
@@ -130,26 +131,49 @@ export default function App() {
 
   const [threads, setThreads] = useState<QAThread[]>([])
   const [activeThread, setActiveThread] = useState<QAThread | null>(null)
+  const [activeTasks, setActiveTasks] = useState<ActiveQATask[]>([])
+  const [bgTaskStatus, setBgTaskStatus] = useState<'idle' | 'running' | 'done'>('idle')
 
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   )
-  const [aiOpen, setAiOpen] = useState(() =>
-    typeof window !== 'undefined' ? getInitialAiDeskOpen(window.innerWidth) : false
-  )
+  const [modalMode, setModalMode] = useState<UnifiedModalMode>('closed')
+  const aiOpen = modalMode === 'compact' || modalMode === 'maximized'
   const [pendingQuote, setPendingQuote] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [coarseSelection, setCoarseSelection] = useState('')
-  const [focusAiCounter, setFocusAiCounter] = useState(0)
 
-  const [searchOpen, setSearchOpen] = useState(false)
   const [searchInitialQ, setSearchInitialQ] = useState('')
+  const [searchTriggerCounter, setSearchTriggerCounter] = useState(0)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<'backends' | 'routing' | 'filings' | 'wikis'>('backends')
   const [updateNotice, setUpdateNotice] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [infoToast, setInfoToast] = useState<{
+    text: string
+    actionLabel?: string
+    onAction?: () => void
+  } | null>(null)
   const [inboxError, setInboxError] = useState<string | null>(null)
   const errorTimerRef = useRef<number | null>(null)
+  const infoTimerRef = useRef<number | null>(null)
+
+  const openUnifiedModalWithQuery = useCallback((q = '') => {
+    setSearchInitialQ(q)
+    setSearchTriggerCounter((c) => c + 1)
+    setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
+  }, [])
+
+  const notifyToast = useCallback((text: string, actionLabel?: string, onAction?: () => void) => {
+    setInfoToast({ text, actionLabel, onAction })
+    if (infoTimerRef.current !== null) {
+      window.clearTimeout(infoTimerRef.current)
+    }
+    infoTimerRef.current = window.setTimeout(() => {
+      setInfoToast(null)
+      infoTimerRef.current = null
+    }, 5000)
+  }, [])
 
   const reportError = useCallback((prefix: string, err: unknown) => {
     console.warn(prefix, err)
@@ -168,6 +192,9 @@ export default function App() {
     return () => {
       if (errorTimerRef.current !== null) {
         window.clearTimeout(errorTimerRef.current)
+      }
+      if (infoTimerRef.current !== null) {
+        window.clearTimeout(infoTimerRef.current)
       }
     }
   }, [])
@@ -188,18 +215,22 @@ export default function App() {
     }
   }, [theme])
 
-  // Global Cmd+K / Ctrl+K shortcut for search
+  // Global Cmd+K / Ctrl+K for unified omnibox, Cmd+J / Ctrl+J to toggle active conversation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
-        setSearchInitialQ('')
-        setSearchOpen(true)
+        openUnifiedModalWithQuery('')
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        setModalMode((prev) =>
+          prev === 'compact' || prev === 'maximized' ? 'minimized' : 'compact'
+        )
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [openUnifiedModalWithQuery])
 
   const loadInboxList = useCallback(
     async (q = '', status: 'all' | InboxReviewStatus = inboxStatusFilter) => {
@@ -411,6 +442,12 @@ export default function App() {
         const list = wRes.wikis || []
         setWikis(list)
         void loadInboxList()
+        void api
+          .listActiveQA()
+          .then((res) => {
+            if (mounted && res.tasks) setActiveTasks(res.tasks)
+          })
+          .catch(() => {})
 
         const pathname = window.location.pathname
         const dMatch = pathname.match(/^\/d\/([a-z0-9_-]+)/i)
@@ -597,10 +634,9 @@ export default function App() {
         return
       }
     } catch {
-      // fall through to search modal
+      // fall through to unified modal search
     }
-    setSearchInitialQ(base)
-    setSearchOpen(true)
+    openUnifiedModalWithQuery(base)
   }
 
   const handleChangeTheme = async (nextTheme: ReaderTheme) => {
@@ -618,8 +654,7 @@ export default function App() {
   const handleAskSelection = (quote: string) => {
     setPendingQuote(quote)
     setCoarseSelection('')
-    setAiOpen(true)
-    setFocusAiCounter((c) => c + 1)
+    setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
   }
 
   const handleSelectThread = async (threadId: string | null) => {
@@ -630,7 +665,7 @@ export default function App() {
     try {
       const full = await api.getQAThread(threadId)
       setActiveThread(full)
-      setAiOpen(true)
+      setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
     } catch (err) {
       setActiveThread(null)
       reportError('加载对话详情失败', err)
@@ -638,9 +673,6 @@ export default function App() {
   }
 
   const activeWiki = wikis.find((w) => w.id === activeWikiId)
-  const qaProfId = config?.task_routes?.qa || config?.default_profile_id
-  const qaProf = config?.llm_profiles?.find((p) => p.id === qaProfId) || config?.llm_profiles?.[0]
-  const activeBackendLabel = qaProf ? `${qaProf.name}` : '未配置后端'
 
   const pageThreads = threads.filter((t) => t.page_path === currentPath)
 
@@ -706,6 +738,25 @@ export default function App() {
       citations: msg.citations || [],
       threadId: msg.thread_id || activeThread?.id || '',
       messageId: msg.id,
+      isWholeThread: false,
+      defaultIntent: 'raw',
+    })
+    setWritebackMode('create')
+    setWritebackOpen(true)
+  }
+
+  const handleOpenWritebackFromThread = (thread: QAThread) => {
+    setWritebackInboxDoc(null)
+    setWritebackInitialRunId(null)
+    setWritebackSeed({
+      content: thread.title || '整场研究沉淀',
+      quote: '',
+      citations: [],
+      threadId: thread.id,
+      messageId: '',
+      isWholeThread: true,
+      defaultIntent: 'new_topic',
+      threadMessageCount: thread.messages?.length || thread.message_count || 0,
     })
     setWritebackMode('create')
     setWritebackOpen(true)
@@ -826,7 +877,7 @@ export default function App() {
         coarseSelection,
       })
       if (aiPresentation.swipeClosesAiDrawer) {
-        return { label: '返回正文', run: () => setAiOpen(false) }
+        return { label: '返回正文', run: () => setModalMode('minimized') }
       }
       if (activeTab === 'inbox') {
         if (activeInboxDoc) {
@@ -915,6 +966,48 @@ export default function App() {
           </div>
         </div>
       )}
+      {infoToast && (
+        <div
+          className="fixed inset-x-0 z-[72] flex justify-center px-4 pointer-events-none"
+          style={{
+            top: updateNotice || actionError
+              ? 'max(54px, calc(env(safe-area-inset-top, 14px) + 40px))'
+              : 'max(14px, env(safe-area-inset-top, 14px))',
+          }}
+        >
+          <div
+            className="pointer-events-auto flex max-w-lg items-center gap-2.5 rounded-full border px-4 py-1.5 text-xs font-medium shadow-xl backdrop-blur-md"
+            style={{
+              backgroundColor: 'var(--wd-surface)',
+              borderColor: 'var(--wd-accent)',
+              color: 'var(--wd-ink)',
+            }}
+          >
+            <span className="truncate">{infoToast.text}</span>
+            {infoToast.actionLabel && infoToast.onAction && (
+              <button
+                type="button"
+                onClick={() => {
+                  infoToast.onAction?.()
+                  setInfoToast(null)
+                }}
+                className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-white"
+                style={{ backgroundColor: 'var(--wd-accent)' }}
+              >
+                {infoToast.actionLabel}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setInfoToast(null)}
+              className="rounded-full p-0.5 opacity-60 hover:opacity-100"
+              aria-label="关闭提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
       {/* Desktop Collapsible Sidebar / Mobile Overlay Drawer */}
       {sidebarOpen && (
         <>
@@ -941,10 +1034,7 @@ export default function App() {
               onSelectTab={(t) => void handleSelectTab(t)}
               onSelectPage={(p) => void handleSelectPage(p)}
               onSelectFiling={(mat) => void openFilingMaterial(mat, '', '')}
-              onOpenSearch={() => {
-                setSearchInitialQ('')
-                setSearchOpen(true)
-              }}
+              onOpenSearch={() => openUnifiedModalWithQuery('')}
               onRefreshTree={() => void loadWikiTreeAndEntry(activeWikiId, currentPath, true)}
               onOpenWritebackHistory={() => {
                 setWritebackInboxDoc(null)
@@ -983,20 +1073,19 @@ export default function App() {
               }
             }
             aiOpen={aiOpen}
+            bgTaskStatus={bgTaskStatus}
             onGoBack={handleGoBack}
             onGoForward={handleGoForward}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
-            onToggleAi={() => setAiOpen((v) => !v)}
+            onToggleAi={() =>
+              setModalMode((prev) =>
+                prev === 'compact' || prev === 'maximized' ? 'minimized' : 'compact'
+              )
+            }
             onChangeTheme={(t) => void handleChangeTheme(t)}
             onNavigatePage={(p, anc) => void handleSelectPage(p, anc)}
-            onSearchTag={(tag) => {
-              setSearchInitialQ(`tag:${tag}`)
-              setSearchOpen(true)
-            }}
-            onMissingWikilink={(raw) => {
-              setSearchInitialQ(raw)
-              setSearchOpen(true)
-            }}
+            onSearchTag={(tag) => openUnifiedModalWithQuery(`tag:${tag}`)}
+            onMissingWikilink={(raw) => openUnifiedModalWithQuery(raw)}
             onAskSelection={handleAskSelection}
             onSelectionChangeCoarse={setCoarseSelection}
             onOpenThread={(tid) => void handleSelectThread(tid)}
@@ -1029,9 +1118,14 @@ export default function App() {
                 }
                 filingPrefs={config?.filing_prefs || DEFAULT_FILING_PREFS}
                 aiOpen={aiOpen}
+                bgTaskStatus={bgTaskStatus}
                 onBackToEntity={handleBackFromFiling}
                 onToggleSidebar={() => setSidebarOpen((v) => !v)}
-                onToggleAi={() => setAiOpen((v) => !v)}
+                onToggleAi={() =>
+                  setModalMode((prev) =>
+                    prev === 'compact' || prev === 'maximized' ? 'minimized' : 'compact'
+                  )
+                }
                 onJumpToWikiPage={(relPath) => void handleSelectPage(relPath)}
                 onAskSelection={(quote, pg) => {
                   setFilingPageNumber(pg)
@@ -1044,8 +1138,7 @@ export default function App() {
                     `结合 AI 划线判断（「${ann.reason}」），进一步核实这条披露对投资判断的影响。`
                   )
                   setCoarseSelection('')
-                  setAiOpen(true)
-                  setFocusAiCounter((c) => c + 1)
+                  setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
                 }}
                 onPageChange={setFilingPageNumber}
                 onSelectionChangeCoarse={(quote, pg) => {
@@ -1094,16 +1187,20 @@ export default function App() {
               }
             }
             aiOpen={aiOpen}
+            bgTaskStatus={bgTaskStatus}
             qaThreadCount={threads.length}
             onChangeStatusFilter={(st) => setInboxStatusFilter(st)}
             onRefreshList={loadInboxList}
             onSelectDoc={(id) => void openInboxDoc(id)}
             onCloseDoc={handleCloseInboxDoc}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
-            onToggleAi={() => setAiOpen((v) => !v)}
+            onToggleAi={() =>
+              setModalMode((prev) =>
+                prev === 'compact' || prev === 'maximized' ? 'minimized' : 'compact'
+              )
+            }
             onOpenAi={() => {
-              setAiOpen(true)
-              setFocusAiCounter((c) => c + 1)
+              setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
             }}
             onAskSelection={handleAskSelection}
             onSelectionChangeCoarse={setCoarseSelection}
@@ -1116,87 +1213,50 @@ export default function App() {
         )}
       </main>
 
-      {/* Right AI Desk Drawer (Desktop docked >= 1024px, Mobile overlay < 1024px) */}
-      {aiOpen && aiDeskCtx.available && (
-        <>
-          <div
-            className="fixed inset-0 z-30 bg-black/25 lg:hidden"
-            onClick={() => setAiOpen(false)}
-          />
-          <div className="fixed inset-y-0 right-0 z-40 w-full max-w-[410px] shadow-2xl lg:static lg:z-auto lg:shadow-none">
-            <AiDeskDrawer
-              open={aiOpen}
-              scopeType={aiDeskCtx.scopeType}
-              scopeId={aiDeskCtx.scopeId}
-              wikiId={aiDeskCtx.wikiIdForCrossCheck}
-              scopeLabel={aiDeskCtx.scopeLabel}
-              currentPagePath={aiDeskCtx.currentPagePath}
-              currentPageTitle={aiDeskCtx.currentPageTitle}
-              filingContext={aiDeskCtx.filingContext}
-              pendingQuote={pendingQuote}
-              pendingQuestion={pendingQuestion}
-              presets={config?.wiki_presets || []}
-              activeThread={activeThread}
-              threads={threads}
-              activeBackendLabel={activeBackendLabel}
-              onClearQuote={() => setPendingQuote('')}
-              onClearPendingQuestion={() => setPendingQuestion('')}
-              onSelectThread={(tid) => void handleSelectThread(tid)}
-              onDeleteThread={(tid) => void handleDeleteThread(tid)}
-              onThreadUpdated={handleThreadUpdated}
-              onNavigateWikilink={(p) => void handleSelectPage(p)}
-              onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
-              onOpenWriteback={handleOpenWritebackFromMessage}
-              onOpenRoutingSettings={() => {
-                setSettingsTab('routing')
-                setSettingsOpen(true)
-              }}
-              onClose={() => setAiOpen(false)}
-              focusTrigger={focusAiCounter}
-            />
-          </div>
-        </>
-      )}
-
-      {/* Mobile Floating Ask AI FAB (< 1024px across wiki, inbox doc, and open filing) */}
-      {aiDeskCtx.available && (!aiOpen || coarseSelection) && (
-        <button
-          type="button"
-          onClick={() => {
-            if (coarseSelection) {
-              handleAskSelection(coarseSelection)
-            } else {
-              setAiOpen(true)
-              setFocusAiCounter((c) => c + 1)
-            }
-          }}
-          className="fixed right-4 bottom-5 z-30 flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold text-white shadow-xl transition-transform active:scale-95 lg:hidden"
-          style={{
-            backgroundColor: coarseSelection ? '#D97706' : 'var(--wd-accent)',
-          }}
-        >
-          <Sparkles className="h-4 w-4" />
-          {formatCoarseSelectionFabLabel(
-            coarseSelection,
-            aiDeskCtx.scopeType,
-            filingPageNumber
-          )}
-        </button>
-      )}
+      {/* Unified Persistent Omnibox Modal (Google AI Overview × WeChat Floating Dock) */}
+      <UnifiedDeskModal
+        modalMode={modalMode}
+        onChangeModalMode={setModalMode}
+        config={config}
+        scopeType={aiDeskCtx.scopeType}
+        scopeId={aiDeskCtx.scopeId}
+        wikiId={activeWikiId}
+        wikiName={activeWiki?.name || activeWikiId}
+        hasZgIndex={Boolean(activeWiki?.has_zg_index)}
+        scopeLabel={aiDeskCtx.scopeLabel}
+        currentPagePath={aiDeskCtx.currentPagePath}
+        currentPageTitle={aiDeskCtx.currentPageTitle}
+        filingContext={aiDeskCtx.filingContext}
+        initialQuery={searchInitialQ}
+        initialQueryCounter={searchTriggerCounter}
+        pendingQuote={pendingQuote}
+        pendingQuestion={pendingQuestion}
+        presets={config?.wiki_presets || []}
+        activeThread={activeThread}
+        threads={threads}
+        activeTasks={activeTasks}
+        coarseSelection={coarseSelection}
+        onClearQuote={() => setPendingQuote('')}
+        onClearPendingQuestion={() => setPendingQuestion('')}
+        onSelectThread={(tid) => void handleSelectThread(tid)}
+        onDeleteThread={(tid) => void handleDeleteThread(tid)}
+        onThreadUpdated={handleThreadUpdated}
+        onActiveTasksChange={setActiveTasks}
+        onBgStatusChange={setBgTaskStatus}
+        onNavigateWikilink={(p) => void handleSelectPage(p)}
+        onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
+        onOpenWritebackMessage={handleOpenWritebackFromMessage}
+        onOpenWritebackThread={handleOpenWritebackFromThread}
+        onOpenRoutingSettings={() => {
+          setSettingsTab('routing')
+          setSettingsOpen(true)
+        }}
+        onNotifyToast={notifyToast}
+        onAskSelectionFromFab={() => handleAskSelection(coarseSelection)}
+      />
 
       {/* Lazy-Loaded Modals */}
       <Suspense fallback={null}>
-        {searchOpen && activeWikiId && (
-          <SearchModal
-            wikiId={activeWikiId}
-            wikiName={activeWiki?.name || activeWikiId}
-            hasZgIndex={Boolean(activeWiki?.has_zg_index)}
-            initialQuery={searchInitialQ}
-            onClose={() => setSearchOpen(false)}
-            onSelectPage={(p) => void handleSelectPage(p)}
-          />
-        )}
-
         {settingsOpen && config && (
           <SettingsModal
             config={config}
@@ -1232,6 +1292,9 @@ export default function App() {
             open={writebackOpen}
             initialMode={writebackMode}
             initialRunId={writebackInitialRunId}
+            defaultIntent={writebackSeed?.defaultIntent}
+            isWholeThread={Boolean(writebackSeed?.isWholeThread)}
+            threadMessageCount={writebackSeed?.threadMessageCount || 0}
             wikis={wikis}
             activeWikiId={activeWikiId}
             tree={tree}

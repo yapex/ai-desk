@@ -1,0 +1,1863 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  Bell,
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  FilePlus2,
+  FileText,
+  Globe,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Plus,
+  RotateCcw,
+  Search,
+  Send,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react'
+import { api } from '../api/client'
+import type {
+  ActiveQATask,
+  AppConfig,
+  LLMTaskSlot,
+  QACitation,
+  QAMessage,
+  QAMessageMeta,
+  QAMode,
+  QAThread,
+  UnifiedModalMode,
+  WikiPreset,
+  WikiSearchResponse,
+} from '../types'
+import {
+  formatResearchStatusLabel,
+  resolveActiveBackgroundSummary,
+  type BackgroundTaskItem,
+  type UnreadDoneItem,
+} from '../utils/aiDeskLayout'
+import { linkifyAiWikilinks } from '../utils/markdown'
+import { MarkdownArticle } from './MarkdownArticle'
+
+const DEFAULT_FILING_PROMPTS = [
+  '对照 Wiki 既有判断，这条披露是否构成印证或证伪？',
+  '拆解本页关键数据、会计口径变化与同比/环比驱动。',
+  '本页是否有管理层叙事漂移、指引收窄或潜在现金流风险？',
+]
+
+const DEFAULT_INBOX_PROMPTS = [
+  '对照当前 Wiki 判断，这份稿件是否值得入库，有没有冲突？',
+  '提炼本稿件的核心结论、关键数据依据与潜在反证风险。',
+  '哪些内容适合消化进既有公司活页，哪些更适合新开专题或留存 raw？',
+]
+
+interface UnifiedDeskModalProps {
+  modalMode: UnifiedModalMode
+  onChangeModalMode: (next: UnifiedModalMode) => void
+  config: AppConfig | null
+  scopeType: 'wiki' | 'inbox' | 'filing'
+  scopeId: string
+  wikiId: string
+  wikiName: string
+  hasZgIndex: boolean
+  scopeLabel: string
+  currentPagePath: string
+  currentPageTitle: string
+  filingContext?: {
+    filingPath: string
+    pageNumber?: number
+    entityPath?: string
+    title?: string
+  }
+  initialQuery?: string
+  initialQueryCounter?: number
+  pendingQuote: string
+  pendingQuestion?: string
+  presets: WikiPreset[]
+  activeThread: QAThread | null
+  threads: QAThread[]
+  activeTasks: ActiveQATask[]
+  coarseSelection: string
+  onClearQuote: () => void
+  onClearPendingQuestion?: () => void
+  onSelectThread: (threadId: string | null) => void
+  onDeleteThread: (threadId: string) => void
+  onThreadUpdated: (threadId: string) => Promise<void>
+  onActiveTasksChange: (tasks: ActiveQATask[]) => void
+  onBgStatusChange?: (status: 'idle' | 'running' | 'done') => void
+  onNavigateWikilink: (relPath: string) => void
+  onResolveWikilink: (rawTarget: string) => void
+  onOpenWritebackMessage: (msg: QAMessage) => void
+  onOpenWritebackThread: (thread: QAThread) => void
+  onOpenRoutingSettings: () => void
+  onNotifyToast: (msg: string, actionLabel?: string, onAction?: () => void) => void
+  onAskSelectionFromFab: () => void
+}
+
+function getSlotLabel(config: AppConfig | null, slot: LLMTaskSlot): string {
+  if (!config) return '未配置'
+  const pid = config.task_routes?.[slot] || config.default_profile_id
+  const prof = config.llm_profiles?.find((p) => p.id === pid) || config.llm_profiles?.[0]
+  return prof ? prof.name : '未配置'
+}
+
+function computeElapsedSec(meta: QAMessageMeta | undefined, nowMs: number, fallbackCreatedAt?: string): number {
+  const iso = meta?.started_at || fallbackCreatedAt || ''
+  if (!iso) return typeof meta?.elapsed_sec === 'number' ? meta.elapsed_sec : 0
+  const ts = Date.parse(iso)
+  if (Number.isNaN(ts)) return typeof meta?.elapsed_sec === 'number' ? meta.elapsed_sec : 0
+  return Math.max(0, Math.floor((nowMs - ts) / 1000))
+}
+
+export function UnifiedDeskModal({
+  modalMode,
+  onChangeModalMode,
+  config,
+  scopeType,
+  scopeId,
+  wikiId,
+  wikiName,
+  hasZgIndex,
+  scopeLabel,
+  currentPagePath,
+  currentPageTitle,
+  filingContext,
+  initialQuery = '',
+  initialQueryCounter = 0,
+  pendingQuote,
+  pendingQuestion,
+  presets,
+  activeThread,
+  threads,
+  activeTasks,
+  coarseSelection,
+  onClearQuote,
+  onClearPendingQuestion,
+  onSelectThread,
+  onDeleteThread,
+  onThreadUpdated,
+  onActiveTasksChange,
+  onBgStatusChange,
+  onNavigateWikilink,
+  onResolveWikilink,
+  onOpenWritebackMessage,
+  onOpenWritebackThread,
+  onOpenRoutingSettings,
+  onNotifyToast,
+  onAskSelectionFromFab,
+}: UnifiedDeskModalProps) {
+  const [query, setQuery] = useState('')
+  const [searchMode, setSearchMode] = useState<'auto' | 'zg' | 'lexical'>('auto')
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [searchResult, setSearchResult] = useState<WikiSearchResponse | null>(null)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [hitsCollapsed, setHitsCollapsed] = useState(false)
+  const [overviewExpanded, setOverviewExpanded] = useState(false)
+
+  const [includeCurrentPage, setIncludeCurrentPage] = useState(true)
+  const [composerMode, setComposerMode] = useState<QAMode>('qa')
+  const [followupInput, setFollowupInput] = useState('')
+  const [expandedCits, setExpandedCits] = useState<Record<string, boolean>>({})
+
+  // Live streaming state keyed by threadId (or temp key while starting) so minimizing NEVER aborts
+  const [liveStreams, setLiveStreams] = useState<
+    Record<
+      string,
+      {
+        text: string
+        citations: QACitation[]
+        mode: QAMode
+        meta: QAMessageMeta
+        messageId?: string
+        modelLabel?: string
+        question?: string
+        quote?: string
+        error?: string | null
+      }
+    >
+  >({})
+  const [webRouteError, setWebRouteError] = useState<string | null>(null)
+  const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({})
+  const [unreadDone, setUnreadDone] = useState<UnreadDoneItem[]>([])
+  const [multiListOpen, setMultiListOpen] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [notifPerm, setNotifPerm] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  )
+
+  const omniInputRef = useRef<HTMLInputElement>(null)
+  const followupRef = useRef<HTMLTextAreaElement>(null)
+  const streamEndRef = useRef<HTMLDivElement>(null)
+  const backdropPointerDownRef = useRef(false)
+  const abortMapRef = useRef<Record<string, AbortController>>({})
+  const modalModeRef = useRef(modalMode)
+  modalModeRef.current = modalMode
+  const activeThreadRef = useRef(activeThread)
+  activeThreadRef.current = activeThread
+  const prevRunningIdsRef = useRef<Set<string>>(new Set())
+
+  const isOpen = modalMode === 'compact' || modalMode === 'maximized'
+  const isMax = modalMode === 'maximized'
+
+  // Keep a 1s clock while any message/task is running
+  const hasAnyRunning = useMemo(() => {
+    if (Object.keys(liveStreams).length > 0) return true
+    if (activeTasks.length > 0) return true
+    return Boolean(activeThread?.messages?.some((m) => m.role === 'assistant' && m.status === 'running'))
+  }, [liveStreams, activeTasks, activeThread])
+
+  useEffect(() => {
+    if (!hasAnyRunning) return
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [hasAnyRunning])
+
+  // Sync external initialQuery triggers (e.g. tag search / missing wikilink)
+  useEffect(() => {
+    if (initialQueryCounter > 0) {
+      setQuery(initialQuery)
+      setHitsCollapsed(false)
+      if (initialQuery.trim()) {
+        onSelectThread(null)
+      }
+      window.setTimeout(() => {
+        omniInputRef.current?.focus()
+        omniInputRef.current?.select()
+      }, 60)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialQueryCounter])
+
+  // Auto-focus when opening modal
+  useEffect(() => {
+    if (!isOpen) return
+    // Clear unread badge when user opens the corresponding thread
+    if (activeThread?.id) {
+      setUnreadDone((prev) => prev.filter((item) => item.threadId !== activeThread.id))
+    }
+    window.setTimeout(() => {
+      if (activeThread && (activeThread.messages?.length || 0) > 0) {
+        followupRef.current?.focus()
+      } else {
+        omniInputRef.current?.focus()
+      }
+    }, 60)
+  }, [isOpen, activeThread?.id])
+
+  // Incoming pendingQuestion (e.g. from filing annotation card)
+  useEffect(() => {
+    if (pendingQuestion && pendingQuestion.trim()) {
+      setFollowupInput(pendingQuestion)
+      onClearPendingQuestion?.()
+      window.setTimeout(() => followupRef.current?.focus(), 80)
+    }
+  }, [pendingQuestion, onClearPendingQuestion])
+
+  // Clear unread if activeThread finishes while visible
+  useEffect(() => {
+    if (!activeThread?.id || !isOpen) return
+    setUnreadDone((prev) => prev.filter((item) => item.threadId !== activeThread.id))
+  }, [activeThread?.id, isOpen])
+
+  // Keyboard shortcuts: Escape minimizes, Cmd/Ctrl+Shift+F toggles maximize
+  useEffect(() => {
+    if (!isOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        const hasSession = Boolean(activeThreadRef.current || Object.keys(liveStreams).length > 0 || activeTasks.length > 0)
+        onChangeModalMode(hasSession ? 'minimized' : 'closed')
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        onChangeModalMode(modalModeRef.current === 'maximized' ? 'compact' : 'maximized')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isOpen, onChangeModalMode, liveStreams, activeTasks.length])
+
+  // Live debounced local wiki search (zero LLM cost while typing)
+  useEffect(() => {
+    if (!isOpen || !wikiId) return
+    const q = query.trim()
+    if (!q) {
+      setSearchResult(null)
+      setSearchError(null)
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      setSearchLoading(true)
+      setSearchError(null)
+      try {
+        const res = await api.searchWiki(wikiId, q, searchMode, 12)
+        if (!cancelled) setSearchResult(res)
+      } catch (err) {
+        if (!cancelled) setSearchError(err instanceof Error ? err.message : '检索失败')
+      } finally {
+        if (!cancelled) setSearchLoading(false)
+      }
+    }, 180)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [isOpen, wikiId, query, searchMode])
+
+  // Track active background polling for recovered GD/T3 tasks without an active local SSE
+  useEffect(() => {
+    const runningWithoutLocal = activeTasks.filter((t) => !abortMapRef.current[t.thread_id])
+    const activeRunningOnThread =
+      activeThread?.id &&
+      !abortMapRef.current[activeThread.id] &&
+      activeThread.messages?.some((m) => m.role === 'assistant' && m.status === 'running')
+
+    if (runningWithoutLocal.length === 0 && !activeRunningOnThread) return
+
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await api.listActiveQA()
+        const nextTasks = res.tasks || []
+        const prevIds = prevRunningIdsRef.current
+        const nextIds = new Set(nextTasks.map((t) => t.thread_id))
+
+        // Detect newly finished tasks that were running previously
+        for (const oldTid of prevIds) {
+          if (!nextIds.has(oldTid)) {
+            await onThreadUpdated(oldTid).catch(() => {})
+            const prevTask = activeTasks.find((t) => t.thread_id === oldTid)
+            const labelTitle = prevTask?.thread_title || '外网深挖研究'
+            if (modalModeRef.current !== 'compact' && modalModeRef.current !== 'maximized') {
+              setUnreadDone((prev) =>
+                prev.some((x) => x.threadId === oldTid) ? prev : [{ threadId: oldTid, title: labelTitle }, ...prev]
+              )
+              onNotifyToast(`已完成：${labelTitle}`, '立即查看', () => {
+                onSelectThread(oldTid)
+                onChangeModalMode('compact')
+              })
+              if (
+                typeof document !== 'undefined' &&
+                document.hidden &&
+                'Notification' in window &&
+                Notification.permission === 'granted'
+              ) {
+                const n = new Notification('wiki-desk 研究已完成', {
+                  body: labelTitle,
+                })
+                n.onclick = () => {
+                  window.focus()
+                  onSelectThread(oldTid)
+                  onChangeModalMode('compact')
+                  n.close()
+                }
+              }
+            }
+          }
+        }
+        prevRunningIdsRef.current = nextIds
+        onActiveTasksChange(nextTasks)
+
+        if (activeRunningOnThread && activeThread?.id) {
+          await onThreadUpdated(activeThread.id).catch(() => {})
+        }
+      } catch {
+        // silent retry
+      }
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [
+    activeTasks,
+    activeThread,
+    onActiveTasksChange,
+    onThreadUpdated,
+    onNotifyToast,
+    onSelectThread,
+    onChangeModalMode,
+  ])
+
+  useEffect(() => {
+    prevRunningIdsRef.current = new Set(activeTasks.map((t) => t.thread_id))
+  }, [activeTasks])
+
+  // Notify parent views of background status dot
+  const runningBadgeItems: BackgroundTaskItem[] = useMemo(() => {
+    const byTid = new Map<string, BackgroundTaskItem>()
+    for (const t of activeTasks) {
+      byTid.set(t.thread_id, {
+        messageId: t.message_id,
+        threadId: t.thread_id,
+        title: t.thread_title || '研究任务',
+        stage: String(t.meta?.stage || 'running'),
+        elapsedSec: computeElapsedSec(t.meta, nowMs, t.created_at),
+      })
+    }
+    for (const [k, ls] of Object.entries(liveStreams)) {
+      if (k.startsWith('pending:')) continue
+      byTid.set(k, {
+        messageId: ls.messageId || k,
+        threadId: k,
+        title: (activeThread?.id === k ? activeThread.title : ls.question) || '研究任务',
+        stage: String(ls.meta?.stage || 'running'),
+        elapsedSec: computeElapsedSec(ls.meta, nowMs),
+      })
+    }
+    return Array.from(byTid.values())
+  }, [activeTasks, liveStreams, nowMs, activeThread])
+
+  const minimizedThreadInfo = useMemo(() => {
+    if (!activeThread || modalMode !== 'minimized') return null
+    return { threadId: activeThread.id, title: activeThread.title || '上次对话' }
+  }, [activeThread, modalMode])
+
+  const bgSummary = useMemo(
+    () => resolveActiveBackgroundSummary(runningBadgeItems, minimizedThreadInfo, unreadDone),
+    [runningBadgeItems, minimizedThreadInfo, unreadDone]
+  )
+
+  useEffect(() => {
+    onBgStatusChange?.(bgSummary.visible ? bgSummary.level : 'idle')
+  }, [bgSummary.visible, bgSummary.level, onBgStatusChange])
+
+  // Auto-scroll when messages update while open
+  useEffect(() => {
+    if (!isOpen) return
+    if ((activeThread?.messages?.length || 0) > 1) {
+      streamEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    }
+  }, [isOpen, activeThread?.messages?.length])
+
+  const notifyCompletionIfHidden = useCallback(
+    (tid: string, title: string) => {
+      if (modalModeRef.current === 'compact' || modalModeRef.current === 'maximized') {
+        if (activeThreadRef.current?.id === tid) return
+      }
+      setUnreadDone((prev) =>
+        prev.some((x) => x.threadId === tid) ? prev : [{ threadId: tid, title }, ...prev]
+      )
+      onNotifyToast(`研究已完成：${title}`, '立即查看', () => {
+        onSelectThread(tid)
+        onChangeModalMode('compact')
+      })
+      if (
+        typeof document !== 'undefined' &&
+        document.hidden &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        const n = new Notification('wiki-desk 研究已完成', { body: title })
+        n.onclick = () => {
+          window.focus()
+          onSelectThread(tid)
+          onChangeModalMode('compact')
+          n.close()
+        }
+      }
+    },
+    [onNotifyToast, onSelectThread, onChangeModalMode]
+  )
+
+  const sendTurn = useCallback(
+    async (opts: {
+      question: string
+      mode: QAMode
+      quote?: string
+      presetId?: string
+      threadId?: string | null
+      profileId?: string
+      newThread?: boolean
+    }) => {
+      const qText = opts.question.trim()
+      if (!qText && !opts.presetId) return
+      if (!scopeId) return
+
+      setWebRouteError(null)
+      const usedQuote = (opts.quote ?? pendingQuote).trim()
+      const targetThreadId = opts.newThread ? null : (opts.threadId ?? activeThread?.id ?? null)
+      const displayQ = qText || presets.find((p) => p.id === opts.presetId)?.label || '执行分析'
+
+      if (opts.mode === 'overview') {
+        setOverviewExpanded(false)
+        setHitsCollapsed(false)
+      } else {
+        setHitsCollapsed(true)
+        setFollowupInput('')
+      }
+      onClearQuote()
+
+      const tempKey = targetThreadId || `pending:${Date.now()}`
+      const ctrl = new AbortController()
+      abortMapRef.current[tempKey] = ctrl
+      let resolvedTid = targetThreadId || ''
+
+      setLiveStreams((prev) => ({
+        ...prev,
+        [tempKey]: {
+          text: '',
+          citations: [],
+          mode: opts.mode,
+          meta: {
+            stage: opts.mode === 'research' ? 'starting' : 'running',
+            started_at: new Date().toISOString(),
+            allow_web: opts.mode === 'research',
+          },
+          question: displayQ,
+          quote: usedQuote,
+          error: null,
+        },
+      }))
+
+      try {
+        await api.askQAStream(
+          {
+            scope_type: scopeType,
+            scope_id: scopeId,
+            wiki_id: scopeType === 'inbox' ? wikiId || undefined : undefined,
+            page_path: currentPagePath,
+            quote: usedQuote,
+            question: qText || undefined,
+            preset: opts.presetId,
+            include_current_page: scopeType === 'wiki' ? includeCurrentPage : undefined,
+            thread_id: targetThreadId,
+            profile_id: opts.profileId,
+            mode: opts.mode,
+            allow_web: opts.mode === 'research' ? true : undefined,
+            filing_path: scopeType === 'filing' ? filingContext?.filingPath : undefined,
+            page_number:
+              scopeType === 'filing' && filingContext?.pageNumber && filingContext.pageNumber > 0
+                ? filingContext.pageNumber
+                : undefined,
+            entity_path: scopeType === 'filing' ? filingContext?.entityPath || undefined : undefined,
+          },
+          {
+            onMeta: (meta) => {
+              resolvedTid = meta.thread_id
+              if (tempKey !== resolvedTid) {
+                abortMapRef.current[resolvedTid] = ctrl
+                delete abortMapRef.current[tempKey]
+              }
+              setLiveStreams((prev) => {
+                const next = { ...prev }
+                const cur = next[tempKey] || next[resolvedTid]
+                delete next[tempKey]
+                next[resolvedTid] = {
+                  text: cur?.text || '',
+                  citations: meta.citations || [],
+                  mode: meta.mode || opts.mode,
+                  meta: { ...(cur?.meta || {}), ...(meta.meta || {}), protocol: meta.protocol },
+                  messageId: meta.message_id,
+                  modelLabel: meta.model_label,
+                  question: displayQ,
+                  quote: usedQuote,
+                  error: null,
+                }
+                return next
+              })
+              if (!targetThreadId && modalModeRef.current !== 'minimized' && modalModeRef.current !== 'closed') {
+                onSelectThread(resolvedTid)
+              }
+            },
+            onStatus: (st) => {
+              const key = st.thread_id || resolvedTid || tempKey
+              setLiveStreams((prev) => {
+                const cur = prev[key]
+                if (!cur) return prev
+                return {
+                  ...prev,
+                  [key]: {
+                    ...cur,
+                    messageId: st.message_id || cur.messageId,
+                    meta: {
+                      ...cur.meta,
+                      stage: st.stage,
+                      queue_waiting: st.queue_waiting,
+                      active_slots: st.active_slots,
+                      total_slots: st.total_slots,
+                      gd_job_id: st.gd_job_id || cur.meta.gd_job_id,
+                      model: st.model || cur.meta.model,
+                      elapsed_sec: st.elapsed_sec,
+                    },
+                  },
+                }
+              })
+            },
+            onDelta: (delta) => {
+              const key = resolvedTid || tempKey
+              setLiveStreams((prev) => {
+                const cur = prev[key]
+                if (!cur) return prev
+                return { ...prev, [key]: { ...cur, text: cur.text + delta } }
+              })
+            },
+            onDone: (done) => {
+              resolvedTid = done.thread_id
+            },
+            onError: (err) => {
+              const key = resolvedTid || tempKey
+              setLiveStreams((prev) => {
+                const cur = prev[key]
+                if (!cur) return prev
+                return { ...prev, [key]: { ...cur, error: err } }
+              })
+            },
+          },
+          ctrl.signal
+        )
+
+        if (resolvedTid) {
+          await onThreadUpdated(resolvedTid)
+          if (opts.mode === 'research') {
+            notifyCompletionIfHidden(resolvedTid, displayQ.slice(0, 28))
+          }
+          const activeRes = await api.listActiveQA().catch(() => null)
+          if (activeRes) onActiveTasksChange(activeRes.tasks || [])
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : '请求失败'
+        if ((err as Error).name !== 'AbortError') {
+          if (opts.mode === 'research' && errMsg.includes('联网')) {
+            setWebRouteError(errMsg)
+          } else {
+            onNotifyToast(`请求失败：${errMsg}`)
+          }
+          if (resolvedTid) {
+            await onThreadUpdated(resolvedTid).catch(() => {})
+          }
+        }
+      } finally {
+        const finalKey = resolvedTid || tempKey
+        delete abortMapRef.current[tempKey]
+        delete abortMapRef.current[finalKey]
+        setLiveStreams((prev) => {
+          const next = { ...prev }
+          delete next[tempKey]
+          delete next[finalKey]
+          return next
+        })
+      }
+    },
+    [
+      scopeType,
+      scopeId,
+      wikiId,
+      currentPagePath,
+      pendingQuote,
+      activeThread?.id,
+      presets,
+      includeCurrentPage,
+      filingContext,
+      onClearQuote,
+      onSelectThread,
+      onThreadUpdated,
+      onActiveTasksChange,
+      onNotifyToast,
+      notifyCompletionIfHidden,
+    ]
+  )
+
+  const handleOmniSubmit = () => {
+    const q = query.trim()
+    if (!q) return
+    if (scopeType === 'wiki') {
+      void sendTurn({
+        question: q,
+        mode: composerMode === 'research' ? 'research' : 'overview',
+        newThread: true,
+      })
+    } else {
+      void sendTurn({
+        question: q,
+        mode: composerMode === 'research' ? 'research' : 'qa',
+        newThread: !activeThread,
+      })
+    }
+  }
+
+  const handleFollowupSubmit = () => {
+    const q = followupInput.trim()
+    if (!q) return
+    void sendTurn({
+      question: q,
+      mode: composerMode === 'overview' ? 'qa' : composerMode,
+    })
+  }
+
+  const handleStartWebResearch = (topicOverride?: string) => {
+    const baseQ =
+      topicOverride ||
+      query.trim() ||
+      activeThread?.messages?.find((m) => m.role === 'user')?.content ||
+      activeThread?.title ||
+      ''
+    if (!baseQ) return
+    setComposerMode('research')
+    setHitsCollapsed(true)
+    void sendTurn({
+      question: topicOverride
+        ? topicOverride
+        : activeThread
+          ? `基于上述库内预整合与缺口诊断，请联网查证并补齐完整时间轴、一手数据与出处：${baseQ}`
+          : baseQ,
+      mode: 'research',
+      threadId: activeThread?.id || null,
+    })
+  }
+
+  const handleCancelMessage = async (msgId: string, tid: string) => {
+    setCancellingIds((prev) => ({ ...prev, [msgId]: true }))
+    try {
+      await api.cancelQAMessage(msgId)
+      await onThreadUpdated(tid)
+      const activeRes = await api.listActiveQA().catch(() => null)
+      if (activeRes) onActiveTasksChange(activeRes.tasks || [])
+      onNotifyToast('已取消排队')
+    } catch (err) {
+      onNotifyToast(err instanceof Error ? err.message : '取消失败（可能已开始执行）')
+    } finally {
+      setCancellingIds((prev) => ({ ...prev, [msgId]: false }))
+    }
+  }
+
+  const handleRetryWithT3 = (question: string) => {
+    const t3Prof = config?.llm_profiles?.find((p) => p.protocol === 't3')
+    if (!t3Prof) {
+      onOpenRoutingSettings()
+      return
+    }
+    setComposerMode('research')
+    void sendTurn({
+      question,
+      mode: 'research',
+      profileId: t3Prof.id,
+    })
+  }
+
+  const handleRequestDesktopNotif = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return
+    const res = await Notification.requestPermission()
+    setNotifPerm(res)
+    if (res === 'granted') onNotifyToast('已开启后台完成后桌面提醒')
+  }
+
+  const handleJumpAndMinimize = (relPath: string) => {
+    onNavigateWikilink(relPath)
+    const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
+    onChangeModalMode(hasSession ? 'minimized' : 'closed')
+  }
+
+  const currentLive = activeThread?.id
+    ? liveStreams[activeThread.id]
+    : Object.entries(liveStreams).find(([k]) => k.startsWith('pending:'))?.[1]
+
+  const messages = activeThread?.messages || []
+  const firstAssistant = messages.find((m) => m.role === 'assistant')
+  const overviewMsg = firstAssistant && firstAssistant.mode === 'overview' ? firstAssistant : null
+  const otherMessages = overviewMsg ? messages.filter((m) => m.id !== overviewMsg.id && !(m.role === 'user' && m === messages[0])) : messages
+
+  const hasMultiTurn = otherMessages.length > 0 || Boolean(currentLive && currentLive.mode !== 'overview')
+  const isOverviewActive = Boolean(overviewMsg || currentLive?.mode === 'overview')
+  const shouldShowHitsExpanded = Boolean(searchResult) && !hitsCollapsed && !hasMultiTurn
+
+  const activeRouteLabel = getSlotLabel(config, composerMode)
+  const researchRouteLabel = getSlotLabel(config, 'research')
+  const overviewRouteLabel = getSlotLabel(config, 'overview')
+
+  const isCoarseOrNarrow = typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+
+  const renderResearchProgressCard = (
+    meta: QAMessageMeta | undefined,
+    msgId: string | undefined,
+    tid: string,
+    createdAt?: string,
+    isLive?: boolean
+  ) => {
+    const elapsed = computeElapsedSec(meta, nowMs, createdAt)
+    const info = formatResearchStatusLabel(meta, elapsed)
+    return (
+      <div
+        className="rounded-xl border p-3.5 space-y-2.5 text-xs"
+        style={{
+          backgroundColor: 'var(--wd-surface-soft)',
+          borderColor: info.isSlow ? 'rgba(245, 158, 11, 0.55)' : 'var(--wd-accent)',
+        }}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold">
+            {info.canCancel ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+            ) : (
+              <Globe className="h-3.5 w-3.5 animate-pulse" style={{ color: 'var(--wd-accent)' }} />
+            )}
+            <span>{info.headline}</span>
+          </div>
+          <span className="font-mono text-[11px] opacity-65 tabular-nums">{elapsed}s</span>
+        </div>
+        <div className="text-[11px] opacity-75">{info.detail}</div>
+        {info.slowHint && (
+          <div className="flex items-start gap-1.5 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{info.slowHint}</span>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => onChangeModalMode('minimized')}
+            className="rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-black/5"
+            style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+          >
+            先回正文阅读（后台继续查）
+          </button>
+          {info.canCancel && msgId && (
+            <button
+              type="button"
+              disabled={Boolean(cancellingIds[msgId])}
+              onClick={() => void handleCancelMessage(msgId, tid)}
+              className="rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+            >
+              {cancellingIds[msgId] ? '取消中…' : '取消排队'}
+            </button>
+          )}
+          {notifPerm === 'default' && (
+            <button
+              type="button"
+              onClick={() => void handleRequestDesktopNotif()}
+              className="ml-auto flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] opacity-70 hover:opacity-100"
+            >
+              <Bell className="h-3 w-3" />
+              完成后桌面提醒
+            </button>
+          )}
+          {isLive && meta?.protocol !== 'gemini_dock' && (
+            <button
+              type="button"
+              onClick={() => abortMapRef.current[tid]?.abort()}
+              className="ml-auto flex items-center gap-1 rounded-lg bg-rose-500 px-2 py-1 text-[11px] text-white"
+            >
+              <Square className="h-3 w-3" />
+              停止
+            </button>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <>
+      {/* Persistent Modal Layer (Hidden instead of unmounted when minimized/closed to keep streams alive) */}
+      {isOpen && (
+        <div
+          data-wd-modal="true"
+          className={`fixed inset-0 z-50 flex justify-center bg-black/40 backdrop-blur-[2px] ${
+            isMax ? 'items-stretch p-2 sm:p-3' : 'items-start p-3 pt-[6vh] sm:p-4 sm:pt-[7vh]'
+          }`}
+          onPointerDown={(e) => {
+            backdropPointerDownRef.current = e.target === e.currentTarget
+          }}
+          onClick={(e) => {
+            if (backdropPointerDownRef.current && e.target === e.currentTarget) {
+              const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
+              onChangeModalMode(hasSession ? 'minimized' : 'closed')
+            }
+            backdropPointerDownRef.current = false
+          }}
+        >
+          <div
+            className={`flex w-full flex-col overflow-hidden rounded-2xl border shadow-2xl transition-all ${
+              isMax ? 'h-full max-w-none' : 'max-h-[84vh] max-w-3xl'
+            }`}
+            style={{
+              backgroundColor: 'var(--wd-surface)',
+              borderColor: 'var(--wd-border)',
+              color: 'var(--wd-ink)',
+            }}
+          >
+            {/* Unified Omnibox Header */}
+            <div
+              className="flex items-center gap-2 border-b px-3.5 py-2.5"
+              style={{ borderColor: 'var(--wd-border)' }}
+            >
+              {composerMode === 'research' ? (
+                <Globe className="h-4 w-4 shrink-0 text-sky-500" />
+              ) : (
+                <Sparkles className="h-4 w-4 shrink-0 text-amber-500" />
+              )}
+              <input
+                ref={omniInputRef}
+                type="text"
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value)
+                  setHitsCollapsed(false)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    handleOmniSubmit()
+                  }
+                }}
+                placeholder={
+                  scopeType === 'wiki'
+                    ? `在「${wikiName}」用自然语言提问或检索…（打字直跳 · 回车先快整合）`
+                    : scopeType === 'filing'
+                      ? `围绕当前财报${filingContext?.pageNumber ? ` p.${filingContext.pageNumber}` : ''}提问或查全库…`
+                      : `围绕当前稿件提问或查「${wikiName}」…`
+                }
+                className="min-w-0 flex-1 bg-transparent text-sm outline-none"
+              />
+              {searchLoading && <Loader2 className="h-4 w-4 shrink-0 animate-spin opacity-60" />}
+
+              {activeThread && messages.some((m) => m.role === 'assistant' && m.status === 'done') && (
+                <button
+                  type="button"
+                  onClick={() => onOpenWritebackThread(activeThread)}
+                  title="将整场研究会话整理沉淀到 Wiki"
+                  className="hidden sm:inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-semibold hover:bg-black/5"
+                  style={{
+                    borderColor: 'var(--wd-accent)',
+                    backgroundColor: 'var(--wd-accent-soft)',
+                    color: 'var(--wd-accent)',
+                  }}
+                >
+                  <FilePlus2 className="h-3.5 w-3.5" />
+                  整理入库
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => onChangeModalMode(isMax ? 'compact' : 'maximized')}
+                title={isMax ? '还原小窗 (⌘⇧F)' : '最大化深聊 (⌘⇧F)'}
+                className="rounded-lg border p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
+                style={{ borderColor: 'var(--wd-border)' }}
+              >
+                {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
+                  onChangeModalMode(hasSession ? 'minimized' : 'closed')
+                }}
+                title="收起到后台保活（不断流 · Esc）"
+                className="rounded-lg border p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
+                style={{ borderColor: 'var(--wd-border)' }}
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Mode + Context Subbar */}
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px]"
+              style={{
+                backgroundColor: 'var(--wd-surface-soft)',
+                borderColor: 'var(--wd-border)',
+                color: 'var(--wd-muted)',
+              }}
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['overview', 'qa', 'research'] as const).map((m) => {
+                  const active = composerMode === m
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setComposerMode(m)}
+                      className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium transition-colors"
+                      style={
+                        active
+                          ? m === 'research'
+                            ? {
+                                backgroundColor: 'rgba(14, 165, 233, 0.14)',
+                                borderColor: 'rgba(14, 165, 233, 0.6)',
+                                color: '#0284c7',
+                              }
+                            : {
+                                backgroundColor: 'var(--wd-accent-soft)',
+                                borderColor: 'var(--wd-accent)',
+                                color: 'var(--wd-accent)',
+                              }
+                          : { borderColor: 'var(--wd-border)' }
+                      }
+                    >
+                      {m === 'overview' && <Zap className="h-3 w-3" />}
+                      {m === 'qa' && <Sparkles className="h-3 w-3" />}
+                      {m === 'research' && <Globe className="h-3 w-3" />}
+                      {m === 'overview' ? '库内快整合' : m === 'qa' ? '库内追问' : '外网深挖'}
+                    </button>
+                  )
+                })}
+
+                <button
+                  type="button"
+                  onClick={onOpenRoutingSettings}
+                  title="点击切换场景模型路由"
+                  className="ml-1 truncate max-w-[160px] rounded px-1.5 py-0.5 opacity-75 hover:underline"
+                >
+                  {composerMode === 'overview'
+                    ? overviewRouteLabel
+                    : composerMode === 'research'
+                      ? researchRouteLabel
+                      : activeRouteLabel}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {currentPagePath && (
+                  <button
+                    type="button"
+                    onClick={() => setIncludeCurrentPage((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium"
+                    style={
+                      includeCurrentPage
+                        ? {
+                            backgroundColor: 'var(--wd-accent-soft)',
+                            borderColor: 'var(--wd-accent)',
+                            color: 'var(--wd-accent)',
+                          }
+                        : { borderColor: 'var(--wd-border)', borderStyle: 'dashed' }
+                    }
+                  >
+                    <span className="truncate max-w-[140px]">
+                      {includeCurrentPage
+                        ? scopeType === 'filing' && filingContext?.pageNumber
+                          ? `📎 财报 p.${filingContext.pageNumber}`
+                          : scopeType === 'inbox'
+                            ? `📎 稿件：${scopeLabel}`
+                            : `📎 ${currentPageTitle || scopeLabel}`
+                        : '+ 带入当前页'}
+                    </span>
+                    {includeCurrentPage && <X className="h-3 w-3" />}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Body Split (History Sidebar shown in Maximized Mode) */}
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              {isMax && (
+                <aside
+                  className="hidden w-[220px] shrink-0 flex-col border-r p-2.5 md:flex overflow-y-auto space-y-2"
+                  style={{
+                    backgroundColor: 'var(--wd-surface-soft)',
+                    borderColor: 'var(--wd-border)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectThread(null)
+                      setQuery('')
+                      setHitsCollapsed(false)
+                      setOverviewExpanded(false)
+                      omniInputRef.current?.focus()
+                    }}
+                    className="flex w-full items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-white"
+                    style={{ backgroundColor: 'var(--wd-accent)' }}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    新研究提问
+                  </button>
+                  <div className="px-1 pt-1 text-[10px] font-semibold uppercase tracking-wider opacity-55">
+                    历史会话（{threads.length}）
+                  </div>
+                  <div className="space-y-1">
+                    {threads.map((t) => {
+                      const active = activeThread?.id === t.id
+                      const running = runningBadgeItems.some((r) => r.threadId === t.id)
+                      return (
+                        <div
+                          key={t.id}
+                          className="group flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: 'var(--wd-accent-soft)',
+                                  borderColor: 'var(--wd-accent)',
+                                  color: 'var(--wd-accent)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--wd-surface)',
+                                  borderColor: 'var(--wd-border)',
+                                }
+                          }
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onSelectThread(t.id)}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                          >
+                            {running && (
+                              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500" />
+                            )}
+                            <span className="truncate">{t.title}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteThread(t.id)}
+                            title="删除会话"
+                            className="hidden shrink-0 opacity-50 hover:text-rose-500 hover:opacity-100 group-hover:block"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </aside>
+              )}
+
+              {/* Right Main Single-Flow Stream */}
+              <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5">
+                  {webRouteError && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50/90 px-3 py-2 text-xs text-amber-800">
+                      <span>{webRouteError}</span>
+                      <button
+                        type="button"
+                        onClick={onOpenRoutingSettings}
+                        className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                      >
+                        前往设置配置联网路由
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Empty state: Resume last thread + Quick presets */}
+                  {!query.trim() && !activeThread && !currentLive && (
+                    <div className="space-y-3">
+                      {threads.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-semibold opacity-55">
+                            继续上次研究
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onSelectThread(threads[0].id)}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed px-3.5 py-2.5 text-left text-xs transition-colors hover:border-blue-400"
+                            style={{
+                              backgroundColor: 'var(--wd-accent-soft)',
+                              borderColor: 'var(--wd-accent)',
+                            }}
+                          >
+                            <span className="truncate font-semibold" style={{ color: 'var(--wd-accent)' }}>
+                              ✦ {threads[0].title}
+                            </span>
+                            <kbd className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px]">
+                              ⌘J
+                            </kbd>
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold opacity-55">
+                          {scopeType === 'filing'
+                            ? '财报精读快捷指令'
+                            : scopeType === 'inbox'
+                              ? '收件箱审稿快捷指令'
+                              : '快捷研究指令'}
+                        </div>
+                        <div className="grid gap-1.5 sm:grid-cols-2">
+                          {scopeType === 'wiki' &&
+                            presets.map((p) => (
+                              <button
+                                key={p.id}
+                                type="button"
+                                onClick={() =>
+                                  void sendTurn({
+                                    question: p.prompt,
+                                    presetId: p.id,
+                                    mode: 'overview',
+                                    newThread: true,
+                                  })
+                                }
+                                className="rounded-xl border px-3 py-2 text-left text-xs transition-colors hover:border-blue-400"
+                                style={{
+                                  backgroundColor: 'var(--wd-surface-soft)',
+                                  borderColor: 'var(--wd-border)',
+                                }}
+                              >
+                                <div className="font-semibold">✦ {p.label}</div>
+                              </button>
+                            ))}
+                          {scopeType === 'filing' &&
+                            DEFAULT_FILING_PROMPTS.map((p) => (
+                              <button
+                                key={p}
+                                type="button"
+                                onClick={() => void sendTurn({ question: p, mode: 'qa' })}
+                                className="rounded-xl border px-3 py-2 text-left text-xs transition-colors hover:border-blue-400"
+                                style={{
+                                  backgroundColor: 'var(--wd-surface-soft)',
+                                  borderColor: 'var(--wd-border)',
+                                }}
+                              >
+                                ✦ {p}
+                              </button>
+                            ))}
+                          {scopeType === 'inbox' &&
+                            DEFAULT_INBOX_PROMPTS.map((p) => (
+                              <button
+                                key={p}
+                                type="button"
+                                onClick={() => void sendTurn({ question: p, mode: 'qa' })}
+                                className="rounded-xl border px-3 py-2 text-left text-xs transition-colors hover:border-blue-400"
+                                style={{
+                                  backgroundColor: 'var(--wd-surface-soft)',
+                                  borderColor: 'var(--wd-border)',
+                                }}
+                              >
+                                ✦ {p}
+                              </button>
+                            ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Typing banner (zero LLM cost until Enter) */}
+                  {query.trim() && !isOverviewActive && !activeThread && !currentLive && (
+                    <button
+                      type="button"
+                      onClick={handleOmniSubmit}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed px-3.5 py-2.5 text-left transition-colors hover:border-solid"
+                      style={{
+                        borderColor: 'var(--wd-accent)',
+                        backgroundColor: 'var(--wd-accent-soft)',
+                      }}
+                    >
+                      <div>
+                        <div className="text-xs font-bold" style={{ color: 'var(--wd-accent)' }}>
+                          ✦ 按 Enter 触发快模型整合：「{query.trim()}」
+                        </div>
+                        <div className="text-[11px] opacity-70">
+                          打字时仅跑本地极速检索，点击下方命中可零延迟直跳；回车即在上方整合并诊断缺口
+                        </div>
+                      </div>
+                      <kbd className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px]">
+                        Enter
+                      </kbd>
+                    </button>
+                  )}
+
+                  {/* Upper Half: Google AI Overview Card */}
+                  {(overviewMsg || currentLive?.mode === 'overview') && (() => {
+                    const text = overviewMsg ? overviewMsg.content : currentLive?.text || ''
+                    const cits = overviewMsg ? overviewMsg.citations : currentLive?.citations || []
+                    const isRunning = overviewMsg
+                      ? overviewMsg.status === 'running'
+                      : Boolean(currentLive && !currentLive.error)
+                    const hasGap = Boolean(overviewMsg?.meta?.has_gap)
+                    const errTxt =
+                      overviewMsg?.status === 'error'
+                        ? overviewMsg.content
+                        : currentLive?.error || ''
+
+                    return (
+                      <section
+                        className="rounded-xl border p-3.5 space-y-2.5"
+                        style={{
+                          borderColor: 'var(--wd-accent)',
+                          backgroundColor: 'var(--wd-accent-soft)',
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold" style={{ color: 'var(--wd-accent)' }}>
+                          <span className="flex items-center gap-1.5">
+                            <Zap className="h-3.5 w-3.5" />
+                            快模型预整合（{cits.length} 篇命中笔记）
+                          </span>
+                          <div className="flex items-center gap-2 text-[11px] font-normal">
+                            {isRunning ? (
+                              <span className="flex items-center gap-1">
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                                生成中…
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setOverviewExpanded((v) => !v)}
+                                className="rounded border px-2 py-0.5 hover:bg-black/5"
+                                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                              >
+                                {overviewExpanded ? '收折' : '展开全文'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {errTxt ? (
+                          <div className="rounded-lg bg-rose-500/10 p-2.5 text-xs text-rose-700">
+                            {errTxt}
+                          </div>
+                        ) : text ? (
+                          <div className={`relative ${!overviewExpanded && !isMax ? 'max-h-[220px] overflow-hidden' : ''}`}>
+                            <div className="ai-reply-prose text-xs">
+                              <MarkdownArticle
+                                markdown={linkifyAiWikilinks(text)}
+                                onNavigateWikilink={handleJumpAndMinimize}
+                                onResolveWikilink={(raw) => {
+                                  void onResolveWikilink(raw)
+                                  onChangeModalMode('minimized')
+                                }}
+                              />
+                            </div>
+                            {!overviewExpanded && !isMax && text.length > 260 && (
+                              <div
+                                className="pointer-events-none absolute inset-x-0 bottom-0 h-10"
+                                style={{
+                                  background:
+                                    'linear-gradient(transparent, var(--wd-accent-soft))',
+                                }}
+                              />
+                            )}
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-2 text-xs opacity-70">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            正在盘点库内已有记录并诊断缺口…
+                          </div>
+                        )}
+
+                        {/* Gap Diagnosis Callout */}
+                        {!isRunning && hasGap && (
+                          <div className="rounded-xl border border-dashed border-amber-400/80 bg-amber-500/10 p-2.5 space-y-2 text-xs">
+                            <div className="flex items-center gap-1.5 font-bold text-amber-700 dark:text-amber-300">
+                              <AlertTriangle className="h-3.5 w-3.5" />
+                              检测到知识库缺口（建议外网深挖补齐一手资料）
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleStartWebResearch()}
+                                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/70 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-700 hover:bg-sky-500/25 dark:text-sky-300"
+                              >
+                                <Globe className="h-3.5 w-3.5" />
+                                开启外网深挖研究
+                              </button>
+                              {!isMax && (
+                                <button
+                                  type="button"
+                                  onClick={() => onChangeModalMode('maximized')}
+                                  className="rounded-lg border px-2.5 py-1 text-[11px] hover:bg-black/5"
+                                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                                >
+                                  最大化继续追问
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {overviewMsg && overviewMsg.status === 'done' && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[11px]" style={{ borderColor: 'var(--wd-border)' }}>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onOpenWritebackMessage(overviewMsg)}
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold hover:underline"
+                                style={{ backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)' }}
+                              >
+                                <FilePlus2 className="h-3 w-3" />
+                                沉淀到 Wiki
+                              </button>
+                              {!hasGap && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartWebResearch()}
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium text-sky-600 hover:underline"
+                                >
+                                  <Globe className="h-3 w-3" />
+                                  仍要外网核查
+                                </button>
+                              )}
+                            </div>
+                            <span className="opacity-55">{overviewMsg.model_label}</span>
+                          </div>
+                        )}
+                      </section>
+                    )
+                  })()}
+
+                  {/* Multi-turn Conversation Bubbles (Research / QA Follow-ups) */}
+                  {otherMessages.map((msg) => {
+                    if (msg.role === 'user') {
+                      return (
+                        <div key={msg.id} className="flex flex-col items-end space-y-1">
+                          {msg.quote && (
+                            <div
+                              className="max-w-[90%] rounded-xl border-l-2 px-3 py-1.5 text-[11px] opacity-80 line-clamp-3"
+                              style={{
+                                backgroundColor: 'var(--wd-surface-soft)',
+                                borderColor: 'var(--wd-accent)',
+                              }}
+                            >
+                              “{msg.quote}”
+                            </div>
+                          )}
+                          <div
+                            className="max-w-[88%] rounded-2xl rounded-tr-sm px-3.5 py-2 text-xs leading-relaxed text-white whitespace-pre-wrap"
+                            style={{ backgroundColor: 'var(--wd-accent)' }}
+                          >
+                            {msg.content}
+                          </div>
+                        </div>
+                      )
+                    }
+
+                    if (msg.status === 'running') {
+                      return (
+                        <div key={msg.id}>
+                          {renderResearchProgressCard(msg.meta, msg.id, msg.thread_id, msg.created_at, false)}
+                        </div>
+                      )
+                    }
+
+                    const citsOpen = expandedCits[msg.id] ?? false
+                    const isWeb = msg.mode === 'research'
+                    return (
+                      <div
+                        key={msg.id}
+                        className="rounded-2xl border p-3.5 space-y-2.5"
+                        style={{
+                          backgroundColor: 'var(--wd-surface-soft)',
+                          borderColor: isWeb ? 'rgba(14, 165, 233, 0.5)' : 'var(--wd-border)',
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="flex items-center gap-1.5 font-semibold" style={isWeb ? { color: '#0284c7' } : undefined}>
+                            {isWeb ? <Globe className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5 text-amber-500" />}
+                            {isWeb ? '外网深挖查证' : '库内回答'}
+                          </span>
+                          {msg.citations && msg.citations.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setExpandedCits((prev) => ({ ...prev, [msg.id]: !citsOpen }))}
+                              className="flex items-center gap-1 opacity-75 hover:opacity-100"
+                            >
+                              {citsOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                              <BookOpen className="h-3 w-3" />
+                              引用 {msg.citations.length} 篇
+                            </button>
+                          )}
+                        </div>
+                        {citsOpen && msg.citations && (
+                          <div className="flex flex-wrap gap-1.5 border-b pb-2" style={{ borderColor: 'var(--wd-border)' }}>
+                            {msg.citations.map((c) => (
+                              <button
+                                key={c.rel_path}
+                                type="button"
+                                onClick={() => handleJumpAndMinimize(c.rel_path)}
+                                className="rounded px-2 py-0.5 text-[10px] font-medium hover:underline"
+                                style={{ backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }}
+                              >
+                                {c.title}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {msg.status === 'error' || msg.status === 'cancelled' ? (
+                          <div className="space-y-2">
+                            <div className="rounded-lg border border-rose-300 bg-rose-50/80 p-2.5 text-xs text-rose-700">
+                              {msg.content || (msg.status === 'cancelled' ? '已取消排队' : '请求失败')}
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleStartWebResearch()}
+                                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-black/5"
+                                style={{ borderColor: 'var(--wd-border)' }}
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                一键重试
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const idx = messages.findIndex((m) => m.id === msg.id)
+                                  const prevUser = idx > 0 ? messages[idx - 1] : null
+                                  handleRetryWithT3(prevUser?.content || activeThread?.title || '')
+                                }}
+                                className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700"
+                              >
+                                改用 T3 Code 查证
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="ai-reply-prose">
+                            <MarkdownArticle
+                              markdown={linkifyAiWikilinks(msg.content)}
+                              onNavigateWikilink={handleJumpAndMinimize}
+                              onResolveWikilink={(raw) => {
+                                void onResolveWikilink(raw)
+                                onChangeModalMode('minimized')
+                              }}
+                            />
+                          </div>
+                        )}
+                        {msg.status === 'done' && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-1.5 text-[11px]" style={{ borderColor: 'var(--wd-border)' }}>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onOpenWritebackMessage(msg)}
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold hover:underline"
+                                style={{ backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }}
+                              >
+                                <FilePlus2 className="h-3 w-3" />
+                                沉淀本条
+                              </button>
+                              {isWeb && activeThread && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenWritebackThread(activeThread)}
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold text-emerald-700 hover:underline dark:text-emerald-300"
+                                >
+                                  整理整场入库
+                                </button>
+                              )}
+                            </div>
+                            <span className="text-[10px] opacity-50">{msg.model_label}</span>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+
+                  {/* Active live stream bubble for non-overview turns */}
+                  {currentLive && currentLive.mode !== 'overview' && (
+                    <div className="space-y-2">
+                      {currentLive.question && !messages.some((m) => m.role === 'user' && m.content === currentLive.question) && (
+                        <div className="flex flex-col items-end">
+                          <div
+                            className="max-w-[88%] rounded-2xl rounded-tr-sm px-3.5 py-2 text-xs text-white"
+                            style={{ backgroundColor: 'var(--wd-accent)' }}
+                          >
+                            {currentLive.question}
+                          </div>
+                        </div>
+                      )}
+                      {currentLive.error ? (
+                        <div className="rounded-xl border border-rose-300 bg-rose-50/90 p-3 text-xs text-rose-700">
+                          {currentLive.error}
+                        </div>
+                      ) : currentLive.text ? (
+                        <div
+                          className="rounded-2xl border p-3.5 ai-reply-prose"
+                          style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+                        >
+                          <MarkdownArticle
+                            markdown={linkifyAiWikilinks(currentLive.text)}
+                            onNavigateWikilink={handleJumpAndMinimize}
+                            onResolveWikilink={(raw) => {
+                              void onResolveWikilink(raw)
+                              onChangeModalMode('minimized')
+                            }}
+                          />
+                        </div>
+                      ) : (
+                        renderResearchProgressCard(
+                          currentLive.meta,
+                          currentLive.messageId,
+                          activeThread?.id || '',
+                          undefined,
+                          true
+                        )
+                      )}
+                    </div>
+                  )}
+
+                  {/* Lower Half: Native Hybrid Search Results */}
+                  {searchError && <div className="text-xs text-rose-500">{searchError}</div>}
+                  {searchResult && (searchResult.page_hits.length > 0 || searchResult.content_hits.length > 0) && (
+                    <section className="space-y-2 pt-1">
+                      <div className="flex items-center justify-between text-[11px] font-semibold opacity-65">
+                        <button
+                          type="button"
+                          onClick={() => setHitsCollapsed((v) => !v)}
+                          className="flex items-center gap-1 hover:opacity-100"
+                        >
+                          {shouldShowHitsExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          <Search className="h-3 w-3" />
+                          <span>
+                            库内搜索结果（{searchResult.page_hits.length + searchResult.content_hits.length} 条 · {searchResult.engine} · {searchResult.elapsed_ms}ms）
+                          </span>
+                        </button>
+                        <div className="flex items-center gap-1">
+                          {(['auto', 'zg', 'lexical'] as const).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              disabled={m === 'zg' && !hasZgIndex}
+                              onClick={() => setSearchMode(m)}
+                              className="rounded px-1.5 py-0.5 text-[10px] disabled:opacity-40"
+                              style={
+                                searchMode === m
+                                  ? { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
+                                  : undefined
+                              }
+                            >
+                              {m === 'auto' ? '混合' : m === 'zg' ? 'zg' : '文本'}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {shouldShowHitsExpanded && (
+                        <div className="space-y-2">
+                          {searchResult.page_hits.length > 0 && (
+                            <div className="space-y-1">
+                              {searchResult.page_hits.map((hit) => (
+                                <button
+                                  key={hit.rel_path}
+                                  type="button"
+                                  onClick={() => handleJumpAndMinimize(hit.rel_path)}
+                                  className="flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left transition-colors hover:border-blue-400/60"
+                                  style={{
+                                    backgroundColor: 'var(--wd-surface-soft)',
+                                    borderColor: 'var(--wd-border)',
+                                  }}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5 text-xs font-semibold">
+                                      <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                                      <span className="truncate">{hit.title}</span>
+                                      {hit.page_type && (
+                                        <span
+                                          className="rounded px-1.5 py-0.5 text-[10px]"
+                                          style={{ backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }}
+                                        >
+                                          {hit.page_type}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="truncate pl-5 text-[10px] opacity-55">{hit.rel_path}</div>
+                                  </div>
+                                  <ExternalLink className="h-3 w-3 shrink-0 opacity-40" />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {searchResult.content_hits.length > 0 && (
+                            <div className="space-y-1.5">
+                              {searchResult.content_hits.map((hit, idx) => (
+                                <button
+                                  key={`${hit.rel_path}-${hit.line_start}-${idx}`}
+                                  type="button"
+                                  onClick={() => handleJumpAndMinimize(hit.rel_path)}
+                                  className="block w-full rounded-xl border p-2.5 text-left transition-colors hover:border-blue-400/60"
+                                  style={{
+                                    backgroundColor: 'var(--wd-surface-soft)',
+                                    borderColor: 'var(--wd-border)',
+                                  }}
+                                >
+                                  <div className="mb-1 flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="font-semibold" style={{ color: 'var(--wd-accent)' }}>
+                                      {hit.title}
+                                      {hit.heading ? ` · ${hit.heading}` : ''}
+                                    </span>
+                                    <span className="font-mono text-[10px] opacity-50">
+                                      {hit.rel_path}:{hit.line_start}
+                                    </span>
+                                  </div>
+                                  <div className="line-clamp-2 text-[11px] opacity-80 leading-relaxed">
+                                    {hit.snippet}
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </section>
+                  )}
+
+                  <div ref={streamEndRef} />
+                </div>
+
+                {/* Follow-up Composer Dock */}
+                {(activeThread || currentLive || pendingQuote || isMax) && (
+                  <div
+                    className="border-t p-2.5 space-y-1.5"
+                    style={{
+                      backgroundColor: 'var(--wd-surface-soft)',
+                      borderColor: 'var(--wd-border)',
+                    }}
+                  >
+                    {pendingQuote && (
+                      <div
+                        className="flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1 text-[11px]"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      >
+                        <span className="line-clamp-2 opacity-80">引用：{pendingQuote}</span>
+                        <button type="button" onClick={onClearQuote} className="opacity-60 hover:opacity-100">
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                    <div
+                      className="flex items-end gap-2 rounded-xl border p-2"
+                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                    >
+                      <textarea
+                        ref={followupRef}
+                        rows={isMax ? 2 : 1}
+                        value={followupInput}
+                        onChange={(e) => setFollowupInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                            e.preventDefault()
+                            handleFollowupSubmit()
+                          }
+                        }}
+                        placeholder={
+                          composerMode === 'research'
+                            ? '继续外网深挖追问（异步执行，可按 Esc 回正文阅读）…'
+                            : '顺着结论继续追问…（Enter 发送 · Esc 收起保活）'
+                        }
+                        className="flex-1 resize-none bg-transparent text-xs outline-none leading-relaxed"
+                      />
+                      <button
+                        type="button"
+                        disabled={!followupInput.trim()}
+                        onClick={handleFollowupSubmit}
+                        className="shrink-0 rounded-lg p-2 text-white disabled:opacity-40"
+                        style={{ backgroundColor: composerMode === 'research' ? '#0284c7' : 'var(--wd-accent)' }}
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Docked WeChat-style Background Pill (Desktop) */}
+      {!isOpen && bgSummary.visible && (
+        <div className="fixed right-5 bottom-5 z-40 hidden lg:flex flex-col items-end gap-2">
+          {multiListOpen && runningBadgeItems.length > 1 && (
+            <div
+              className="w-64 rounded-xl border p-2 shadow-xl space-y-1 text-xs"
+              style={{
+                backgroundColor: 'var(--wd-surface)',
+                borderColor: 'var(--wd-border)',
+              }}
+            >
+              {runningBadgeItems.map((item) => (
+                <button
+                  key={item.messageId}
+                  type="button"
+                  onClick={() => {
+                    onSelectThread(item.threadId)
+                    setMultiListOpen(false)
+                    onChangeModalMode('compact')
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-black/5"
+                >
+                  <span className="truncate">{item.title}</span>
+                  <span className="shrink-0 font-mono text-[10px] opacity-65">
+                    {item.stage === 'queued' ? '排队' : `${item.elapsedSec}s`}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (runningBadgeItems.length > 1) {
+                setMultiListOpen((v) => !v)
+                return
+              }
+              if (bgSummary.targetThreadId) {
+                onSelectThread(bgSummary.targetThreadId)
+              }
+              onChangeModalMode('compact')
+            }}
+            className="flex items-center gap-2 rounded-full border px-3.5 py-2 text-xs font-semibold shadow-xl backdrop-blur-md transition-transform hover:-translate-y-0.5"
+            style={{
+              backgroundColor: 'var(--wd-surface)',
+              borderColor:
+                bgSummary.level === 'done'
+                  ? 'rgba(16, 185, 129, 0.7)'
+                  : bgSummary.level === 'running'
+                    ? 'rgba(245, 158, 11, 0.7)'
+                    : 'var(--wd-accent)',
+            }}
+          >
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                bgSummary.level === 'done'
+                  ? 'bg-emerald-500'
+                  : bgSummary.level === 'running'
+                    ? 'animate-pulse bg-amber-500'
+                    : 'bg-sky-500'
+              }`}
+            />
+            <span className="max-w-[240px] truncate">{bgSummary.label}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Mobile / Touch Unified Floating Action Button */}
+      {isCoarseOrNarrow && (!isOpen || Boolean(coarseSelection)) && (
+        <button
+          type="button"
+          onClick={() => {
+            if (coarseSelection) {
+              onAskSelectionFromFab()
+            } else if (bgSummary.visible && bgSummary.targetThreadId) {
+              onSelectThread(bgSummary.targetThreadId)
+              onChangeModalMode('compact')
+            } else {
+              onChangeModalMode('compact')
+            }
+          }}
+          className="fixed right-4 bottom-5 z-30 flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold text-white shadow-xl transition-transform active:scale-95 lg:hidden"
+          style={{
+            backgroundColor: coarseSelection
+              ? '#D97706'
+              : bgSummary.level === 'done'
+                ? '#059669'
+                : 'var(--wd-accent)',
+          }}
+        >
+          {bgSummary.level === 'running' && !coarseSelection ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Sparkles className="h-4 w-4" />
+          )}
+          <span>
+            {coarseSelection
+              ? `引用选中提问 (${coarseSelection.length}字${
+                  scopeType === 'filing' && filingContext?.pageNumber ? ` · p.${filingContext.pageNumber}` : ''
+                })`
+              : bgSummary.level === 'running'
+                ? `运行中 · ${runningBadgeItems[0]?.elapsedSec || 0}s`
+                : bgSummary.level === 'done'
+                  ? '研究已完成 · 查看'
+                  : '问库 / 检索'}
+          </span>
+        </button>
+      )}
+    </>
+  )
+}

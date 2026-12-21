@@ -373,7 +373,7 @@ export function WikiSidebar({
             >
               <span className="flex items-center gap-1.5">
                 <Search className="h-3.5 w-3.5" />
-                {activeWiki?.has_zg_index ? '语义 / 全文检索...' : '全库检索...'}
+                {activeWiki?.has_zg_index ? '问知识库 / 检索...' : '问知识库 / 全文...'}
               </span>
               <kbd className="rounded px-1.5 py-0.5 text-[10px] font-mono opacity-65 bg-black/5">
                 ⌘K
