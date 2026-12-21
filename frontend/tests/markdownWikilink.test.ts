@@ -45,4 +45,24 @@ test('linkifyAiWikilinks converts plain and backtick-wrapped wikilinks and bare 
     linkifyAiWikilinks('详见 `[[filing:hk00700/00700_腾讯控股_2025_an.pdf|腾讯2025年报]]`'),
     '详见 [📄 腾讯2025年报](#filing-open/hk00700%2F00700_%E8%85%BE%E8%AE%AF%E6%8E%A7%E8%82%A1_2025_an.pdf)'
   )
+
+  assert.equal(
+    linkifyAiWikilinks('外部 [WSJ](https://blogs.wsj.com/test) 与 [[wiki:yapex_ob/entities/苹果.md|苹果3R]]'),
+    '外部 [WSJ](https://blogs.wsj.com/test) 与 [↗ 苹果3R](#cross-wiki/yapex_ob/entities%2F%E8%8B%B9%E6%9E%9C.md)'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('财报 [AAPL_2016.txt](file:///Users/Shared/workspace/ir-materials/usAAPL/AAPL_2016.txt)'),
+    '财报 [📄 AAPL_2016.txt](#filing-open/usAAPL%2FAAPL_2016.txt)'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('原文 `~/workspace/ir-materials/usAAPL/AAPL_2016.txt`'),
+    '原文 [📄 AAPL_2016.txt](#filing-open/usAAPL%2FAAPL_2016.txt)'
+  )
+
+  assert.equal(
+    linkifyAiWikilinks('跨库 [苹果3R](file:///Users/Shared/workspace/yapex_ob/entities/苹果.md)'),
+    '跨库 [↗ 苹果3R](#cross-wiki/yapex_ob/entities%2F%E8%8B%B9%E6%9E%9C.md)'
+  )
 })

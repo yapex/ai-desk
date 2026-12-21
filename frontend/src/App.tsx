@@ -749,9 +749,9 @@ export default function App() {
     notifyToast(`未找到可阅读的 Wiki 页面：${base}`)
   }
 
-  const handleOpenFilingFromDesk = async (relPath: string) => {
+  const buildFilingMaterialItem = (relPath: string): FilingMaterialItem | null => {
     const clean = (relPath || '').replace(/^filing:/i, '').split('#')[0].trim()
-    if (!clean) return
+    if (!clean) return null
     const parts = clean.split('/')
     const code = parts[0] || ''
     const fileName = parts[parts.length - 1] || clean
@@ -764,10 +764,7 @@ export default function App() {
         : clean.toLowerCase().includes('/transcripts/') || clean.toLowerCase().includes('transcript')
           ? 'transcript'
           : 'report'
-    recordQaJumpAnchor(title)
-    const hasSession = Boolean(activeThread || activeTasks.length > 0)
-    setModalMode(hasSession ? 'minimized' : 'closed')
-    const item: FilingMaterialItem = {
+    return {
       rel_path: clean,
       name: fileName,
       title,
@@ -777,11 +774,64 @@ export default function App() {
       size_bytes: 0,
       mtime: 0,
     }
+  }
+
+  const handleOpenFilingFromDesk = async (relPath: string) => {
+    const item = buildFilingMaterialItem(relPath)
+    if (!item) return
+    recordQaJumpAnchor(item.title)
+    const hasSession = Boolean(activeThread || activeTasks.length > 0)
+    setModalMode(hasSession ? 'minimized' : 'closed')
     await openFilingMaterial(
       item,
       activeTab === 'wiki' ? currentPath : '',
       activeTab === 'wiki' ? pageData?.title || '' : ''
     )
+  }
+
+  const handleOpenFilingFromPage = async (relPath: string) => {
+    const item = buildFilingMaterialItem(relPath)
+    if (!item) return
+    await openFilingMaterial(
+      item,
+      activeTab === 'wiki' ? currentPath : '',
+      activeTab === 'wiki' ? pageData?.title || '' : ''
+    )
+  }
+
+  const handleOpenCrossWikiLink = async (
+    targetWikiId: string,
+    relPath: string,
+    anchor?: string,
+    fromDesk = false
+  ) => {
+    const cleanWid = (targetWikiId || '').trim()
+    const cleanRel = (relPath || '').trim()
+    if (!cleanWid || !cleanRel) return
+    if (cleanWid === activeWikiId) {
+      if (fromDesk) {
+        await handleNavigateFromDesk(cleanRel)
+      } else {
+        await handleSelectPage(cleanRel, anchor)
+      }
+      return
+    }
+    const targetWiki = wikis.find((w) => w.id === cleanWid)
+    if (!targetWiki) {
+      notifyToast(`未挂载目标知识库：${cleanWid}`)
+      return
+    }
+    if (fromDesk) {
+      recordQaJumpAnchor(cleanRel.split('/').pop() || cleanRel)
+      const hasSession = Boolean(activeThread || activeTasks.length > 0)
+      setModalMode(hasSession ? 'minimized' : 'closed')
+    }
+    setActiveTab('wiki')
+    setActiveInboxDoc(null)
+    setActiveFiling(null)
+    setActiveWikiId(cleanWid)
+    await loadWikiTreeAndEntry(cleanWid, cleanRel)
+    notifyToast(`已切换到「${targetWiki.name}」`)
   }
 
   const handleChangeTheme = async (nextTheme: ReaderTheme) => {
@@ -932,14 +982,21 @@ export default function App() {
         page_type: 'research',
       })
       const run = res.run
+      const targetPaths = run.target_paths || []
       const targetPath =
-        (run.target_paths || []).find(
+        targetPaths.find(
           (p) => p.endsWith('.md') && !p.endsWith('log.md') && !p.endsWith('index.md')
-        ) || (run.target_paths || [])[0] || ''
+        ) || targetPaths[0] || ''
+      const chartCount = targetPaths.filter((p) => /\.html?$/i.test(p)).length
+      const hasTranscript = targetPaths.some((p) => p.includes('-对话实录.md'))
+      const extras: string[] = []
+      if (hasTranscript) extras.push('含对话实录')
+      if (chartCount > 0) extras.push(`${chartCount} 张交互图表`)
+      const extraLabel = extras.length > 0 ? `（${extras.join(' · ')}）` : ''
       const title = res.draft?.title || run.title || thread.title
       await loadWikiTreeAndEntry(activeWikiId, currentPath, true)
       notifyToast(
-        `已总结保存整场对话：《${title}》`,
+        `已完整保存整场对话${extraLabel}：《${title}》`,
         targetPath ? '打开笔记' : undefined,
         targetPath ? () => void handleNavigateFromDesk(targetPath) : undefined
       )
@@ -1334,6 +1391,8 @@ export default function App() {
             onSelectionChangeCoarse={setCoarseSelection}
             onOpenThread={(tid) => void handleSelectThread(tid)}
             onOpenFiling={(mat) => void openFilingMaterial(mat)}
+            onOpenFilingLink={(rel) => void handleOpenFilingFromPage(rel)}
+            onOpenCrossWikiLink={(wid, rel, anc) => void handleOpenCrossWikiLink(wid, rel, anc, false)}
           />
         ) : activeTab === 'filings' ? (
           activeFiling ? (
@@ -1493,6 +1552,7 @@ export default function App() {
         onNavigateWikilink={(p) => void handleNavigateFromDesk(p)}
         onResolveWikilink={(raw) => void handleResolveAiLink(raw)}
         onOpenFilingLink={(rel) => void handleOpenFilingFromDesk(rel)}
+        onOpenCrossWikiLink={(wid, rel, anc) => void handleOpenCrossWikiLink(wid, rel, anc, true)}
         onOpenWritebackMessage={handleOpenWritebackFromMessage}
         onOpenWritebackThread={handleOpenWritebackFromThread}
         onQuickSaveThread={handleQuickSaveThread}

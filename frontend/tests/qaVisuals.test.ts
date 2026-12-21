@@ -8,6 +8,7 @@ import {
   buildVisualThemePayload,
   clampVisualFrameHeight,
   extractMessageVisuals,
+  isSafeVisualUrl,
 } from '../src/utils/qaVisuals.ts'
 
 test('clampVisualFrameHeight clamps bounds and falls back on invalid inputs', () => {
@@ -101,4 +102,16 @@ test('extractMessageVisuals filters valid html visuals and rejects unsafe URLs',
   assert.equal(extracted[0].id, 'vis_ok1')
   assert.equal(extracted[0].title, '巴菲特苹果仓位对照')
   assert.equal(extracted[0].url, '/api/qa/visuals/vis_ok1')
+})
+
+test('isSafeVisualUrl allows QA visual snapshots and Wiki HTML assets while blocking unsafe URLs', () => {
+  assert.equal(isSafeVisualUrl('/api/qa/visuals/vis_abc123'), true)
+  assert.equal(
+    isSafeVisualUrl('/api/wikis/warren_buffett_wiki/asset?path=wiki/assets/qa-visuals/chart-vis_1.html'),
+    true
+  )
+  assert.equal(isSafeVisualUrl('/api/wikis/warren_buffett_wiki/asset?path=../../secret.html'), false)
+  assert.equal(isSafeVisualUrl('/api/wikis/warren_buffett_wiki/page?path=index.md'), false)
+  assert.equal(isSafeVisualUrl('javascript:alert(1)'), false)
+  assert.equal(isSafeVisualUrl('https://evil.example/x.html'), false)
 })

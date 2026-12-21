@@ -111,6 +111,7 @@ interface UnifiedDeskModalProps {
   onNavigateWikilink: (relPath: string) => void
   onResolveWikilink: (rawTarget: string) => void
   onOpenFilingLink?: (relPath: string) => void
+  onOpenCrossWikiLink?: (wikiId: string, relPath: string, anchor?: string) => void
   onOpenWritebackMessage: (msg: QAMessage) => void
   onOpenWritebackThread: (thread: QAThread) => void
   onQuickSaveThread?: (thread: QAThread) => Promise<{ run: WritebackRun; targetPath: string; title: string } | null>
@@ -200,6 +201,7 @@ export function UnifiedDeskModal({
   onNavigateWikilink,
   onResolveWikilink,
   onOpenFilingLink,
+  onOpenCrossWikiLink,
   onOpenWritebackMessage,
   onOpenWritebackThread,
   onQuickSaveThread,
@@ -2283,6 +2285,7 @@ export function UnifiedDeskModal({
                                   onNavigateWikilink={handleJumpAndMinimize}
                                   onResolveWikilink={(raw) => onResolveWikilink(raw)}
                                   onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
+                                  onOpenCrossWikiLink={(wid, rel, anc) => onOpenCrossWikiLink?.(wid, rel, anc)}
                                 />
                               </div>
                               {!overviewExpanded && !isMax && text.length > 260 && (
@@ -2524,6 +2527,7 @@ export function UnifiedDeskModal({
                                 onNavigateWikilink={handleJumpAndMinimize}
                                 onResolveWikilink={(raw) => onResolveWikilink(raw)}
                                 onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
+                                onOpenCrossWikiLink={(wid, rel, anc) => onOpenCrossWikiLink?.(wid, rel, anc)}
                               />
                             </div>
                           </div>
@@ -2600,6 +2604,7 @@ export function UnifiedDeskModal({
                             onNavigateWikilink={handleJumpAndMinimize}
                             onResolveWikilink={(raw) => onResolveWikilink(raw)}
                             onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
+                            onOpenCrossWikiLink={(wid, rel, anc) => onOpenCrossWikiLink?.(wid, rel, anc)}
                           />
                         </div>
                       ) : (

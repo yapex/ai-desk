@@ -54,12 +54,57 @@ export function linkifyAiWikilinks(md: string): string {
             const display = alias || (base.split('/').pop() || filingPath).replace(/\.(md|txt|pdf)$/i, '') || filingPath
             return `[📄 ${display}](#filing-open/${encodeURIComponent(filingPath)})`
           }
+          if (/^wiki:/i.test(target)) {
+            const spec = target.slice('wiki:'.length).trim()
+            const slashIdx = spec.indexOf('/')
+            if (slashIdx > 0) {
+              const refWid = spec.slice(0, slashIdx).trim()
+              const refRel = spec.slice(slashIdx + 1).trim()
+              const base = refRel.split('#')[0].trim()
+              const display = alias || (base.split('/').pop() || refRel).replace(/\.(md|markdown)$/i, '') || refRel
+              return `[↗ ${display}](#cross-wiki/${encodeURIComponent(refWid)}/${encodeURIComponent(refRel)})`
+            }
+          }
           const base = target.split('#')[0].trim()
           const display = alias || (base.split('/').pop() || target).replace(/\.md$/i, '') || target
           return `[${display}](#wikilink-resolve/${encodeURIComponent(target)})`
         }
       )
-      return withWikilinks.replace(
+      const withFileLinks = withWikilinks.replace(
+        /\[([^\]]+)\]\(file:\/\/\/([^)\n]+)\)/gi,
+        (full, rawLabel: string, rawPathPart: string) => {
+          let decoded = rawPathPart
+          try {
+            decoded = decodeURIComponent(rawPathPart)
+          } catch {
+            decoded = rawPathPart
+          }
+          const clean = decoded.replace(/^\/+/, '').split('#')[0]
+          const irIdx = clean.indexOf('/ir-materials/')
+          if (irIdx >= 0) {
+            const rel = clean.slice(irIdx + '/ir-materials/'.length)
+            return `[📄 ${rawLabel}](#filing-open/${encodeURIComponent(rel)})`
+          }
+          const wsMatch = clean.match(/\/workspace\/(yapex_ob|warren_buffett_wiki)\/(.+\.(?:md|markdown))$/i)
+          if (wsMatch) {
+            return `[↗ ${rawLabel}](#cross-wiki/${encodeURIComponent(wsMatch[1])}/${encodeURIComponent(wsMatch[2])})`
+          }
+          return full
+        }
+      )
+      const withWorkspaceBackticks = withFileLinks.replace(
+        /`~\/workspace\/(ir-materials|yapex_ob|warren_buffett_wiki)\/([^`\n]+)`/g,
+        (_m, rootName: string, relRaw: string) => {
+          const rel = relRaw.trim()
+          const baseName = rel.split('/').pop() || rel
+          if (rootName === 'ir-materials') {
+            return `[📄 ${baseName}](#filing-open/${encodeURIComponent(rel)})`
+          }
+          const disp = baseName.replace(/\.(md|markdown)$/i, '') || baseName
+          return `[↗ ${disp}](#cross-wiki/${encodeURIComponent(rootName)}/${encodeURIComponent(rel)})`
+        }
+      )
+      return withWorkspaceBackticks.replace(
         /`((?:[A-Za-z0-9_\u4e00-\u9fff.\-·（）()]+\/)*[A-Za-z0-9_\u4e00-\u9fff.\-·（）()]+\.md(?:#[^`\s]+)?)`/g,
         (_m, rawPath: string) => {
           const base = rawPath.split('#')[0].trim()

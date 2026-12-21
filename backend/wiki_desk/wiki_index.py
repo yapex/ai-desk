@@ -30,7 +30,9 @@ IGNORED_DIRS = frozenset(
 )
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"})
-ALLOWED_ASSET_EXTS = IMAGE_EXTS | frozenset({".pdf"})
+HTML_ASSET_EXTS = frozenset({".html", ".htm"})
+DATA_ASSET_EXTS = frozenset({".json", ".txt", ".csv"})
+ALLOWED_ASSET_EXTS = IMAGE_EXTS | frozenset({".pdf"}) | HTML_ASSET_EXTS | DATA_ASSET_EXTS
 MD_EXTS = frozenset({".md", ".markdown"})
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", re.S)
@@ -547,17 +549,127 @@ def _parse_page(rel_path: str, file_path: Path, stat_res: os.stat_result) -> Wik
     )
 
 
+def _relative_under_dir(raw_path: str, base_dir: Path, *, allow_workspace_alias: bool = False) -> str | None:
+    s = unquote((raw_path or "").strip()).strip("<>")
+    if s.lower().startswith("file://"):
+        s = s[7:]
+        if s.startswith("localhost/"):
+            s = s[len("localhost"):]
+    s_norm = s.replace("\\", "/")
+    base_res = base_dir.expanduser().resolve()
+
+    if s_norm.startswith("~/") or s_norm.startswith("/"):
+        try:
+            cand_res = Path(s_norm).expanduser().resolve()
+            if cand_res.is_relative_to(base_res):
+                rel = cand_res.relative_to(base_res).as_posix()
+                if rel and rel != ".":
+                    return rel
+        except OSError:
+            pass
+
+    if allow_workspace_alias:
+        bname = base_res.name
+        if bname:
+            for prefix in (
+                f"~/workspace/{bname}/",
+                f"/Users/Shared/workspace/{bname}/",
+                str(Path.home() / "workspace" / bname) + "/",
+            ):
+                if s_norm.startswith(prefix):
+                    rel = s_norm[len(prefix):].lstrip("/")
+                    if rel and ".." not in rel.split("/"):
+                        return rel
+    return None
+
+
+def resolve_local_external_ref(
+    raw_path: str,
+    *,
+    current_root: Path,
+    ir_materials_dir: Path | None = None,
+    other_wikis: list[tuple[str, str, Path]] | None = None,
+) -> tuple[str, str, str] | None:
+    """Classify a file:// or ~/workspace/ path as current wiki, ir-materials filing, or cross-wiki ref."""
+    cleaned = unquote((raw_path or "").strip()).split("#", 1)[0].split("?", 1)[0].strip()
+    if not cleaned:
+        return None
+    if not (cleaned.lower().startswith("file://") or cleaned.startswith("~/") or cleaned.startswith("/")):
+        return None
+
+    rel_cur = _relative_under_dir(cleaned, current_root, allow_workspace_alias=True)
+    if rel_cur:
+        ext = Path(rel_cur).suffix.lower()
+        if ext in MD_EXTS:
+            return ("current_md", "", rel_cur)
+        if ext in ALLOWED_ASSET_EXTS:
+            return ("current_asset", "", rel_cur)
+
+    if ir_materials_dir is not None:
+        rel_ir = _relative_under_dir(cleaned, ir_materials_dir, allow_workspace_alias=True)
+        if rel_ir:
+            return ("filing", "", rel_ir)
+
+    for other_wid, _other_name, other_root in other_wikis or ():
+        rel_other = _relative_under_dir(cleaned, other_root, allow_workspace_alias=True)
+        if rel_other and Path(rel_other).suffix.lower() in MD_EXTS:
+            return ("cross_wiki", other_wid, rel_other)
+
+    return None
+
+
+_BACKTICK_WS_PATH_RE = re.compile(r"`((?:~/workspace/|file:///)[^`\n]+)`")
+
+
 def preprocess_markdown_for_client(
     snapshot: WikiIndexSnapshot,
     page: WikiPageRecord,
+    *,
+    ir_materials_dir: Path | None = None,
+    other_wikis: list[tuple[str, str, Path]] | None = None,
 ) -> str:
-    """Rewrite Obsidian wikilinks, embeds, and relative .md/asset links for web Markdown rendering."""
+    """Rewrite Obsidian wikilinks, embeds, external filing/cross-wiki refs, and local asset links."""
     wiki_id = snapshot.wiki_id
     body = _ensure_gfm_table_spacing(page.body_markdown)
     lines = body.splitlines()
     out_lines: list[str] = []
     in_fence = False
     fence_char = ""
+
+    def _rewrite_backtick_external(line: str) -> str:
+        def _repl(m: re.Match[str]) -> str:
+            raw_p = m.group(1).strip()
+            ref = resolve_local_external_ref(
+                raw_p,
+                current_root=snapshot.root_path,
+                ir_materials_dir=ir_materials_dir,
+                other_wikis=other_wikis,
+            )
+            if not ref:
+                return m.group(0)
+            kind, ref_wid, rel = ref
+            base_name = Path(rel).name
+            if kind == "filing":
+                return f"[📄 {base_name}](#filing-open/{quote(rel, safe='/')})"
+            if kind == "cross_wiki":
+                disp = Path(rel).stem or base_name
+                return f"[↗ {disp}](#cross-wiki/{quote(ref_wid)}/{quote(rel, safe='/')})"
+            if kind == "current_md":
+                resolved = snapshot.resolve_target(rel, page.rel_path)
+                disp = Path(rel).stem or base_name
+                if resolved:
+                    return f"[{disp}](#wikilink/{quote(resolved, safe='/')})"
+                return f"[{disp}](#wikilink-missing/{quote(rel, safe='/')})"
+            if kind == "current_asset":
+                asset_rel = snapshot.resolve_asset(rel, page.rel_path)
+                if asset_rel:
+                    asset_url = f"/api/wikis/{quote(wiki_id)}/asset?path={quote(asset_rel, safe='/')}"
+                    if Path(asset_rel).suffix.lower() in HTML_ASSET_EXTS:
+                        return f"[📊 {Path(asset_rel).stem}](#wiki-visual/{quote(asset_url, safe='')})"
+                    return f"[{base_name}]({asset_url})"
+            return m.group(0)
+
+        return _BACKTICK_WS_PATH_RE.sub(_repl, line)
 
     def _rewrite_segment(seg: str) -> str:
         def _repl_embed(m: re.Match[str]) -> str:
@@ -574,6 +686,13 @@ def preprocess_markdown_for_client(
                 if asset_rel:
                     return f"![{alt}](/api/wikis/{quote(wiki_id)}/asset?path={quote(asset_rel, safe='/')})"
                 return f"[🖼️ 未找到图片：{base_t}]"
+            if ext in HTML_ASSET_EXTS:
+                asset_rel = snapshot.resolve_asset(base_t, page.rel_path)
+                display = meta or Path(base_t).stem or base_t.split("/")[-1]
+                if asset_rel:
+                    asset_url = f"/api/wikis/{quote(wiki_id)}/asset?path={quote(asset_rel, safe='/')}"
+                    return f"[📊 {display}](#wiki-visual/{quote(asset_url, safe='')})"
+                return f"[📊 未找到图表：{base_t}]"
             resolved = snapshot.resolve_target(base_t, page.rel_path)
             display = meta or base_t.split("/")[-1]
             if resolved:
@@ -595,12 +714,53 @@ def preprocess_markdown_for_client(
             raw_url = m.group(2).strip().strip("<>")
             if raw_url.startswith(("http://", "https://", "mailto:", "#")):
                 return m.group(0)
+            if raw_url.startswith("/api/"):
+                return m.group(0)
             path_part, _, anc = raw_url.partition("#")
+            frag = f"#{quote(slugify_heading(anc))}" if anc.strip() else ""
+            if raw_url.lower().startswith("file://") or path_part.startswith("~/"):
+                ref = resolve_local_external_ref(
+                    raw_url,
+                    current_root=snapshot.root_path,
+                    ir_materials_dir=ir_materials_dir,
+                    other_wikis=other_wikis,
+                )
+                if ref:
+                    kind, ref_wid, rel = ref
+                    if kind == "filing":
+                        return f"[📄 {label}](#filing-open/{quote(rel, safe='/')})"
+                    if kind == "cross_wiki":
+                        return f"[↗ {label}](#cross-wiki/{quote(ref_wid)}/{quote(rel, safe='/')}{frag})"
+                    if kind == "current_md":
+                        resolved = snapshot.resolve_target(rel, page.rel_path)
+                        if resolved:
+                            return f"[{label}](#wikilink/{quote(resolved, safe='/')}{frag})"
+                        return f"[{label}](#wikilink-missing/{quote(rel, safe='/')}{frag})"
+                    if kind == "current_asset":
+                        asset_rel = snapshot.resolve_asset(rel, page.rel_path)
+                        if asset_rel:
+                            asset_url = f"/api/wikis/{quote(wiki_id)}/asset?path={quote(asset_rel, safe='/')}"
+                            if Path(asset_rel).suffix.lower() in HTML_ASSET_EXTS:
+                                return f"[{label}](#wiki-visual/{quote(asset_url, safe='')})"
+                            return f"[{label}]({asset_url})"
+                return m.group(0)
+
             path_clean = unquote(path_part.strip())
-            if not path_clean.lower().endswith((".md", ".markdown")):
+            ext = Path(path_clean).suffix.lower()
+            if ext in HTML_ASSET_EXTS:
+                asset_rel = snapshot.resolve_asset(path_clean, page.rel_path)
+                if asset_rel:
+                    asset_url = f"/api/wikis/{quote(wiki_id)}/asset?path={quote(asset_rel, safe='/')}"
+                    return f"[{label}](#wiki-visual/{quote(asset_url, safe='')})"
+                return m.group(0)
+            if ext in (DATA_ASSET_EXTS | frozenset({".pdf"})):
+                asset_rel = snapshot.resolve_asset(path_clean, page.rel_path)
+                if asset_rel:
+                    return f"[{label}](/api/wikis/{quote(wiki_id)}/asset?path={quote(asset_rel, safe='/')})"
+                return m.group(0)
+            if ext not in MD_EXTS:
                 return m.group(0)
             resolved = snapshot.resolve_target(path_clean, page.rel_path)
-            frag = f"#{quote(slugify_heading(anc))}" if anc.strip() else ""
             if resolved:
                 return f"[{label}](#wikilink/{quote(resolved, safe='/')}{frag})"
             return f"[{label}](#wikilink-missing/{quote(path_clean, safe='/')}{frag})"
@@ -616,6 +776,22 @@ def preprocess_markdown_for_client(
             if not base_t and anc:
                 display = alias or anc
                 return f"[{display}](#{quote(slugify_heading(anc))})"
+            if base_t.lower().startswith("filing:"):
+                filing_rel = base_t[len("filing:"):].strip()
+                base_name = Path(filing_rel).name
+                display = alias or re.sub(r"\.(md|txt|pdf)$", "", base_name, flags=re.I) or filing_rel
+                return f"[📄 {display}](#filing-open/{quote(filing_rel, safe='/')})"
+            if base_t.lower().startswith("wiki:"):
+                spec = base_t[len("wiki:"):].strip()
+                if "/" in spec:
+                    ref_wid, ref_rel = spec.split("/", 1)
+                    ref_wid = ref_wid.strip()
+                    ref_rel = ref_rel.strip()
+                    if ref_wid and ref_rel:
+                        base_name = Path(ref_rel).name
+                        display = alias or re.sub(r"\.(md|markdown)$", "", base_name, flags=re.I) or ref_rel
+                        frag = f"#{quote(slugify_heading(anc))}" if anc else ""
+                        return f"[↗ {display}](#cross-wiki/{quote(ref_wid)}/{quote(ref_rel, safe='/')}{frag})"
             display = alias or base_t.split("/")[-1]
             resolved = snapshot.resolve_target(base_t, page.rel_path)
             frag = f"#{quote(slugify_heading(anc))}" if anc else ""
@@ -644,7 +820,8 @@ def preprocess_markdown_for_client(
         if in_fence:
             out_lines.append(line)
             continue
-        out_lines.append(_transform_outside_inline_code(line, _rewrite_segment))
+        line_ext = _rewrite_backtick_external(line)
+        out_lines.append(_transform_outside_inline_code(line_ext, _rewrite_segment))
 
     return "\n".join(out_lines)
 

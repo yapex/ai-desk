@@ -102,6 +102,7 @@ from .writeback import (
 )
 from .wiki_index import (
     ALLOWED_ASSET_EXTS,
+    HTML_ASSET_EXTS,
     WikiIndexManager,
     WikiPageNotFoundError,
     WikiSecurityError,
@@ -714,7 +715,17 @@ def create_app(
         if page is None:
             raise WikiPageNotFoundError(f"页面不存在：{req_path}")
 
-        processed = preprocess_markdown_for_client(snap, page)
+        other_wikis = [
+            (str(w["id"]), str(w.get("name") or w["id"]), Path(w["root_path"]).expanduser().resolve())
+            for w in store.list_wikis()
+            if str(w.get("id") or "") != wiki_id and w.get("root_path")
+        ]
+        processed = preprocess_markdown_for_client(
+            snap,
+            page,
+            ir_materials_dir=cfg.ir_materials_dir,
+            other_wikis=other_wikis,
+        )
         related_resolved = [
             {
                 "name": item,
@@ -759,7 +770,7 @@ def create_app(
         }
 
     @app.get("/api/wikis/{wiki_id}/asset")
-    async def get_wiki_asset(wiki_id: str, path: str = Query(..., min_length=1)) -> FileResponse:
+    async def get_wiki_asset(wiki_id: str, path: str = Query(..., min_length=1)) -> Response:
         wiki = _require_wiki(wiki_id)
         root_resolved = Path(wiki["root_path"]).expanduser().resolve()
         candidate = resolve_safe_relpath(root_resolved, path)
@@ -767,7 +778,19 @@ def create_app(
             raise WikiSecurityError(f"不允许读取该扩展名资源：{candidate.suffix}")
         if not candidate.is_file():
             raise WikiPageNotFoundError(f"资源不存在：{path}")
-        return FileResponse(path=str(candidate))
+        if candidate.suffix.lower() in HTML_ASSET_EXTS:
+            return Response(
+                content=candidate.read_bytes(),
+                media_type="text/html; charset=utf-8",
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "sandbox allow-scripts allow-popups",
+                },
+            )
+        return FileResponse(
+            path=str(candidate),
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     @app.get("/api/wikis/{wiki_id}/search")
     async def search_wiki_endpoint(
@@ -982,6 +1005,7 @@ def create_app(
             headers={
                 "Cache-Control": "private, max-age=86400",
                 "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox allow-scripts allow-popups",
             },
         )
 

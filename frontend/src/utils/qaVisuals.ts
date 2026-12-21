@@ -178,6 +178,19 @@ export function buildVisualIframeUrl(baseUrl: string, theme: WikiDeskTheme): str
   return `${cleanBase}#t3-theme=${encodeURIComponent(JSON.stringify(payload))}`
 }
 
+export function isSafeVisualUrl(url: string): boolean {
+  const u = (url || '').trim()
+  if (!u || u.includes('..') || /^javascript:/i.test(u) || /^data:/i.test(u)) return false
+  if (u.startsWith('/api/qa/visuals/')) return true
+  if (/^\/api\/wikis\/[^/?#]+\/asset\?/.test(u)) {
+    const qIdx = u.indexOf('?')
+    const params = new URLSearchParams(u.slice(qIdx + 1))
+    const p = (params.get('path') || '').trim()
+    return Boolean(p && !p.includes('..') && /\.html?$/i.test(p))
+  }
+  return false
+}
+
 export function extractMessageVisuals(meta: QAMessageMeta | undefined | null): QAVisual[] {
   const raw = meta?.visuals
   if (!Array.isArray(raw) || raw.length === 0) return []
@@ -187,7 +200,7 @@ export function extractMessageVisuals(meta: QAMessageMeta | undefined | null): Q
     const id = typeof item.id === 'string' ? item.id.trim() : ''
     const kind = item.kind
     const url = typeof item.url === 'string' ? item.url.trim() : ''
-    if (!id || kind !== 'html' || !url.startsWith('/api/qa/visuals/')) continue
+    if (!id || kind !== 'html' || !isSafeVisualUrl(url)) continue
     const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : '交互图表'
     out.push({
       id,

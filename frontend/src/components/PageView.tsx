@@ -48,6 +48,8 @@ interface PageViewProps {
   onSelectionChangeCoarse: (quote: string) => void
   onOpenThread: (threadId: string) => void
   onOpenFiling?: (item: FilingMaterialItem) => void
+  onOpenFilingLink?: (relPath: string) => void
+  onOpenCrossWikiLink?: (wikiId: string, relPath: string, anchor?: string) => void
 }
 
 const THEME_LABELS: { id: ReaderTheme; label: string }[] = [
@@ -79,6 +81,8 @@ export function PageView({
   onSelectionChangeCoarse,
   onOpenThread,
   onOpenFiling,
+  onOpenFilingLink,
+  onOpenCrossWikiLink,
 }: PageViewProps) {
   const articleRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -501,6 +505,8 @@ export function PageView({
                   className={prefs.font_family === 'serif' ? 'font-serif' : ''}
                   onNavigateWikilink={(relPath, anchor) => onNavigatePage(relPath, anchor)}
                   onMissingWikilink={onMissingWikilink}
+                  onOpenFilingLink={onOpenFilingLink}
+                  onOpenCrossWikiLink={onOpenCrossWikiLink}
                 />
               </div>
 

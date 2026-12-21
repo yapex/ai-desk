@@ -18,11 +18,13 @@ import httpx
 from .config import Settings
 from .db import DeskStore
 from .llm import complete_llm_prompt, extract_json_from_llm
+from .qa_visuals import read_qa_visual_html, sync_thread_t3_visuals
 from .wiki_index import (
     WikiIndexManager,
     WikiIndexSnapshot,
     WikiSecurityError,
     parse_frontmatter,
+    resolve_local_external_ref,
     resolve_safe_relpath,
 )
 
@@ -295,7 +297,11 @@ def _run_builtin_lint_sync(root: Path, wiki: dict[str, Any]) -> dict[str, Any]:
     for rel, content in pages.items():
         base_dir = (root / rel).parent
         for m in _WIKILINK_RE.finditer(content):
+            if m.start() > 0 and content[m.start() - 1] == "!":
+                continue
             tgt = m.group(1).strip()
+            if tgt.lower().startswith(("filing:", "wiki:")):
+                continue
             resolved = _resolve_wl(tgt)
             if resolved:
                 inbound[resolved] = inbound.get(resolved, 0) + 1
@@ -306,13 +312,29 @@ def _run_builtin_lint_sync(root: Path, wiki: dict[str, Any]) -> dict[str, Any]:
             if href.startswith(("http", "#", "mailto:")):
                 continue
             href_clean = href.split("#", 1)[0].split("?", 1)[0]
-            if href_clean and not (base_dir / href_clean).exists():
-                if not _is_archived(rel):
-                    broken_md.append([rel, href])
+            if not href_clean:
+                continue
+            resolved_md_path = (base_dir / href_clean).resolve()
+            if resolved_md_path.exists():
+                if resolved_md_path.suffix.lower() == ".md" and resolved_md_path.is_relative_to(root.resolve()):
+                    target_rel = resolved_md_path.relative_to(root.resolve()).as_posix()
+                    inbound[target_rel] = inbound.get(target_rel, 0) + 1
+            elif not _is_archived(rel):
+                broken_md.append([rel, href])
 
     entry_rel = str(wiki.get("entry_page") or "index.md").strip()
     index_txt = pages.get(entry_rel, "")
     index_targets = [_resolve_wl(m.group(1)) for m in _WIKILINK_RE.finditer(index_txt)]
+    index_base_dir = (root / entry_rel).parent
+    for m in _MD_LINK_RE.finditer(index_txt):
+        href = m.group(2).strip()
+        if href.startswith(("http", "#", "mailto:")):
+            continue
+        href_clean = href.split("#", 1)[0].split("?", 1)[0]
+        if href_clean and href_clean.lower().endswith(".md"):
+            cand = (index_base_dir / href_clean).resolve()
+            if cand.is_file() and cand.is_relative_to(root.resolve()):
+                index_targets.append(cand.relative_to(root.resolve()).as_posix())
     index_resolved_set = {x for x in index_targets if x}
     index_missing = [
         m.group(1)
@@ -501,15 +523,345 @@ def _collect_draft_warnings(snapshot: WikiIndexSnapshot, markdown: str) -> list[
     return warnings[:8]
 
 
+def _other_wikis_for_refs(store: DeskStore, exclude_wiki_id: str) -> list[tuple[str, str, Path]]:
+    out: list[tuple[str, str, Path]] = []
+    for w in store.list_wikis():
+        wid = str(w.get("id") or "").strip()
+        rp = str(w.get("root_path") or "").strip()
+        if wid and wid != exclude_wiki_id and rp:
+            out.append((wid, str(w.get("name") or wid), Path(rp).expanduser().resolve()))
+    return out
+
+
+def extract_thread_visuals(thread: dict[str, Any]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for msg in thread.get("messages") or []:
+        if not isinstance(msg, dict) or (msg.get("status") or "done") != "done":
+            continue
+        meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+        raw_vis = meta.get("visuals")
+        if not isinstance(raw_vis, list):
+            continue
+        for item in raw_vis:
+            if not isinstance(item, dict):
+                continue
+            vid = str(item.get("id") or "").strip()
+            if not vid or vid in seen or item.get("kind", "html") != "html":
+                continue
+            seen.add(vid)
+            out.append(dict(item))
+    return out
+
+
+def normalize_markdown_external_refs(
+    text: str,
+    *,
+    current_root: Path,
+    ir_materials_dir: Path | None = None,
+    other_wikis: list[tuple[str, str, Path]] | None = None,
+) -> str:
+    """Convert browser-blocked file:// and ~/workspace/ links into portable Wiki/filing links."""
+    if not text:
+        return ""
+
+    def _repl_md(m: re.Match[str]) -> str:
+        label = m.group(1).strip()
+        href = m.group(2).strip().strip("<>")
+        if href.startswith(("http://", "https://", "mailto:", "#")):
+            return m.group(0)
+        if not (href.lower().startswith("file://") or href.startswith("~/")):
+            return m.group(0)
+        ref = resolve_local_external_ref(
+            href,
+            current_root=current_root,
+            ir_materials_dir=ir_materials_dir,
+            other_wikis=other_wikis,
+        )
+        if not ref:
+            return m.group(0)
+        kind, ref_wid, rel = ref
+        base_name = Path(rel).name
+        stem = Path(rel).stem
+        if kind == "filing":
+            if not label or label in (base_name, stem, rel):
+                return f"[[filing:{rel}]]"
+            return f"[[filing:{rel}|{label}]]"
+        if kind == "cross_wiki":
+            return f"[[wiki:{ref_wid}/{rel}|{label or stem or base_name}]]"
+        if kind == "current_md":
+            if not label or label in (base_name, stem, rel):
+                return f"[[{rel}]]"
+            return f"[[{rel}|{label}]]"
+        if kind == "current_asset":
+            return f"[{label or base_name}]({rel})"
+        return m.group(0)
+
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    for line in lines:
+        fm = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fm:
+            ch = fm.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+            elif ch == fence_char:
+                in_fence = False
+                fence_char = ""
+            out_lines.append(line)
+            continue
+        if in_fence:
+            out_lines.append(line)
+            continue
+        out_lines.append(_MD_LINK_RE.sub(_repl_md, line))
+    return "\n".join(out_lines)
+
+
+def extract_external_urls(text: str) -> list[tuple[str, str]]:
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for m in _MD_LINK_RE.finditer(text or ""):
+        label = re.sub(r"\s+", " ", m.group(1)).strip()
+        url = m.group(2).strip().strip("<>")
+        if not url.startswith(("http://", "https://")) or url in seen:
+            continue
+        seen.add(url)
+        out.append((label or url, url))
+    return out
+
+
+def _extract_portable_external_wikilinks(text: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in re.finditer(r"(?<!!)\[\[((?:filing|wiki):[^\]\n]+)\]\]", text or "", flags=re.I):
+        inner = m.group(1).strip()
+        key = inner.split("|", 1)[0].strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f"[[{inner}]]")
+    return out
+
+
+def _rel_link_between(from_file_rel: str, to_file_rel: str) -> str:
+    parent = Path(from_file_rel).parent.as_posix()
+    rel = os.path.relpath(to_file_rel, start=parent if parent else ".").replace("\\", "/")
+    return rel
+
+
+def _copy_thread_visuals_to_wiki(
+    settings: Settings,
+    root: Path,
+    adapter: str,
+    visuals: list[dict[str, Any]],
+) -> dict[str, tuple[str, str]]:
+    if not visuals:
+        return {}
+    rel_dir = "wiki/assets/qa-visuals" if adapter == "warren_buffett" else "assets/qa-visuals"
+    dest_dir = root / rel_dir
+    copied: dict[str, tuple[str, str]] = {}
+    for item in visuals:
+        vid = str(item.get("id") or "").strip()
+        if not vid:
+            continue
+        raw_bytes = read_qa_visual_html(settings, vid)
+        if raw_bytes is None:
+            continue
+        title = str(item.get("title") or "交互图表").strip() or "交互图表"
+        safe_slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", title).strip("-")[:40] or "chart"
+        filename = f"{safe_slug}-{vid}.html"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / filename
+        if not dest_path.is_file() or dest_path.stat().st_size != len(raw_bytes):
+            dest_path.write_bytes(raw_bytes)
+        copied[vid] = (f"{rel_dir}/{filename}", title)
+    return copied
+
+
+def render_verbatim_thread_markdown(
+    thread: dict[str, Any],
+    *,
+    transcript_rel_path: str,
+    visual_rel_by_id: dict[str, tuple[str, str]],
+    current_root: Path,
+    ir_materials_dir: Path | None = None,
+    other_wikis: list[tuple[str, str, Path]] | None = None,
+) -> str:
+    mode_labels = {
+        "overview": "快模型预整合",
+        "research": "🌐 外网深挖",
+        "qa": "追问讨论",
+    }
+    title = str(thread.get("title") or "研究对话").strip()
+    tid = str(thread.get("id") or "").strip()
+    t3_tid = str(thread.get("t3_thread_id") or "").strip()
+    done_msgs = [
+        m
+        for m in (thread.get("messages") or [])
+        if isinstance(m, dict) and (m.get("status") or "done") == "done" and str(m.get("content") or "").strip()
+    ]
+    user_turns = sum(1 for m in done_msgs if m.get("role") == "user")
+    header = [
+        f"# {title}（完整对话实录）",
+        "",
+        f"> 会话 ID：`{tid}`"
+        + (f" · T3 线程：`{t3_tid}`" if t3_tid else "")
+        + f" · 共 {user_turns} 轮 / {len(done_msgs)} 条已完成消息",
+        "",
+        "---",
+        "",
+    ]
+    sections: list[str] = []
+    for idx, msg in enumerate(done_msgs, start=1):
+        role = str(msg.get("role") or "")
+        mode = str(msg.get("mode") or "qa").strip().lower()
+        mode_tag = mode_labels.get(mode, mode)
+        body = normalize_markdown_external_refs(
+            str(msg.get("content") or "").strip(),
+            current_root=current_root,
+            ir_materials_dir=ir_materials_dir,
+            other_wikis=other_wikis,
+        )
+        if role == "user":
+            quote = str(msg.get("quote") or "").strip()
+            q_block = ("> " + quote.replace("\n", "\n> ") + "\n\n") if quote else ""
+            sections.append(f"## 第 {idx} 条 · 用户（{mode_tag}）\n\n{q_block}{body}\n")
+        else:
+            lbl = str(msg.get("model_label") or "").strip()
+            lbl_str = f" · {lbl}" if lbl else ""
+            meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+            ir_codes = meta.get("ir_codes")
+            ir_str = ""
+            if isinstance(ir_codes, list) and ir_codes:
+                joined_ir = ", ".join(str(c) for c in ir_codes if str(c).strip())
+                if joined_ir:
+                    ir_str = f" · 📄 已关联 {joined_ir}"
+            chart_lines: list[str] = []
+            raw_vis = meta.get("visuals")
+            if isinstance(raw_vis, list):
+                for item in raw_vis:
+                    if not isinstance(item, dict):
+                        continue
+                    vid = str(item.get("id") or "").strip()
+                    if vid in visual_rel_by_id:
+                        asset_rel, vtitle = visual_rel_by_id[vid]
+                        rel_href = _rel_link_between(transcript_rel_path, asset_rel)
+                        chart_lines.append(f"[📊 交互图表：{vtitle}]({rel_href})\n")
+            chart_block = ("\n".join(chart_lines) + "\n") if chart_lines else ""
+            sections.append(f"## 第 {idx} 条 · AI（{mode_tag}{lbl_str}{ir_str}）\n\n{chart_block}{body}\n")
+
+    return "\n".join(header) + "\n---\n\n".join(sections)
+
+
+def _ensure_visual_and_external_links_in_note(
+    markdown: str,
+    *,
+    note_rel_path: str,
+    visual_targets: list[tuple[str, str]],
+    transcript_rel_path: str,
+    turn_count: int,
+    external_urls: list[tuple[str, str]],
+    portable_external_links: list[str],
+) -> str:
+    body = (markdown or "").strip()
+    if transcript_rel_path and transcript_rel_path not in body and Path(transcript_rel_path).stem not in body:
+        banner = f"> 📎 完整问答实录（共 {turn_count} 轮）：[[{transcript_rel_path}|查看完整对话原文]]"
+        body = f"{banner}\n\n{body}"
+
+    missing_charts: list[str] = []
+    for asset_rel, vtitle in visual_targets:
+        rel_href = _rel_link_between(note_rel_path, asset_rel)
+        if Path(asset_rel).name in body or rel_href in body:
+            continue
+        missing_charts.append(f"[📊 交互图表：{vtitle}]({rel_href})")
+    if missing_charts:
+        body = f"{body.rstrip()}\n\n## 交互图表\n\n" + "\n\n".join(missing_charts)
+
+    missing_ext_lines: list[str] = []
+    for label, url in external_urls:
+        if url in body:
+            continue
+        clean_lbl = label.replace("[", "(").replace("]", ")")
+        missing_ext_lines.append(f"- [{clean_lbl}]({url})")
+    for wl in portable_external_links:
+        target_key = wl[2:-2].split("|", 1)[0].strip().lower()
+        if target_key in body.lower():
+            continue
+        missing_ext_lines.append(f"- {wl}")
+    if missing_ext_lines:
+        body = f"{body.rstrip()}\n\n## 外部参考链接\n\n" + "\n".join(missing_ext_lines)
+
+    return body
+
+
+def _register_buffett_index_entry_sync(
+    root: Path,
+    *,
+    note_rel: str,
+    title: str,
+    summary: str,
+    sources: list[str],
+) -> bool:
+    idx_path = root / "index.md"
+    if not idx_path.is_file() or not note_rel.startswith("wiki/research/"):
+        return False
+    txt = idx_path.read_text(encoding="utf-8", errors="replace")
+    stem = Path(note_rel).stem
+    if note_rel in txt or f"/{stem}.md" in txt:
+        return False
+
+    lines = txt.splitlines()
+    sec_idx = -1
+    for i, ln in enumerate(lines):
+        if re.match(r"^##\s+研究笔记\b", ln.strip()):
+            sec_idx = i
+            break
+    if sec_idx < 0:
+        return False
+
+    last_table_row = -1
+    for i in range(sec_idx + 1, len(lines)):
+        s = lines[i].strip()
+        if s.startswith("## "):
+            break
+        if s.startswith("|") and s.endswith("|"):
+            last_table_row = i
+    if last_table_row < 0:
+        return False
+
+    clean_sum = re.sub(r"[\r\n|]+", " ", (summary or f"{title}（问答完整沉淀）")).strip()[:100]
+    src_brief = re.sub(r"[\r\n|]+", " ", "、".join(sources[:3]) or "wiki-desk 问答").strip()[:80]
+    row = f"| [{title}](./{note_rel}) | {clean_sum} | {src_brief} |"
+    lines.insert(last_table_row + 1, row)
+    trailing = "\n" if txt.endswith("\n") else ""
+    idx_path.write_text("\n".join(lines) + trailing, encoding="utf-8")
+    return True
+
+
+def _compress_middle_block(text: str, budget: int) -> str:
+    if len(text) <= budget:
+        return text
+    marker = "\n...(本轮过长已压缩中段，完整原文见对话实录)...\n"
+    if budget <= len(marker) + 40:
+        return text[: max(0, budget)]
+    rem = budget - len(marker)
+    head_len = rem // 2
+    tail_len = rem - head_len
+    return text[:head_len].rstrip() + marker + text[-tail_len:].lstrip()
+
+
 def compile_thread_for_writeback(
     thread: dict[str, Any],
     *,
-    max_chars: int = 24000,
+    max_chars: int = 80000,
 ) -> tuple[str, list[dict[str, Any]], str]:
     """Compile a multi-turn research thread into writeback text, deduplicated citations, and title."""
     suggested_title = str(thread.get("title") or "").strip()[:80]
     messages = thread.get("messages") or []
-    blocks: list[str] = []
+    entries: list[dict[str, Any]] = []
     merged_citations: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
     mode_labels = {
@@ -532,7 +884,8 @@ def compile_thread_for_writeback(
         quote = str(msg.get("quote") or "").strip()
         if role == "user":
             q_part = f"引用原文：{quote[:400]}\n" if quote else ""
-            blocks.append(f"### 第 {idx} 条 · 用户（{mode_tag}）\n{q_part}{body}")
+            header = f"### 第 {idx} 条 · 用户（{mode_tag}）\n{q_part}"
+            entries.append({"is_user": True, "header": header, "body": body})
         else:
             lbl = str(msg.get("model_label") or "").strip()
             lbl_str = f" · {lbl}" if lbl else ""
@@ -543,7 +896,16 @@ def compile_thread_for_writeback(
                 joined_ir = ", ".join(str(c) for c in ir_codes if str(c).strip())
                 if joined_ir:
                     ir_tag = f" · 📄 已关联 {joined_ir}"
-            blocks.append(f"### 第 {idx} 条 · AI（{mode_tag}{lbl_str}{ir_tag}）\n{body}")
+            chart_tags: list[str] = []
+            raw_vis = meta.get("visuals")
+            if isinstance(raw_vis, list):
+                for item in raw_vis:
+                    if isinstance(item, dict) and item.get("id"):
+                        vtitle = str(item.get("title") or "交互图表").strip()
+                        chart_tags.append(f"[交互图表：{vtitle} | id={item['id']}]")
+            chart_prefix = ("\n".join(chart_tags) + "\n") if chart_tags else ""
+            header = f"### 第 {idx} 条 · AI（{mode_tag}{lbl_str}{ir_tag}）\n{chart_prefix}"
+            entries.append({"is_user": False, "header": header, "body": body})
             for cit in msg.get("citations") or []:
                 if not isinstance(cit, dict):
                     continue
@@ -552,9 +914,71 @@ def compile_thread_for_writeback(
                     seen_paths.add(rp)
                     merged_citations.append(cit)
 
-    compiled = "\n\n".join(blocks).strip()
+    full_blocks = [f"{e['header']}{e['body']}" for e in entries]
+    compiled = "\n\n".join(full_blocks).strip()
+    if len(compiled) <= max_chars or not entries:
+        return compiled, merged_citations, suggested_title
+
+    # Group into turn pairs so we preserve turn 1 + last 3 turns verbatim,
+    # compressing only oversized middle assistant blocks (never chopping the tail).
+    user_indices = [i for i, e in enumerate(entries) if e["is_user"]]
+    keep_verbatim: set[int] = set()
+    if user_indices:
+        first_u = user_indices[0]
+        keep_verbatim.add(first_u)
+        if first_u + 1 < len(entries) and not entries[first_u + 1]["is_user"]:
+            keep_verbatim.add(first_u + 1)
+        for u_idx in user_indices[-3:]:
+            keep_verbatim.add(u_idx)
+            if u_idx + 1 < len(entries) and not entries[u_idx + 1]["is_user"]:
+                keep_verbatim.add(u_idx + 1)
+    for i, e in enumerate(entries):
+        if e["is_user"]:
+            keep_verbatim.add(i)
+
+    sep_cost = 2 * max(0, len(entries) - 1)
+    fixed_cost = sum(
+        len(entries[i]["header"]) + (len(entries[i]["body"]) if i in keep_verbatim else 0)
+        for i in range(len(entries))
+    ) + sep_cost
+    middle_indices = [i for i in range(len(entries)) if i not in keep_verbatim]
+    if middle_indices:
+        avail_for_middle = max(0, max_chars - fixed_cost)
+        per_mid_budget = avail_for_middle // len(middle_indices)
+        # Reallocate unused budget from shorter middle blocks to longer ones
+        remaining_budget = avail_for_middle
+        remaining_slots = list(middle_indices)
+        assigned: dict[int, int] = {}
+        while remaining_slots:
+            share = remaining_budget // len(remaining_slots)
+            short = [i for i in remaining_slots if len(entries[i]["body"]) <= share]
+            if not short:
+                for i in remaining_slots:
+                    assigned[i] = max(60, share)
+                break
+            for i in short:
+                assigned[i] = len(entries[i]["body"])
+                remaining_budget -= len(entries[i]["body"])
+                remaining_slots.remove(i)
+        if not assigned:
+            for i in middle_indices:
+                assigned[i] = per_mid_budget
+
+        final_blocks: list[str] = []
+        for i, e in enumerate(entries):
+            if i in keep_verbatim:
+                final_blocks.append(f"{e['header']}{e['body']}")
+            else:
+                final_blocks.append(f"{e['header']}{_compress_middle_block(e['body'], assigned.get(i, 200))}")
+        compiled = "\n\n".join(final_blocks).strip()
+
     if len(compiled) > max_chars:
-        compiled = compiled[:max_chars].rstrip() + "\n...(内容过长已截断)"
+        # Extreme fallback: keep first block + tail blocks within max_chars
+        tail = "\n\n".join(f"{e['header']}{e['body']}" for e in entries[max(0, len(entries) - 6) :])
+        head = f"{entries[0]['header']}{entries[0]['body']}"
+        marker = "\n\n...(对话超长已压缩前中段，完整原文见对话实录)...\n\n"
+        keep_tail = max(0, max_chars - len(marker) - min(len(head), max_chars // 4))
+        compiled = head[: max_chars // 4] + marker + tail[-keep_tail:]
     return compiled, merged_citations, suggested_title
 
 
@@ -591,7 +1015,8 @@ async def generate_writeback_draft(
         thread = store.get_qa_thread(thread_id.strip())
         if not thread:
             raise WritebackError(f"未找到研究会话：{thread_id}")
-        eff_content, thread_cits, compiled_thread_title = compile_thread_for_writeback(thread)
+        thread = sync_thread_t3_visuals(settings, store, thread)
+        eff_content, thread_cits, compiled_thread_title = compile_thread_for_writeback(thread, max_chars=80000)
         if not eff_citations:
             eff_citations = thread_cits
         if not page_path and thread.get("page_path"):
@@ -659,8 +1084,9 @@ async def generate_writeback_draft(
             "请去重并结构化提炼为一篇完整、可直接落盘的综合笔记：\n"
             "1) 核心结论前置；\n"
             "2) 结构化论据/时间轴，严格区分【Wiki 既有】【L1 一手财报/invest-db】【L1.5 电话会】【外网查证】来源标注；\n"
-            "3) 后轮修正或补齐前轮缺口时以最终核实结论为准，不堆砌中间试探过程；\n"
-            "4) 列出遗留疑问或后续跟踪项；若 intent='update_live' 面向实体页，只提炼结论级增量更新，不把明细全塞进实体页。"
+            "3) 完整保留第 1 轮到最后一轮的关键数字、时间轴与核实结论；后轮修正前轮时以最终核实为准；\n"
+            "4) 所有外部网页出处保留可点击 Markdown 链接 `[标题](https://...)`；本机财报用 `[[filing:公司代码/文件名]]`，跨库笔记用 `[[wiki:库id/相对路径|标题]]`，不要输出 `file:///` 链接；\n"
+            "5) 列出遗留疑问或后续跟踪项；若 intent='update_live' 面向实体页，只提炼结论级增量更新，不把明细全塞进实体页。"
         )
     if target_page and eff_intent == "update_live":
         prompt_parts.append(f"【待更新活页现有开头】\n{target_page.raw_markdown[:1500]}")
@@ -670,7 +1096,7 @@ async def generate_writeback_draft(
         prompt_parts.append(f"【问答引用笔记与一手材料】\n{cit_summary}")
     if user_instruction.strip():
         prompt_parts.append(f"【用户补充要求】\n{user_instruction.strip()}")
-    prompt_parts.append(f"【待沉淀正文内容】\n{eff_content[:24000]}")
+    prompt_parts.append(f"【待沉淀正文内容】\n{eff_content[:80000]}")
     if schema_txt:
         prompt_parts.append(f"【库规范摘要】\n{schema_txt[:2600]}")
     if page_catalog:
@@ -1155,6 +1581,7 @@ async def apply_writeback(
     summary: str = "",
     thread_id: str = "",
     message_id: str = "",
+    include_thread_transcript: bool = False,
 ) -> dict[str, Any]:
     wiki = store.get_wiki(wiki_id)
     if not wiki:
@@ -1205,8 +1632,139 @@ async def apply_writeback(
         )
 
         try:
+            other_wikis = _other_wikis_for_refs(store, wiki_id)
+            thread_obj: dict[str, Any] | None = None
+            copied_visuals: dict[str, tuple[str, str]] = {}
+            transcript_rel = ""
+            ext_urls: list[tuple[str, str]] = []
+            portable_ext_links: list[str] = []
+            user_turn_count = 0
+
+            if (thread_id or "").strip():
+                loaded_thread = store.get_qa_thread(thread_id.strip())
+                if loaded_thread:
+                    thread_obj = sync_thread_t3_visuals(settings, store, loaded_thread)
+                    thread_visuals = extract_thread_visuals(thread_obj)
+                    copied_visuals = await asyncio.to_thread(
+                        _copy_thread_visuals_to_wiki,
+                        settings,
+                        root,
+                        adapter,
+                        thread_visuals,
+                    )
+                    done_msgs = [
+                        m
+                        for m in (thread_obj.get("messages") or [])
+                        if isinstance(m, dict) and (m.get("status") or "done") == "done"
+                    ]
+                    user_turn_count = sum(1 for m in done_msgs if m.get("role") == "user")
+                    raw_joined_msgs = "\n\n".join(
+                        normalize_markdown_external_refs(
+                            str(m.get("content") or ""),
+                            current_root=root,
+                            ir_materials_dir=settings.ir_materials_dir,
+                            other_wikis=other_wikis,
+                        )
+                        for m in done_msgs
+                    )
+                    ext_urls = extract_external_urls(raw_joined_msgs)
+                    portable_ext_links = _extract_portable_external_wikilinks(raw_joined_msgs)
+
+            clean_body = normalize_markdown_external_refs(
+                clean_body,
+                current_root=root,
+                ir_materials_dir=settings.ir_materials_dir,
+                other_wikis=other_wikis,
+            )
+
+            predicted_note_rel = _preview_target_relpath(
+                adapter,
+                intent=eff_intent,
+                page_type=page_type,
+                category=category,
+                company=company,
+                title=clean_title,
+                target_name=target_name or clean_title,
+            )
+
+            transcript_touched: list[str] = []
+            if include_thread_transcript and thread_obj and (thread_obj.get("messages") or []):
+                today_iso = date.today().isoformat()
+                tr_title = f"{clean_title}-对话实录"
+                if adapter == "yapex_ob":
+                    tr_md = render_verbatim_thread_markdown(
+                        thread_obj,
+                        transcript_rel_path=f"raw/ideas/对话产出/{_sanitize_filename(tr_title)}.md",
+                        visual_rel_by_id=copied_visuals,
+                        current_root=root,
+                        ir_materials_dir=settings.ir_materials_dir,
+                        other_wikis=other_wikis,
+                    )
+                    tr_written = await _apply_yapex_ob_write(
+                        settings,
+                        root,
+                        intent="raw",
+                        title=tr_title,
+                        page_type="idea",
+                        category="对话产出",
+                        company="",
+                        target_name=tr_title,
+                        tags=clean_tags,
+                        sources=clean_sources,
+                        summary=f"{clean_title} 完整对话实录",
+                        markdown=tr_md,
+                    )
+                    transcript_touched = tr_written
+                    transcript_rel = next(
+                        (p for p in tr_written if p.endswith(".md") and p not in ("index.md", "log.md")),
+                        "",
+                    )
+                else:
+                    tr_rel = (
+                        f"raw/other/{today_iso}-{_sanitize_filename(tr_title)}.md"
+                        if adapter == "warren_buffett"
+                        else f"raw/{today_iso}-{_sanitize_filename(tr_title)}.md"
+                    )
+                    tr_path = root / tr_rel
+                    tr_path.parent.mkdir(parents=True, exist_ok=True)
+                    tr_md = render_verbatim_thread_markdown(
+                        thread_obj,
+                        transcript_rel_path=tr_rel,
+                        visual_rel_by_id=copied_visuals,
+                        current_root=root,
+                        ir_materials_dir=settings.ir_materials_dir,
+                        other_wikis=other_wikis,
+                    )
+                    tr_content = (
+                        _build_frontmatter(
+                            title=tr_title,
+                            ptype="raw",
+                            tags=clean_tags,
+                            sources=clean_sources,
+                            today_iso=today_iso,
+                        )
+                        + tr_md
+                        + "\n"
+                    )
+                    tr_path.write_text(tr_content, encoding="utf-8")
+                    transcript_rel = tr_rel
+                    transcript_touched = [tr_rel]
+
+                if transcript_rel and transcript_rel not in clean_sources:
+                    clean_sources = [transcript_rel, *clean_sources]
+
+            clean_body = _ensure_visual_and_external_links_in_note(
+                clean_body,
+                note_rel_path=predicted_note_rel,
+                visual_targets=list(copied_visuals.values()),
+                transcript_rel_path=transcript_rel,
+                turn_count=user_turn_count,
+                external_urls=ext_urls,
+                portable_external_links=portable_ext_links,
+            )
+
             if adapter == "yapex_ob":
-                touched = await _apply_yapex_ob_write(
+                main_touched = await _apply_yapex_ob_write(
                     settings,
                     root,
                     intent=eff_intent,
@@ -1221,7 +1779,7 @@ async def apply_writeback(
                     markdown=clean_body,
                 )
             elif adapter == "warren_buffett":
-                touched = await asyncio.to_thread(
+                main_touched = await asyncio.to_thread(
                     _apply_buffett_write_sync,
                     settings,
                     root,
@@ -1234,7 +1792,7 @@ async def apply_writeback(
                     markdown=clean_body,
                 )
             else:
-                touched = await asyncio.to_thread(
+                main_touched = await asyncio.to_thread(
                     _apply_generic_write_sync,
                     root,
                     wiki,
@@ -1246,6 +1804,37 @@ async def apply_writeback(
                     sources=clean_sources,
                     markdown=clean_body,
                 )
+
+            main_note_rel = next(
+                (p for p in main_touched if p.endswith(".md") and p not in ("index.md", "log.md", "wiki/log.md")),
+                main_touched[0] if main_touched else "",
+            )
+            extra_meta_touched: list[str] = []
+            if adapter == "warren_buffett" and eff_intent == "new_topic" and main_note_rel.startswith("wiki/research/"):
+                added_idx = await asyncio.to_thread(
+                    _register_buffett_index_entry_sync,
+                    root,
+                    note_rel=main_note_rel,
+                    title=clean_title,
+                    summary=summary,
+                    sources=clean_sources,
+                )
+                if added_idx:
+                    extra_meta_touched.append("index.md")
+
+            visual_rels = [v_rel for v_rel, _vtitle in copied_visuals.values()]
+            meta_names = {"index.md", "log.md", "wiki/log.md"}
+            ordered_touched: list[str] = []
+            for p in [
+                main_note_rel,
+                *[x for x in main_touched if x not in meta_names],
+                *[x for x in transcript_touched if x not in meta_names],
+                *visual_rels,
+                *[x for x in [*main_touched, *transcript_touched, *extra_meta_touched] if x in meta_names],
+            ]:
+                if p and p not in ordered_touched:
+                    ordered_touched.append(p)
+            touched = ordered_touched
 
             lint_after = await run_wiki_lint(settings, wiki, adapter)
             lint_cmp = compare_lint_reports(lint_before, lint_after)
@@ -1385,6 +1974,7 @@ async def quick_save_thread_to_wiki(
         summary=d["summary"],
         thread_id=thread_id,
         message_id="",
+        include_thread_transcript=True,
     )
     return {
         "run": run,
