@@ -7,6 +7,7 @@ import {
   resolveActiveBackgroundSummary,
   resolveAiDeskContext,
   resolveAiDeskPresentation,
+  resolveDeskAutoScrollTarget,
   resolveMobileFabState,
   resolveUnifiedModalLayout,
 } from '../src/utils/aiDeskLayout.ts'
@@ -496,4 +497,66 @@ test('resolveMobileFabState prioritizes selection, running, done, minimized, and
   })
   assert.equal(def.tone, 'default')
   assert.equal(def.label, '问库 / 检索')
+})
+
+test('resolveDeskAutoScrollTarget keeps first-turn overview at top and scrolls follow-ups to chat end', () => {
+  assert.equal(
+    resolveDeskAutoScrollTarget({
+      isOpen: false,
+      isOverviewOnly: true,
+      hasMultiTurn: false,
+      liveMode: 'overview',
+    }),
+    'none'
+  )
+
+  assert.equal(
+    resolveDeskAutoScrollTarget({
+      isOpen: true,
+      isOverviewOnly: false,
+      hasMultiTurn: false,
+      liveMode: 'overview',
+    }),
+    'top'
+  )
+
+  assert.equal(
+    resolveDeskAutoScrollTarget({
+      isOpen: true,
+      isOverviewOnly: true,
+      hasMultiTurn: false,
+      liveMode: null,
+    }),
+    'top'
+  )
+
+  assert.equal(
+    resolveDeskAutoScrollTarget({
+      isOpen: true,
+      isOverviewOnly: false,
+      hasMultiTurn: true,
+      liveMode: null,
+    }),
+    'chat-end'
+  )
+
+  assert.equal(
+    resolveDeskAutoScrollTarget({
+      isOpen: true,
+      isOverviewOnly: false,
+      hasMultiTurn: false,
+      liveMode: 'research',
+    }),
+    'chat-end'
+  )
+
+  assert.equal(
+    resolveDeskAutoScrollTarget({
+      isOpen: true,
+      isOverviewOnly: false,
+      hasMultiTurn: false,
+      liveMode: null,
+    }),
+    'none'
+  )
 })

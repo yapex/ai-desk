@@ -41,6 +41,7 @@ import type {
 import {
   formatResearchStatusLabel,
   resolveActiveBackgroundSummary,
+  resolveDeskAutoScrollTarget,
   resolveMobileFabState,
   resolveUnifiedModalLayout,
   type BackgroundTaskItem,
@@ -207,6 +208,7 @@ export function UnifiedDeskModal({
 
   const omniInputRef = useRef<HTMLInputElement>(null)
   const followupRef = useRef<HTMLTextAreaElement>(null)
+  const scrollBodyRef = useRef<HTMLDivElement>(null)
   const streamEndRef = useRef<HTMLDivElement>(null)
   const backdropPointerDownRef = useRef(false)
   const handleTouchStartYRef = useRef<number | null>(null)
@@ -261,9 +263,9 @@ export function UnifiedDeskModal({
     }
     window.setTimeout(() => {
       if (activeThread && (activeThread.messages?.length || 0) > 0) {
-        followupRef.current?.focus()
+        followupRef.current?.focus({ preventScroll: true })
       } else {
-        omniInputRef.current?.focus()
+        omniInputRef.current?.focus({ preventScroll: true })
       }
     }, 60)
   }, [isOpen, activeThread?.id])
@@ -476,14 +478,6 @@ export function UnifiedDeskModal({
   useEffect(() => {
     onBgStatusChange?.(bgSummary.visible ? bgSummary.level : 'idle')
   }, [bgSummary.visible, bgSummary.level, onBgStatusChange])
-
-  // Auto-scroll when messages update while open
-  useEffect(() => {
-    if (!isOpen) return
-    if ((activeThread?.messages?.length || 0) > 1) {
-      streamEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-    }
-  }, [isOpen, activeThread?.messages?.length])
 
   const notifyCompletionIfHidden = useCallback(
     (tid: string, title: string) => {
@@ -717,9 +711,13 @@ export function UnifiedDeskModal({
     const q = query.trim()
     if (!q) return
     if (scopeType === 'wiki') {
+      const nextMode = composerMode === 'research' ? 'research' : 'overview'
+      if (nextMode === 'overview') {
+        scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+      }
       void sendTurn({
         question: q,
-        mode: composerMode === 'research' ? 'research' : 'overview',
+        mode: nextMode,
         newThread: true,
       })
     } else {
@@ -815,6 +813,25 @@ export function UnifiedDeskModal({
   const hasMultiTurn = otherMessages.length > 0 || Boolean(currentLive && currentLive.mode !== 'overview')
   const isOverviewActive = Boolean(overviewMsg || currentLive?.mode === 'overview')
   const shouldShowHitsExpanded = Boolean(searchResult) && !hitsCollapsed && !hasMultiTurn
+
+  const liveMode = currentLive?.mode ?? null
+  const hasOverview = Boolean(overviewMsg)
+  const otherMsgCount = otherMessages.length
+
+  // Keep first-turn AI overview at top; only scroll to chat end on follow-up/QA/research turns
+  useEffect(() => {
+    const target = resolveDeskAutoScrollTarget({
+      isOpen,
+      isOverviewOnly: hasOverview && otherMsgCount === 0,
+      hasMultiTurn,
+      liveMode,
+    })
+    if (target === 'top') {
+      scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+    } else if (target === 'chat-end') {
+      streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    }
+  }, [isOpen, activeThread?.id, hasOverview, otherMsgCount, hasMultiTurn, liveMode])
 
   const activeRouteLabel = getSlotLabel(config, composerMode)
   const researchRouteLabel = getSlotLabel(config, 'research')
@@ -1476,6 +1493,7 @@ export function UnifiedDeskModal({
               {/* Right Main Single-Flow Stream */}
               <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
                 <div
+                  ref={scrollBodyRef}
                   className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5"
                   style={
                     isMobileSheet && !(activeThread || currentLive || pendingQuote || isMax)
@@ -1947,6 +1965,8 @@ export function UnifiedDeskModal({
                     </div>
                   )}
 
+                  <div ref={streamEndRef} />
+
                   {/* Lower Half: Native Hybrid Search Results */}
                   {searchError && <div className="text-xs text-rose-500">{searchError}</div>}
                   {searchResult && (searchResult.page_hits.length > 0 || searchResult.content_hits.length > 0) && (
@@ -2056,8 +2076,6 @@ export function UnifiedDeskModal({
                       )}
                     </section>
                   )}
-
-                  <div ref={streamEndRef} />
                 </div>
 
                 {/* Follow-up Composer Dock */}

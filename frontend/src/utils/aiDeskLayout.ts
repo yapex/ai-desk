@@ -393,3 +393,21 @@ export function resolveActiveBackgroundSummary(
     count: 0,
   }
 }
+
+export type DeskScrollTarget = 'none' | 'top' | 'chat-end'
+
+export function resolveDeskAutoScrollTarget(input: {
+  isOpen: boolean
+  isOverviewOnly: boolean
+  hasMultiTurn: boolean
+  liveMode: 'overview' | 'qa' | 'research' | null
+}): DeskScrollTarget {
+  if (!input.isOpen) return 'none'
+  if (input.liveMode === 'overview' || (input.isOverviewOnly && !input.hasMultiTurn)) {
+    return 'top'
+  }
+  if (input.hasMultiTurn || input.liveMode === 'qa' || input.liveMode === 'research') {
+    return 'chat-end'
+  }
+  return 'none'
+}
