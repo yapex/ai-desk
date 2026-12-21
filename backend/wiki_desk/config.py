@@ -407,6 +407,42 @@ def _default_ir_materials_dir() -> Path:
     return Path.home() / "workspace" / "ir-materials"
 
 
+def _default_invest_db_dir() -> Path:
+    env_dir = (
+        os.environ.get("WIKI_DESK_INVEST_DB_DIR", "").strip()
+        or os.environ.get("INVEST_DB_ROOT", "").strip()
+    )
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / "workspace" / "invest-db"
+
+
+def _default_data_pipeline_dir() -> Path:
+    env_dir = os.environ.get("WIKI_DESK_DATA_PIPELINE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    candidates = (
+        Path.home() / "workspace" / "invest-skills" / "skills" / "data-pipeline",
+        Path("/Users/Shared/workspace/invest-skills/skills/data-pipeline"),
+        Path.home() / ".gemini" / "config" / "skills" / "data-pipeline",
+        Path.home() / "workspace" / "yapex-skills" / "data-pipeline",
+    )
+    for c in candidates:
+        if (c / "scripts" / "data_pipeline.py").is_file():
+            return c
+    return candidates[0]
+
+
+def _default_uv_bin() -> str:
+    explicit = os.environ.get("WIKI_DESK_UV_BIN", "").strip()
+    if explicit:
+        return explicit
+    hb = Path("/opt/homebrew/bin/uv")
+    if hb.is_file():
+        return str(hb)
+    return shutil.which("uv") or "uv"
+
+
 def _default_ob_wiki_scripts_dir() -> Path:
     env_dir = os.environ.get("WIKI_DESK_OB_WIKI_SCRIPTS_DIR", "").strip()
     if env_dir:
@@ -466,6 +502,9 @@ class Settings:
     mineru_service_url: str = field(default_factory=_default_mineru_service_url)
     frontend_dist_dir: Path = field(default_factory=_default_frontend_dist)
     ir_materials_dir: Path = field(default_factory=_default_ir_materials_dir)
+    invest_db_dir: Path = field(default_factory=_default_invest_db_dir)
+    data_pipeline_dir: Path = field(default_factory=_default_data_pipeline_dir)
+    uv_bin: str = field(default_factory=_default_uv_bin)
     ob_wiki_scripts_dir: Path = field(default_factory=_default_ob_wiki_scripts_dir)
     gemini_dock_archive_dir: Path = field(default_factory=_default_gemini_dock_archive_dir)
     writeback_trigger_hooks: bool = field(
@@ -492,6 +531,8 @@ class Settings:
         self.data_dir = Path(self.data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.ir_materials_dir = Path(self.ir_materials_dir).expanduser().resolve()
+        self.invest_db_dir = Path(self.invest_db_dir).expanduser().resolve()
+        self.data_pipeline_dir = Path(self.data_pipeline_dir).expanduser().resolve()
         self.ob_wiki_scripts_dir = Path(self.ob_wiki_scripts_dir).expanduser().resolve()
         self.gemini_dock_archive_dir = Path(self.gemini_dock_archive_dir).expanduser().resolve()
         if not (self.t3_project or "").strip():

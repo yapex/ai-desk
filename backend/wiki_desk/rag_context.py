@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .config import Settings
+from .ir_materials_qa import collect_firsthand_context
 from .search import search_wiki
 from .wiki_index import WikiIndexSnapshot
 
@@ -145,6 +146,7 @@ async def build_wiki_qa_context(
     quote: str = "",
     include_current_page: bool = True,
     mode: str = "qa",
+    ir_codes: list[str] | None = None,
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """Assemble (system_instruction, user_prompt_with_context, citations) for a Wiki Q&A turn."""
     wiki_name = str(profile.get("name") or profile.get("id") or "LLM Wiki")
@@ -222,6 +224,33 @@ async def build_wiki_qa_context(
                 f"[{idx}] [[{c['rel_path']}]]（标题：{c['title']}{head_str}）\n{c['snippet']}"
             )
         ctx_sections.append("【全库检索关联片段（Top-6）】\n" + "\n\n".join(cit_blocks))
+
+    approved_codes = [str(c).strip() for c in (ir_codes or []) if str(c).strip()][:2]
+    if approved_codes:
+        system_instruction += (
+            "\n\n【一手财报与三层取数纪律（用户已授权关联本机资料库）】\n"
+            "1. 严格区分三类出处：\n"
+            "   - 【Wiki 既有判断】：用 [[页面相对路径或标题]] 标注（不要加反引号）。\n"
+            "   - 【L1 财报正文/附注与 invest-db 标准数】：用 [[filing:公司代码/文件名]] 标注（不要加反引号），币种使用代码（USD/HKD/CNY）。\n"
+            "   - 【L1.5 电话会/管理层口径】：管理层原话若未在财报正文或附注中印证，必须显式标为「二手·管理层口径」，不得混同为 L1 财报事实。\n"
+            "2. 禁止照抄未经验证的二次计算比率；若需提及某期缺失原件或某期电话会缺失，请明确指出。"
+        )
+        ir_blocks: list[str] = []
+        db_blocks: list[str] = []
+        for code in approved_codes:
+            fh = await collect_firsthand_context(settings, code, question, limit=4)
+            for s in fh["snippets"]:
+                head_txt = f" · {s['heading']}" if s.get("heading") else ""
+                ir_blocks.append(
+                    f"[{s['tier']}] [[filing:{s['rel_path']}]]（{s['title']}{head_txt} · L{s['line_start']}）\n{s['snippet']}"
+                )
+            if fh["structured_text"]:
+                db_blocks.append(fh["structured_text"])
+            public_citations.extend(fh["citations"])
+        if ir_blocks:
+            ctx_sections.append("【本机一手财报与电话会原文片段（用户已授权关联）】\n" + "\n\n".join(ir_blocks))
+        if db_blocks:
+            ctx_sections.append("【本机 invest-db 结构化财务与补充披露摘要】\n" + "\n\n".join(db_blocks))
 
     ctx_sections.append(f"【用户问题】\n{question.strip()}")
     return system_instruction, "\n\n".join(ctx_sections), public_citations

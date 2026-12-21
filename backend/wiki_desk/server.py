@@ -71,6 +71,8 @@ from .inbox_store import (
     PayloadTooLargeError,
 )
 from .llm import LLMAPIError, close_pooled_clients, list_remote_models, stream_llm_reply, test_llm_profile
+from .ir_downloader import IrDownloadManager, IrDownloadValidationError
+from .ir_materials_qa import detect_ir_suggestion
 from .rag_context import (
     WIKI_PRESETS,
     build_filing_qa_context,
@@ -215,6 +217,16 @@ class AskQARequest(BaseModel):
     filing_path: str = ""
     page_number: int | None = None
     entity_path: str = ""
+    ir_codes: list[str] = Field(default_factory=list)
+
+
+class IrDownloadRequest(BaseModel):
+    symbol: str
+    mode: str = "prepare"
+    year: int | None = None
+    filing_kind: str = "annual"
+    period: str = ""
+    include_bundle: bool = False
 
 
 class SubmitDocRequest(BaseModel):
@@ -378,6 +390,7 @@ def create_app(
     gemini_dock_check_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_transport: httpx.AsyncBaseTransport | None = None,
     gd_poll_interval_sec: float = 1.2,
+    ir_download_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -391,6 +404,7 @@ def create_app(
         t3_ask_fn=t3_ask_fn,
         gemini_dock_ask_fn=gemini_dock_ask_fn,
     )
+    ir_downloader = IrDownloadManager(cfg, runner_fn=ir_download_runner)
     inflight_qa_counts: dict[str, int] = {}
     inflight_qa_tasks: set[asyncio.Task[None]] = set()
 
@@ -403,6 +417,7 @@ def create_app(
                 t.cancel()
             if inflight_qa_tasks:
                 await asyncio.gather(*inflight_qa_tasks, return_exceptions=True)
+            await ir_downloader.shutdown()
             await annotator.shutdown()
             await close_pooled_clients()
 
@@ -412,6 +427,7 @@ def create_app(
     app.state.inbox = inbox
     app.state.index_mgr = index_mgr
     app.state.annotator = annotator
+    app.state.ir_downloader = ir_downloader
 
     app.add_middleware(
         CORSMiddleware,
@@ -982,6 +998,7 @@ def create_app(
                 quote=req.quote,
                 include_current_page=req.include_current_page,
                 mode=eff_mode,
+                ir_codes=req.ir_codes,
             )
             default_title = (
                 f"{snap.pages[req.page_path].title} · {question_text[:28]}"
@@ -1092,6 +1109,8 @@ def create_app(
             "model": eff_model or protocol,
             "allow_web": eff_allow_web,
         }
+        if req.ir_codes:
+            initial_meta["ir_codes"] = [str(c).strip() for c in req.ir_codes if str(c).strip()][:2]
         pending_msg = store.append_qa_message(
             thread_id=thread["id"],
             role="assistant",
@@ -1654,6 +1673,58 @@ def create_app(
 
         companies = await _asyncio.to_thread(list_materials_catalog, cfg)
         return {"companies": companies}
+
+    # ---------- Firsthand ir-materials / invest-db Suggest & Async Download ----------
+
+    @app.get("/api/ir/suggest")
+    async def suggest_ir_materials(
+        query: str = Query(default=""),
+        wiki_id: str = Query(default=""),
+        page_path: str = Query(default=""),
+    ) -> dict[str, Any]:
+        page_rec = None
+        if wiki_id.strip() and page_path.strip():
+            wiki = store.get_wiki(wiki_id.strip())
+            if wiki and wiki.get("exists"):
+                try:
+                    snap = index_mgr.get_snapshot(wiki)
+                    page_rec = snap.pages.get(page_path.strip())
+                except WikiPageNotFoundError:
+                    page_rec = None
+        return detect_ir_suggestion(cfg, query, page=page_rec)
+
+    @app.post("/api/ir/download")
+    async def start_ir_download(req: IrDownloadRequest) -> dict[str, Any]:
+        try:
+            job = ir_downloader.start_download(
+                symbol=req.symbol,
+                mode=req.mode,
+                year=req.year,
+                filing_kind=req.filing_kind,
+                period=req.period,
+                include_bundle=req.include_bundle,
+            )
+            return {"job": job}
+        except IrDownloadValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/ir/jobs")
+    async def list_ir_jobs() -> dict[str, Any]:
+        return {"jobs": ir_downloader.list_jobs()}
+
+    @app.get("/api/ir/jobs/{job_id}")
+    async def get_ir_job(job_id: str) -> dict[str, Any]:
+        job = ir_downloader.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="下载任务不存在")
+        return {"job": job}
+
+    @app.post("/api/ir/jobs/{job_id}/cancel")
+    async def cancel_ir_job(job_id: str) -> dict[str, Any]:
+        job = await ir_downloader.cancel_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="下载任务不存在")
+        return {"job": job}
 
     @app.get("/api/filings/meta")
     async def get_filing_meta(
