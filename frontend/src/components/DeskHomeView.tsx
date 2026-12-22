@@ -8,7 +8,6 @@ import {
   Gem,
   Inbox,
   Loader2,
-  Moon,
   Send,
   Settings,
   X,
@@ -110,6 +109,52 @@ export function DeskHomeView({
       <header className="flex shrink-0 items-center justify-between gap-2 px-4 py-3 sm:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="text-sm font-bold tracking-tight whitespace-nowrap">✦ AI Desk</span>
+          <nav
+            aria-label="主工作区切换"
+            className="wd-no-scrollbar inline-flex max-w-full overflow-x-auto rounded-full border p-0.5 text-[11px]"
+            style={{
+              backgroundColor: 'var(--wd-surface)',
+              borderColor: 'var(--wd-border)',
+            }}
+          >
+            <button
+              type="button"
+              aria-current="page"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold text-white whitespace-nowrap"
+              style={{ backgroundColor: 'var(--wd-accent)' }}
+            >
+              案头
+            </button>
+            <button
+              type="button"
+              onClick={onOpenWikiTab}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold opacity-65 transition-colors hover:opacity-100 whitespace-nowrap"
+            >
+              <BookOpen className="h-3 w-3" />
+              知识库
+            </button>
+            <button
+              type="button"
+              onClick={onOpenInboxTab}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold opacity-65 transition-colors hover:opacity-100 whitespace-nowrap"
+            >
+              <Inbox className="h-3 w-3" />
+              收件箱
+              {inboxPendingCount > 0 && (
+                <span className="rounded-full bg-amber-500/20 px-1.5 py-0 text-[10px] font-bold text-amber-800 dark:text-amber-200 tabular-nums">
+                  {inboxPendingCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenFilingsTab}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold opacity-65 transition-colors hover:opacity-100 whitespace-nowrap"
+            >
+              <FileText className="h-3 w-3" />
+              原始财报
+            </button>
+          </nav>
         </div>
 
         <div className="flex items-center gap-2">
@@ -485,54 +530,6 @@ export function DeskHomeView({
             </div>
           )}
         </section>
-
-        {/* Space Shortcuts */}
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 pt-1">
-          <button
-            type="button"
-            onClick={onOpenWikiTab}
-            className="flex items-center gap-2.5 rounded-xl border p-3 text-left transition-colors hover:border-[var(--wd-accent)]"
-            style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-          >
-            <BookOpen className="h-4 w-4 shrink-0 opacity-70" />
-            <div className="min-w-0">
-              <div className="text-xs font-bold">知识库</div>
-              <div className="truncate text-[11px] opacity-55">yapex_ob · 巴菲特 Wiki</div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenInboxTab}
-            className="flex items-center gap-2.5 rounded-xl border p-3 text-left transition-colors hover:border-[var(--wd-accent)]"
-            style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-          >
-            {inboxPendingCount > 0 ? (
-              <Moon className="h-4 w-4 shrink-0 opacity-70" />
-            ) : (
-              <Inbox className="h-4 w-4 shrink-0 opacity-70" />
-            )}
-            <div className="min-w-0">
-              <div className="text-xs font-bold">收件箱 · 沉淀箱</div>
-              <div className="truncate text-[11px] opacity-55">
-                {inboxPendingCount > 0 ? `${inboxPendingCount} 篇待审放行` : '查看报告与自动沉淀'}
-              </div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenFilingsTab}
-            className="flex items-center gap-2.5 rounded-xl border p-3 text-left transition-colors hover:border-[var(--wd-accent)]"
-            style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-          >
-            <FileText className="h-4 w-4 shrink-0 opacity-70" />
-            <div className="min-w-0">
-              <div className="text-xs font-bold">原始财报</div>
-              <div className="truncate text-[11px] opacity-55">PDF 精读与 AI 划线</div>
-            </div>
-          </button>
-        </div>
       </div>
     </div>
   )
