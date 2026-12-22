@@ -13,13 +13,13 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.db import DeskStore
-from wiki_desk.filing_annotator import FilingAnnotationManager
-from wiki_desk.inbox_store import InboxStore
-from wiki_desk.server import create_app
-from wiki_desk.wiki_index import WikiIndexManager
-from wiki_desk.writeback import WritebackError, apply_writeback
+from ai_desk.config import Settings
+from ai_desk.db import DeskStore
+from ai_desk.filing_annotator import FilingAnnotationManager
+from ai_desk.inbox_store import InboxStore
+from ai_desk.server import create_app
+from ai_desk.wiki_index import WikiIndexManager
+from ai_desk.writeback import WritebackError, apply_writeback
 
 
 def _make_settings(tmp_path: Path, **extra: Any) -> Settings:

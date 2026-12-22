@@ -11,7 +11,7 @@ if [[ ! -f "$SVG_SRC" ]]; then
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wiki-desk-icons.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ai-desk-icons.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # 1. Rounded icons (for browser tabs, desktop PWA install, any-purpose manifest icons)

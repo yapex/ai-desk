@@ -291,7 +291,7 @@ def render_markdown_text(md_text: str, *, title: str | None = None) -> tuple[str
         '    <article class="article-sheet">\n'
         f"      {masthead}\n"
         f'      <div class="article-body">\n{body_html}\n      </div>\n'
-        f'      <footer class="doc-footer"><span>wiki-desk · AI 案头收件箱</span><span>{datetime.datetime.now():%Y-%m-%d %H:%M}</span></footer>\n'
+        f'      <footer class="doc-footer"><span>AI Desk · AI 案头收件箱</span><span>{datetime.datetime.now():%Y-%m-%d %H:%M}</span></footer>\n'
         "    </article>\n"
         "  </div>\n"
         "</body>\n</html>\n"

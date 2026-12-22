@@ -1,4 +1,4 @@
-"""Compatibility facade for the modular ``wiki_desk.ingest`` package."""
+"""Compatibility facade for the modular ``ai_desk.ingest`` package."""
 
 from __future__ import annotations
 

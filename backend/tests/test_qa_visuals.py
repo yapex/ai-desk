@@ -11,9 +11,9 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.db import DeskStore
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.db import DeskStore
+from ai_desk.server import create_app
 
 
 def _parse_sse(raw_text: str) -> list[tuple[str, dict[str, Any]]]:

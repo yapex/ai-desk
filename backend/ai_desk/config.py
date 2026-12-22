@@ -1,4 +1,4 @@
-"""Runtime configuration, LLM provider catalog, and default local Wiki discovery for wiki-desk."""
+"""Runtime configuration, LLM provider catalog, and default local Wiki discovery for AI Desk."""
 
 from __future__ import annotations
 
@@ -17,12 +17,37 @@ DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_T3_PROVIDER = "antigravity"
 DEFAULT_T3_MODEL = "gemini-4-hydrogen"
 DEFAULT_GEMINI_DOCK_URL = "http://127.0.0.1:8790"
-DEFAULT_GEMINI_DOCK_APP_ID = "wiki_desk"
+DEFAULT_GEMINI_DOCK_APP_ID = "ai_desk"
 DEFAULT_MINERU_SERVICE_URL = "http://127.0.0.1:8792"
+DEFAULT_PI_PROVIDER = "google-ai-ultra"
+DEFAULT_PI_MODEL = "gemini-4-neon"
+DEFAULT_PI_FALLBACK_PROVIDER = "magpie"
+DEFAULT_PI_FALLBACK_MODEL = "group/senior"
+
+
+def _env(ai_key: str, legacy_key: str | None = None, default: str = "") -> str:
+    """Read AI_DESK_* env var first, falling back to legacy WIKI_DESK_* var."""
+    if ai_key in os.environ:
+        return os.environ[ai_key]
+    if legacy_key and legacy_key in os.environ:
+        return os.environ[legacy_key]
+    return default
+
+
+def _env_opt(ai_key: str, legacy_key: str | None = None) -> str | None:
+    """Like _env, but distinguishes unset (None) from explicit empty string."""
+    if ai_key in os.environ:
+        return os.environ[ai_key]
+    if legacy_key and legacy_key in os.environ:
+        return os.environ[legacy_key]
+    return None
 
 
 def _default_mineru_service_url() -> str:
-    explicit = (os.environ.get("WIKI_DESK_MINERU_URL") or os.environ.get("MINERU_SERVICE_URL") or "").strip()
+    explicit = (
+        _env("AI_DESK_MINERU_URL", "WIKI_DESK_MINERU_URL").strip()
+        or os.environ.get("MINERU_SERVICE_URL", "").strip()
+    )
     if explicit:
         return explicit.rstrip("/")
     flag = os.environ.get("MINERU_SERVICE_ENABLED", "").strip().lower()
@@ -31,6 +56,7 @@ def _default_mineru_service_url() -> str:
     if "PYTEST_CURRENT_TEST" in os.environ and flag not in ("1", "true", "yes", "on"):
         return ""
     return DEFAULT_MINERU_SERVICE_URL
+
 
 GEMINI_MODEL_OPTIONS: list[dict[str, str]] = [
     {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash（快）"},
@@ -57,6 +83,22 @@ DEFAULT_FILING_PREFS: dict[str, Any] = {
     "min_page_chars": 60,
     "default_categories": ["corroborate", "falsify", "drift", "risk"],
 }
+
+DEFAULT_CURATOR_PREFS: dict[str, Any] = {
+    "enabled": True,
+    "mode": "inbox_review",
+    "target_wiki_id": "yapex_ob",
+    "min_messages": 2,
+    "schedule_hint": "23:30",
+}
+
+DEFAULT_INVEST_SKILLS: tuple[str, ...] = (
+    "invest-shared",
+    "data-pipeline",
+    "3r-framework",
+    "risk-scan",
+    "earnings-teardown",
+)
 
 LLM_PROVIDER_TEMPLATES: list[dict[str, Any]] = [
     {
@@ -293,7 +335,7 @@ def filter_supported_options(
 
 
 def load_t3_model_catalog() -> list[dict[str, Any]]:
-    override_path = os.environ.get("WIKI_DESK_MODELS_FILE", "").strip()
+    override_path = _env("AI_DESK_MODELS_FILE", "WIKI_DESK_MODELS_FILE").strip()
     if override_path:
         p = Path(os.path.expanduser(override_path))
         if p.is_file():
@@ -307,8 +349,8 @@ def load_t3_model_catalog() -> list[dict[str, Any]]:
 
 
 def default_wiki_profiles() -> list[dict[str, Any]]:
-    """Discover default local LLM Wiki profiles unless overridden by WIKI_DESK_WIKIS_JSON."""
-    env_raw = os.environ.get("WIKI_DESK_WIKIS_JSON")
+    """Discover default local LLM Wiki profiles unless overridden by AI_DESK_WIKIS_JSON / WIKI_DESK_WIKIS_JSON."""
+    env_raw = _env_opt("AI_DESK_WIKIS_JSON", "WIKI_DESK_WIKIS_JSON")
     if env_raw is not None:
         raw_str = env_raw.strip()
         if not raw_str:
@@ -361,14 +403,21 @@ def default_wiki_profiles() -> list[dict[str, Any]]:
 
 
 def _default_data_dir() -> Path:
-    env_dir = os.environ.get("WIKI_DESK_DATA_DIR")
+    env_dir = _env("AI_DESK_DATA_DIR", "WIKI_DESK_DATA_DIR").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()
-    return (Path.home() / ".local" / "state" / "wiki-desk").resolve()
+    state_root = Path.home() / ".local" / "state"
+    ai_dir = state_root / "ai-desk"
+    legacy_dir = state_root / "wiki-desk"
+    if ai_dir.exists():
+        return ai_dir.resolve()
+    if legacy_dir.exists():
+        return legacy_dir.resolve()
+    return ai_dir.resolve()
 
 
 def _default_t3_bin() -> str:
-    env_bin = os.environ.get("WIKI_DESK_T3_BIN")
+    env_bin = _env("AI_DESK_T3_BIN", "WIKI_DESK_T3_BIN").strip()
     if env_bin:
         return env_bin
     found = shutil.which("t3")
@@ -377,8 +426,27 @@ def _default_t3_bin() -> str:
     return str(Path.home() / ".local" / "bin" / "t3")
 
 
+def _default_pi_bin() -> str:
+    env_bin = _env("AI_DESK_PI_BIN").strip()
+    if env_bin:
+        return env_bin
+    found = shutil.which("pi")
+    if found:
+        return found
+    return str(Path.home() / ".local" / "bin" / "pi")
+
+
+def _default_pi_auth_file() -> Path:
+    env_path = _env("AI_DESK_PI_AUTH_FILE").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return Path("/nonexistent-pytest-pi-auth.json")
+    return Path.home() / ".pi" / "agent" / "auth.json"
+
+
 def _default_zg_bin() -> str:
-    env_bin = os.environ.get("WIKI_DESK_ZG_BIN")
+    env_bin = _env("AI_DESK_ZG_BIN", "WIKI_DESK_ZG_BIN").strip()
     if env_bin:
         return env_bin
     found = shutil.which("zg")
@@ -393,7 +461,7 @@ def _default_frontend_dist() -> Path:
 
 
 def _default_gemini_dock_url() -> str:
-    for key in ("WIKI_DESK_GEMINI_DOCK_URL", "GEMINIDOCK_DAEMON_URL"):
+    for key in ("AI_DESK_GEMINI_DOCK_URL", "WIKI_DESK_GEMINI_DOCK_URL", "GEMINIDOCK_DAEMON_URL"):
         val = os.environ.get(key, "").strip()
         if val:
             return val.rstrip("/")
@@ -401,7 +469,7 @@ def _default_gemini_dock_url() -> str:
 
 
 def _default_ir_materials_dir() -> Path:
-    env_dir = os.environ.get("WIKI_DESK_IR_MATERIALS_DIR", "").strip()
+    env_dir = _env("AI_DESK_IR_MATERIALS_DIR", "WIKI_DESK_IR_MATERIALS_DIR").strip()
     if env_dir:
         return Path(env_dir).expanduser()
     return Path.home() / "workspace" / "ir-materials"
@@ -409,7 +477,7 @@ def _default_ir_materials_dir() -> Path:
 
 def _default_invest_db_dir() -> Path:
     env_dir = (
-        os.environ.get("WIKI_DESK_INVEST_DB_DIR", "").strip()
+        _env("AI_DESK_INVEST_DB_DIR", "WIKI_DESK_INVEST_DB_DIR").strip()
         or os.environ.get("INVEST_DB_ROOT", "").strip()
     )
     if env_dir:
@@ -418,7 +486,7 @@ def _default_invest_db_dir() -> Path:
 
 
 def _default_data_pipeline_dir() -> Path:
-    env_dir = os.environ.get("WIKI_DESK_DATA_PIPELINE_DIR", "").strip()
+    env_dir = _env("AI_DESK_DATA_PIPELINE_DIR", "WIKI_DESK_DATA_PIPELINE_DIR").strip()
     if env_dir:
         return Path(env_dir).expanduser()
     candidates = (
@@ -433,8 +501,29 @@ def _default_data_pipeline_dir() -> Path:
     return candidates[0]
 
 
+def _default_invest_skills_dir() -> Path:
+    env_dir = _env("AI_DESK_INVEST_SKILLS_DIR").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / "workspace" / "invest-skills" / "skills"
+
+
+def _default_portfolio_tracking_path() -> Path:
+    env_path = _env("AI_DESK_PORTFOLIO_TRACKING_PATH").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return Path.home() / ".gemini" / "config" / "skills" / "portfolio-tracker" / "config" / "tracking.json"
+
+
+def _default_vic_dig_dir() -> Path:
+    env_dir = _env("AI_DESK_VIC_DIG_DIR").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path("/Users/Shared/workspace/vic-dig")
+
+
 def _default_uv_bin() -> str:
-    explicit = os.environ.get("WIKI_DESK_UV_BIN", "").strip()
+    explicit = _env("AI_DESK_UV_BIN", "WIKI_DESK_UV_BIN").strip()
     if explicit:
         return explicit
     hb = Path("/opt/homebrew/bin/uv")
@@ -444,21 +533,21 @@ def _default_uv_bin() -> str:
 
 
 def _default_ob_wiki_scripts_dir() -> Path:
-    env_dir = os.environ.get("WIKI_DESK_OB_WIKI_SCRIPTS_DIR", "").strip()
+    env_dir = _env("AI_DESK_OB_WIKI_SCRIPTS_DIR", "WIKI_DESK_OB_WIKI_SCRIPTS_DIR").strip()
     if env_dir:
         return Path(env_dir).expanduser()
     return Path.home() / "workspace" / "yapex-skills" / "ob-wiki" / "scripts"
 
 
 def _default_gemini_dock_archive_dir() -> Path:
-    env_dir = os.environ.get("WIKI_DESK_GEMINI_DOCK_ARCHIVE_DIR", "").strip()
+    env_dir = _env("AI_DESK_GEMINI_DOCK_ARCHIVE_DIR", "WIKI_DESK_GEMINI_DOCK_ARCHIVE_DIR").strip()
     if env_dir:
         return Path(env_dir).expanduser()
     return Path.home() / "workspace" / "gemini-dock" / "sandbox" / "archive"
 
 
 def _default_t3_attachments_dir() -> Path | None:
-    env_dir = os.environ.get("WIKI_DESK_T3_ATTACHMENTS_DIR", "").strip()
+    env_dir = _env("AI_DESK_T3_ATTACHMENTS_DIR", "WIKI_DESK_T3_ATTACHMENTS_DIR").strip()
     if env_dir:
         return Path(env_dir).expanduser()
     if "PYTEST_CURRENT_TEST" in os.environ:
@@ -472,70 +561,87 @@ def _default_t3_attachments_dir() -> Path | None:
 @dataclass
 class Settings:
     data_dir: Path = field(default_factory=_default_data_dir)
-    host: str = field(default_factory=lambda: os.environ.get("WIKI_DESK_HOST", DEFAULT_HOST))
-    port: int = field(default_factory=lambda: int(os.environ.get("WIKI_DESK_PORT", str(DEFAULT_PORT))))
+    host: str = field(default_factory=lambda: _env("AI_DESK_HOST", "WIKI_DESK_HOST", DEFAULT_HOST))
+    port: int = field(default_factory=lambda: int(_env("AI_DESK_PORT", "WIKI_DESK_PORT", str(DEFAULT_PORT))))
     extra_listen: list[str] = field(
         default_factory=lambda: [
             item.strip()
-            for item in os.environ.get("WIKI_DESK_EXTRA_LISTEN", "").split(",")
+            for item in _env("AI_DESK_EXTRA_LISTEN", "WIKI_DESK_EXTRA_LISTEN", "").split(",")
             if item.strip()
         ]
     )
-    ai_mode: str = field(default_factory=lambda: os.environ.get("WIKI_DESK_AI_MODE", DEFAULT_AI_MODE))
+    ai_mode: str = field(default_factory=lambda: _env("AI_DESK_AI_MODE", "WIKI_DESK_AI_MODE", DEFAULT_AI_MODE))
     gemini_api_key: str = field(
         default_factory=lambda: os.environ.get("GEMINI_API_KEY")
         or os.environ.get("GOOGLE_API_KEY")
         or ""
     )
     gemini_model: str = field(
-        default_factory=lambda: os.environ.get("WIKI_DESK_GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+        default_factory=lambda: _env("AI_DESK_GEMINI_MODEL", "WIKI_DESK_GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
     )
     gemini_base_url: str = field(
-        default_factory=lambda: os.environ.get("WIKI_DESK_GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL)
+        default_factory=lambda: _env("AI_DESK_GEMINI_BASE_URL", "WIKI_DESK_GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL)
     )
     t3_bin: str = field(default_factory=_default_t3_bin)
     t3_project: str = field(default="")
     t3_attachments_dir: Path | None = field(default_factory=_default_t3_attachments_dir)
     t3_provider: str = field(
-        default_factory=lambda: os.environ.get("WIKI_DESK_T3_PROVIDER", DEFAULT_T3_PROVIDER)
+        default_factory=lambda: _env("AI_DESK_T3_PROVIDER", "WIKI_DESK_T3_PROVIDER", DEFAULT_T3_PROVIDER)
     )
     t3_model: str = field(
-        default_factory=lambda: os.environ.get("WIKI_DESK_T3_MODEL", DEFAULT_T3_MODEL)
+        default_factory=lambda: _env("AI_DESK_T3_MODEL", "WIKI_DESK_T3_MODEL", DEFAULT_T3_MODEL)
     )
     t3_model_catalog: list[dict[str, Any]] = field(default_factory=load_t3_model_catalog)
     t3_timeout_sec: float = 240.0
+    pi_bin: str = field(default_factory=_default_pi_bin)
+    pi_invest_agent_dir: Path | None = field(default=None)
+    pi_auth_file: Path = field(default_factory=_default_pi_auth_file)
+    pi_provider: str = field(default_factory=lambda: _env("AI_DESK_PI_PROVIDER", default=DEFAULT_PI_PROVIDER))
+    pi_model: str = field(default_factory=lambda: _env("AI_DESK_PI_MODEL", default=DEFAULT_PI_MODEL))
+    pi_fallback_provider: str = field(
+        default_factory=lambda: _env("AI_DESK_PI_FALLBACK_PROVIDER", default=DEFAULT_PI_FALLBACK_PROVIDER)
+    )
+    pi_fallback_model: str = field(
+        default_factory=lambda: _env("AI_DESK_PI_FALLBACK_MODEL", default=DEFAULT_PI_FALLBACK_MODEL)
+    )
+    pi_heartbeat_timeout_sec: float = field(
+        default_factory=lambda: float(_env("AI_DESK_PI_HEARTBEAT_TIMEOUT_SEC", default="180.0"))
+    )
     zg_bin: str = field(default_factory=_default_zg_bin)
     gemini_dock_url: str = field(default_factory=_default_gemini_dock_url)
     gemini_dock_reserve_sec: float = field(
-        default_factory=lambda: float(os.environ.get("WIKI_DESK_GEMINI_DOCK_RESERVE_SEC", "0.0"))
+        default_factory=lambda: float(_env("AI_DESK_GEMINI_DOCK_RESERVE_SEC", "WIKI_DESK_GEMINI_DOCK_RESERVE_SEC", "0.0"))
     )
     gemini_dock_timeout_min: float = field(
-        default_factory=lambda: float(os.environ.get("WIKI_DESK_GEMINI_DOCK_TIMEOUT_MIN", "6.0"))
+        default_factory=lambda: float(_env("AI_DESK_GEMINI_DOCK_TIMEOUT_MIN", "WIKI_DESK_GEMINI_DOCK_TIMEOUT_MIN", "6.0"))
     )
     mineru_service_url: str = field(default_factory=_default_mineru_service_url)
     frontend_dist_dir: Path = field(default_factory=_default_frontend_dist)
     ir_materials_dir: Path = field(default_factory=_default_ir_materials_dir)
     invest_db_dir: Path = field(default_factory=_default_invest_db_dir)
     data_pipeline_dir: Path = field(default_factory=_default_data_pipeline_dir)
+    invest_skills_dir: Path = field(default_factory=_default_invest_skills_dir)
+    portfolio_tracking_path: Path = field(default_factory=_default_portfolio_tracking_path)
+    vic_dig_dir: Path = field(default_factory=_default_vic_dig_dir)
     uv_bin: str = field(default_factory=_default_uv_bin)
     ob_wiki_scripts_dir: Path = field(default_factory=_default_ob_wiki_scripts_dir)
     gemini_dock_archive_dir: Path = field(default_factory=_default_gemini_dock_archive_dir)
     writeback_trigger_hooks: bool = field(
-        default_factory=lambda: os.environ.get("WIKI_DESK_WRITEBACK_TRIGGER_HOOKS", "1").strip() != "0"
+        default_factory=lambda: _env("AI_DESK_WRITEBACK_TRIGGER_HOOKS", "WIKI_DESK_WRITEBACK_TRIGGER_HOOKS", "1").strip() != "0"
     )
     inbox_history_limit: int = field(
-        default_factory=lambda: int(os.environ.get("WIKI_DESK_INBOX_HISTORY_LIMIT", "20"))
+        default_factory=lambda: int(_env("AI_DESK_INBOX_HISTORY_LIMIT", "WIKI_DESK_INBOX_HISTORY_LIMIT", "20"))
     )
     inbox_retention_limit: int = field(
-        default_factory=lambda: int(os.environ.get("WIKI_DESK_INBOX_RETENTION_LIMIT", "50"))
+        default_factory=lambda: int(_env("AI_DESK_INBOX_RETENTION_LIMIT", "WIKI_DESK_INBOX_RETENTION_LIMIT", "50"))
     )
     inbox_max_content_bytes: int = field(
-        default_factory=lambda: int(os.environ.get("WIKI_DESK_INBOX_MAX_BYTES", str(20 * 1024 * 1024)))
+        default_factory=lambda: int(_env("AI_DESK_INBOX_MAX_BYTES", "WIKI_DESK_INBOX_MAX_BYTES", str(20 * 1024 * 1024)))
     )
     cors_origins: list[str] = field(
         default_factory=lambda: [
             item.strip()
-            for item in os.environ.get("WIKI_DESK_CORS_ORIGINS", "").split(",")
+            for item in _env("AI_DESK_CORS_ORIGINS", "WIKI_DESK_CORS_ORIGINS", "").split(",")
             if item.strip()
         ]
     )
@@ -546,12 +652,15 @@ class Settings:
         self.ir_materials_dir = Path(self.ir_materials_dir).expanduser().resolve()
         self.invest_db_dir = Path(self.invest_db_dir).expanduser().resolve()
         self.data_pipeline_dir = Path(self.data_pipeline_dir).expanduser().resolve()
+        self.invest_skills_dir = Path(self.invest_skills_dir).expanduser().resolve()
+        self.portfolio_tracking_path = Path(self.portfolio_tracking_path).expanduser()
+        self.vic_dig_dir = Path(self.vic_dig_dir).expanduser()
         self.ob_wiki_scripts_dir = Path(self.ob_wiki_scripts_dir).expanduser().resolve()
         self.gemini_dock_archive_dir = Path(self.gemini_dock_archive_dir).expanduser().resolve()
         if not (self.t3_project or "").strip():
             env_t3_proj = (
-                os.environ.get("WIKI_DESK_T3_PROJECT")
-                or os.environ.get("WIKI_DESK_PROJECT")
+                _env("AI_DESK_T3_PROJECT", "WIKI_DESK_T3_PROJECT")
+                or _env("AI_DESK_PROJECT", "WIKI_DESK_PROJECT")
                 or ""
             ).strip()
             room = (
@@ -567,12 +676,30 @@ class Settings:
             self.t3_attachments_dir = (self.data_dir / "_t3_attachments").resolve()
         else:
             self.t3_attachments_dir = Path(self.t3_attachments_dir).expanduser().resolve()
+        if self.pi_invest_agent_dir is None:
+            env_pi_dir = _env("AI_DESK_PI_INVEST_AGENT_DIR").strip()
+            self.pi_invest_agent_dir = (
+                Path(env_pi_dir).expanduser().resolve()
+                if env_pi_dir
+                else (self.data_dir / "pi-invest-agent").resolve()
+            )
+        else:
+            self.pi_invest_agent_dir = Path(self.pi_invest_agent_dir).expanduser().resolve()
+        self.pi_invest_agent_dir.mkdir(parents=True, exist_ok=True)
+        self.pi_auth_file = Path(self.pi_auth_file).expanduser()
         self.inbox_docs_dir.mkdir(parents=True, exist_ok=True)
         self.qa_visuals_dir.mkdir(parents=True, exist_ok=True)
+        self.research_runs_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def db_path(self) -> Path:
-        return self.data_dir / "wiki_desk.sqlite"
+        ai_db = self.data_dir / "ai_desk.sqlite"
+        legacy_db = self.data_dir / "wiki_desk.sqlite"
+        if ai_db.exists():
+            return ai_db
+        if legacy_db.exists():
+            return legacy_db
+        return ai_db
 
     @property
     def inbox_docs_dir(self) -> Path:
@@ -581,3 +708,7 @@ class Settings:
     @property
     def qa_visuals_dir(self) -> Path:
         return self.data_dir / "qa_visuals"
+
+    @property
+    def research_runs_dir(self) -> Path:
+        return self.data_dir / "research_runs"

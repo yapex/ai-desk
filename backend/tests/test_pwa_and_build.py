@@ -8,24 +8,24 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.server import create_app
 
 
 def _make_fake_dist(dist_dir: Path, build_id: str = "20261218-abcd") -> None:
     (dist_dir / "assets").mkdir(parents=True, exist_ok=True)
     (dist_dir / "index.html").write_text(
-        f'<!doctype html><html><head><meta name="wiki-desk-build" content="{build_id}" /></head><body>ok</body></html>',
+        f'<!doctype html><html><head><meta name="ai-desk-build" content="{build_id}" /></head><body>ok</body></html>',
         encoding="utf-8",
     )
     (dist_dir / "sw.js").write_text(
-        f"const CACHE_NAME = 'wiki-desk-shell-{build_id}';\n",
+        f"const CACHE_NAME = 'ai-desk-shell-{build_id}';\n",
         encoding="utf-8",
     )
     (dist_dir / "manifest.webmanifest").write_text(
         json.dumps(
             {
-                "name": "wiki-desk · AI 案头",
+                "name": "AI Desk · AI 案头",
                 "short_name": "AI 案头",
                 "start_url": "/",
                 "scope": "/",
@@ -70,7 +70,7 @@ def test_health_reports_frontend_build_id_and_updates_when_dist_rebuilt(tmp_path
     # Simulate rebuilding frontend with a new build id
     idx = dist_dir / "index.html"
     idx.write_text(
-        '<!doctype html><html><head><meta name="wiki-desk-build" content="20261218-efgh99" /></head><body>ok2</body></html>',
+        '<!doctype html><html><head><meta name="ai-desk-build" content="20261218-efgh99" /></head><body>ok2</body></html>',
         encoding="utf-8",
     )
     os.utime(idx, None)

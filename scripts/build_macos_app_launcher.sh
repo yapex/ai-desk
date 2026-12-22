@@ -2,11 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SRC_C="$SCRIPT_DIR/wiki_desk_launcher.c"
-APP_DIR="${WIKI_DESK_APP_DIR:-$HOME/Applications/WikiDeskServer.app}"
-BIN_OUT="$APP_DIR/Contents/MacOS/WikiDeskServer"
+SRC_C="$SCRIPT_DIR/ai_desk_launcher.c"
+APP_DIR="${AI_DESK_APP_DIR:-${WIKI_DESK_APP_DIR:-$HOME/Applications/AIDeskServer.app}}"
+BIN_OUT="$APP_DIR/Contents/MacOS/AIDeskServer"
 PLIST_OUT="$APP_DIR/Contents/Info.plist"
-BUNDLE_ID="com.yapex.wiki-desk.server"
+BUNDLE_ID="com.yapex.ai-desk.server"
 FORCE=0
 
 if [[ "${1:-}" == "--force" ]]; then
@@ -28,7 +28,7 @@ fi
 
 mkdir -p "$APP_DIR/Contents/MacOS"
 
-TMP_BIN="$APP_DIR/Contents/MacOS/.WikiDeskServer.tmp.$$"
+TMP_BIN="$APP_DIR/Contents/MacOS/.AIDeskServer.tmp.$$"
 trap 'rm -f "$TMP_BIN"' EXIT
 
 /usr/bin/clang -std=c99 -O2 -Wall -Wextra -o "$TMP_BIN" "$SRC_C"
@@ -41,19 +41,19 @@ cat > "$PLIST_OUT" <<'EOF'
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>WikiDeskServer</string>
+  <string>AIDeskServer</string>
   <key>CFBundleDisplayName</key>
-  <string>WikiDeskServer</string>
+  <string>AIDeskServer</string>
   <key>CFBundleExecutable</key>
-  <string>WikiDeskServer</string>
+  <string>AIDeskServer</string>
   <key>CFBundleIdentifier</key>
-  <string>com.yapex.wiki-desk.server</string>
+  <string>com.yapex.ai-desk.server</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0</string>
+  <string>2.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSUIElement</key>
   <true/>
 </dict>

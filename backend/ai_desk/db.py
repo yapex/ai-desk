@@ -1,4 +1,4 @@
-"""SQLite WAL persistence layer for wiki-desk (wikis, settings, Q&A threads, inbox, Phase 2/3 tables)."""
+"""SQLite WAL persistence layer for AI Desk (wikis, settings, Q&A threads, inbox, Phase 2/3 tables)."""
 
 from __future__ import annotations
 

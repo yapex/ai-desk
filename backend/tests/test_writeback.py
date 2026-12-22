@@ -10,8 +10,8 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.server import create_app
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -27,7 +27,7 @@ def _git(repo: Path, *args: str) -> str:
 def _init_git_repo(repo: Path) -> None:
     _git(repo, "init")
     _git(repo, "config", "user.name", "Wiki Desk Test")
-    _git(repo, "config", "user.email", "test@wiki-desk.local")
+    _git(repo, "config", "user.email", "test@ai-desk.local")
 
 
 def _build_ob_repo(root: Path) -> Path:
@@ -96,7 +96,7 @@ def _mock_writeback_transport() -> httpx.MockTransport:
                     "company": "测试公司",
                     "target_name": "测试公司",
                     "tags": ["company"],
-                    "sources": ["会话:wiki-desk"],
+                    "sources": ["会话:ai-desk"],
                     "summary": "更新测试公司最新跟踪要点",
                     "markdown": "新增一线核查：参考 [[护城河]] 与 [[自由现金流]]，竞争格局维持稳定。",
                 }
@@ -109,7 +109,7 @@ def _mock_writeback_transport() -> httpx.MockTransport:
                     "company": "",
                     "target_name": "测试专题",
                     "tags": ["methodology"],
-                    "sources": ["会话:wiki-desk"],
+                    "sources": ["会话:ai-desk"],
                     "summary": "沉淀新的专题研究笔记",
                     "markdown": "# 测试专题\n\n围绕 [[测试公司]] 与 [[护城河]] 展开的新专题分析。",
                 }
@@ -122,7 +122,7 @@ def _mock_writeback_transport() -> httpx.MockTransport:
                     "company": "",
                     "target_name": "对话沉淀快照",
                     "tags": ["methodology"],
-                    "sources": ["会话:wiki-desk"],
+                    "sources": ["会话:ai-desk"],
                     "summary": "收件到 raw/ideas/对话产出",
                     "markdown": "# 对话沉淀快照\n\n引用 [[测试公司]] 与 [[护城河]] 的初步对话笔记。",
                 }
@@ -224,7 +224,7 @@ def test_yapex_ob_adapter_writeback_lint_diff_and_git_revert(tmp_path: Path, mon
             "page_type": "entity",
             "target_name": "测试公司",
             "tags": ["company"],
-            "sources": ["会话:wiki-desk"],
+            "sources": ["会话:ai-desk"],
             "markdown": "新增一线核查：参考 [[护城河]] 与 [[自由现金流]]。",
         },
     )
@@ -246,7 +246,7 @@ def test_yapex_ob_adapter_writeback_lint_diff_and_git_revert(tmp_path: Path, mon
             "page_type": "research",
             "target_name": "测试专题",
             "tags": ["methodology"],
-            "sources": ["会话:wiki-desk"],
+            "sources": ["会话:ai-desk"],
             "summary": "专题一句话摘要",
             "markdown": "# 测试专题\n\n围绕 [[测试公司]] 与 [[护城河]] 的新专题分析。",
         },
@@ -299,7 +299,7 @@ def test_warren_buffett_adapter_writeback_and_revert(tmp_path: Path, monkeypatch
             "page_type": "research",
             "target_name": "保险浮存金专题",
             "tags": ["valuation"],
-            "sources": ["会话:wiki-desk"],
+            "sources": ["会话:ai-desk"],
             "markdown": "# 保险浮存金专题\n\n关联 [[安全边际]] 与 [[index]] 的分析。",
         },
     )
@@ -352,7 +352,7 @@ def test_writeback_stages_only_touched_files_preserving_unrelated_dirty(tmp_path
             "category": "对话产出",
             "target_name": "隔离提交验证",
             "tags": ["methodology"],
-            "sources": ["会话:wiki-desk"],
+            "sources": ["会话:ai-desk"],
             "markdown": "# 隔离提交验证\n\n仅提交本次落盘文件，引用 [[测试公司]] 与 [[自由现金流]]。",
         },
     )
@@ -394,7 +394,7 @@ def test_writeback_revert_conflict_aborts_cleanly(tmp_path: Path, monkeypatch) -
             "page_type": "entity",
             "target_name": "测试公司",
             "tags": ["company"],
-            "sources": ["会话:wiki-desk"],
+            "sources": ["会话:ai-desk"],
             "markdown": "第一版写入内容：锚定 [[护城河]] 与 [[自由现金流]]。",
         },
     )

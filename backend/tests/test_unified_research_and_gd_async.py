@@ -10,10 +10,10 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.db import DeskStore
-from wiki_desk.migrations import apply_schema_migrations
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.db import DeskStore
+from ai_desk.migrations import apply_schema_migrations
+from ai_desk.server import create_app
 
 
 def _parse_sse(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
@@ -438,7 +438,7 @@ def test_writeback_draft_compiles_whole_research_thread(tmp_path: Path, monkeypa
                     "company": "Apple",
                     "target_name": "巴菲特苹果操作复现",
                     "tags": ["apple", "13f"],
-                    "sources": ["会话:wiki-desk", "SEC 13F"],
+                    "sources": ["会话:ai-desk", "SEC 13F"],
                     "summary": "复现 2016–2025 买卖背景",
                     "markdown": "## 时间轴\n关联 [[消费品护城河]]。\n",
                 },
@@ -533,7 +533,7 @@ def test_quick_save_whole_thread_synthesizes_and_commits_to_wiki(tmp_path: Path,
                     "company": "苹果",
                     "target_name": "苹果2016建仓复盘",
                     "tags": ["apple", "research"],
-                    "sources": ["会话:wiki-desk", "usAAPL/AAPL_Apple_2016_an.txt"],
+                    "sources": ["会话:ai-desk", "usAAPL/AAPL_Apple_2016_an.txt"],
                     "summary": "汇总三轮问答与 FY2016 一手数据",
                     "markdown": "## 核心结论\n- FY2016 营收 215,639 百万 USD，已核实。\n- 关联 [[消费品护城河]]。\n",
                 },

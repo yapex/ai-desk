@@ -1,4 +1,5 @@
-const RELOADED_BUILD_KEY = 'wiki_desk_reloaded_build'
+const RELOADED_BUILD_KEY = 'ai_desk_reloaded_build'
+const LEGACY_RELOADED_BUILD_KEY = 'wiki_desk_reloaded_build'
 const MIN_CHECK_INTERVAL_MS = 8000
 const POLL_INTERVAL_MS = 180000
 
@@ -106,7 +107,9 @@ export async function checkForAppUpdate(
   ) {
     let alreadyReloadedForBuild = false
     try {
-      alreadyReloadedForBuild = window.sessionStorage.getItem(RELOADED_BUILD_KEY) === remoteBuild
+      alreadyReloadedForBuild =
+        window.sessionStorage.getItem(RELOADED_BUILD_KEY) === remoteBuild ||
+        window.sessionStorage.getItem(LEGACY_RELOADED_BUILD_KEY) === remoteBuild
     } catch {
       alreadyReloadedForBuild = false
     }

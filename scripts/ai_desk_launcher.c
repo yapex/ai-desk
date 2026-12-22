@@ -21,14 +21,17 @@ static void forward_signal(int sig) {
 }
 
 int main(int argc, char *argv[]) {
-    const char *target = getenv("WIKI_DESK_BIN");
+    const char *target = getenv("AI_DESK_BIN");
     if (!target || !target[0]) {
-        target = "/Users/yapex/workspace/wiki-desk/.venv/bin/wiki-desk";
+        target = getenv("WIKI_DESK_BIN");
+    }
+    if (!target || !target[0]) {
+        target = "/Users/yapex/workspace/ai-desk/.venv/bin/ai-desk";
     }
 
     char **spawn_argv = calloc((size_t)argc + 1, sizeof(char *));
     if (!spawn_argv) {
-        perror("WikiDeskServer: calloc");
+        perror("AIDeskServer: calloc");
         return 1;
     }
     spawn_argv[0] = (char *)target;
@@ -56,7 +59,7 @@ int main(int argc, char *argv[]) {
     int attr_rc = posix_spawnattr_init(&attr);
     if (attr_rc != 0) {
         sigprocmask(SIG_SETMASK, &old_set, NULL);
-        fprintf(stderr, "WikiDeskServer: posix_spawnattr_init failed: %s\n", strerror(attr_rc));
+        fprintf(stderr, "AIDeskServer: posix_spawnattr_init failed: %s\n", strerror(attr_rc));
         free(spawn_argv);
         return 1;
     }
@@ -69,7 +72,7 @@ int main(int argc, char *argv[]) {
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         sigprocmask(SIG_SETMASK, &old_set, NULL);
-        fprintf(stderr, "WikiDeskServer: posix_spawn(%s) failed: %s\n", target, strerror(rc));
+        fprintf(stderr, "AIDeskServer: posix_spawn(%s) failed: %s\n", target, strerror(rc));
         free(spawn_argv);
         return 127;
     }
@@ -86,7 +89,7 @@ int main(int argc, char *argv[]) {
     free(spawn_argv);
 
     if (waited == -1) {
-        fprintf(stderr, "WikiDeskServer: waitpid failed: %s\n", strerror(wait_err));
+        fprintf(stderr, "AIDeskServer: waitpid failed: %s\n", strerror(wait_err));
         return 1;
     }
     if (WIFEXITED(status)) {

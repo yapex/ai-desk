@@ -6,7 +6,7 @@ import {
   buildVisualIframeUrl,
   buildVisualThemePayload,
   clampVisualFrameHeight,
-  type WikiDeskTheme,
+  type AiDeskTheme,
 } from '../utils/qaVisuals'
 
 interface QaVisualCardProps {
@@ -14,7 +14,7 @@ interface QaVisualCardProps {
   isMobileSheet?: boolean
 }
 
-function readCurrentTheme(): WikiDeskTheme {
+function readCurrentTheme(): AiDeskTheme {
   if (typeof document === 'undefined') return 'warm'
   const raw = document.documentElement.getAttribute('data-theme')
   if (raw === 'dark' || raw === 'clean' || raw === 'warm') return raw
@@ -22,7 +22,7 @@ function readCurrentTheme(): WikiDeskTheme {
 }
 
 export function QaVisualCard({ visual, isMobileSheet = false }: QaVisualCardProps) {
-  const [theme, setTheme] = useState<WikiDeskTheme>(() => readCurrentTheme())
+  const [theme, setTheme] = useState<AiDeskTheme>(() => readCurrentTheme())
   const [frameHeight, setFrameHeight] = useState<number>(() =>
     clampVisualFrameHeight(visual.height, VISUAL_DEFAULT_HEIGHT)
   )
@@ -33,7 +33,7 @@ export function QaVisualCard({ visual, isMobileSheet = false }: QaVisualCardProp
   const initialSrc = useMemo(() => buildVisualIframeUrl(visual.url, readCurrentTheme()), [visual.url])
   const externalHref = useMemo(() => buildVisualIframeUrl(visual.url, theme), [visual.url, theme])
 
-  const sendThemeToFrame = useCallback((win: Window | null | undefined, nextTheme: WikiDeskTheme) => {
+  const sendThemeToFrame = useCallback((win: Window | null | undefined, nextTheme: AiDeskTheme) => {
     if (!win) return
     const payload = buildVisualThemePayload(nextTheme)
     win.postMessage(
@@ -49,7 +49,7 @@ export function QaVisualCard({ visual, isMobileSheet = false }: QaVisualCardProp
     )
   }, [])
 
-  // Observe wiki-desk data-theme changes without reloading the iframe.
+  // Observe AI Desk data-theme changes without reloading the iframe.
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return
     const observer = new MutationObserver(() => {

@@ -11,8 +11,8 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.server import create_app
 
 
 def _make_client(tmp_path: Path, monkeypatch, *, retention: int = 50) -> TestClient:
@@ -133,7 +133,7 @@ def _build_temp_git_wiki(root: Path) -> Path:
     for args in (
         ["git", "-C", str(root), "init"],
         ["git", "-C", str(root), "config", "user.name", "Wiki Desk Test"],
-        ["git", "-C", str(root), "config", "user.email", "test@wiki-desk.local"],
+        ["git", "-C", str(root), "config", "user.email", "test@ai-desk.local"],
         ["git", "-C", str(root), "add", "."],
         ["git", "-C", str(root), "commit", "-m", "init inbox ingest test repo"],
     ):

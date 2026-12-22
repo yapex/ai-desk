@@ -11,9 +11,9 @@ import httpx
 import pymupdf
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.filings import locate_quote_rects
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.filings import locate_quote_rects
+from ai_desk.server import create_app
 
 
 def _create_synthetic_pdf(pdf_path: Path) -> None:

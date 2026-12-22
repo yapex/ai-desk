@@ -1,4 +1,4 @@
-"""Versioned, idempotent SQLite schema migrations for wiki-desk."""
+"""Versioned, idempotent SQLite schema migrations for AI Desk."""
 
 from __future__ import annotations
 

@@ -653,7 +653,7 @@ def build_workup_plan_sync(
                 + "\n".join(verdict_lines)
                 + "\n\n## ② 产出物导航\n\n"
                 + "\n".join(nav_lines)
-                + f"\n\n## ③ 更新日志\n\n- {today_iso}：从 wiki-desk 收件箱导入三环投研整包（`{workup['run_id']}`）首次建档。\n"
+                + f"\n\n## ③ 更新日志\n\n- {today_iso}：从 AI Desk 收件箱导入三环投研整包（`{workup['run_id']}`）首次建档。\n"
             )
         verdict_lines = [f"- **{lbl}**：{vd}" for lbl, _, vd in selected_report_links]
         nav_parts = [f"[[{rp[:-3]}|{lbl}]]" for lbl, rp, _ in selected_report_links]

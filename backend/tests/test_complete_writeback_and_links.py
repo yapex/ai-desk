@@ -9,11 +9,11 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.db import DeskStore
-from wiki_desk.server import create_app
-from wiki_desk.wiki_index import WikiIndexManager, preprocess_markdown_for_client
-from wiki_desk.writeback import compile_thread_for_writeback
+from ai_desk.config import Settings
+from ai_desk.db import DeskStore
+from ai_desk.server import create_app
+from ai_desk.wiki_index import WikiIndexManager, preprocess_markdown_for_client
+from ai_desk.writeback import compile_thread_for_writeback
 
 
 def _init_git_repo(root: Path) -> None:
@@ -185,7 +185,7 @@ def test_complete_quick_save_persists_note_transcript_chart_external_links_and_i
                     "company": "苹果",
                     "target_name": "巴菲特买卖苹果复盘",
                     "tags": ["apple", "buffett"],
-                    "sources": ["会话:wiki-desk"],
+                    "sources": ["会话:ai-desk"],
                     "summary": "2016Q1–2026Q3 建减仓与盈利对照",
                     "markdown": "## 核心结论\n- 2016Q1 建仓，核心看重 [[转换成本]] 与 [[既有研究]]。\n",
                 },
@@ -335,7 +335,7 @@ def test_yapex_ob_quick_save_routes_html_charts_via_wiki_py_asset_cli(
         encoding="utf-8",
     )
     (ob_root / "entities" / "苹果.md").write_text(
-        "---\ntitle: 苹果\ncreated: 2026-12-01\nupdated: 2026-12-01\ntype: entity\ntags: [apple]\nsources: [会话:wiki-desk]\n---\n\n# 苹果\n消费生态。\n",
+        "---\ntitle: 苹果\ncreated: 2026-12-01\nupdated: 2026-12-01\ntype: entity\ntags: [apple]\nsources: [会话:ai-desk]\n---\n\n# 苹果\n消费生态。\n",
         encoding="utf-8",
     )
     (ir_root / "usAAPL" / "AAPL_2022.txt").write_text("10-K\n", encoding="utf-8")
@@ -396,7 +396,7 @@ def test_yapex_ob_quick_save_routes_html_charts_via_wiki_py_asset_cli(
                     "company": "苹果",
                     "target_name": "苹果估值复盘",
                     "tags": ["apple"],
-                    "sources": ["会话:wiki-desk"],
+                    "sources": ["会话:ai-desk"],
                     "summary": "苹果回购效率与估值对照",
                     "markdown": "## 结论\n- 关联 [[苹果]]，消费生态稳固。\n",
                 },

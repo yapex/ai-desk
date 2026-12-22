@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.server import create_app
 
 YAPEX_OB = Path.home() / "workspace" / "yapex_ob"
 BUFFETT_WIKI = Path.home() / "workspace" / "warren_buffett_wiki"

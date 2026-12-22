@@ -23,7 +23,7 @@ test('clampVisualFrameHeight clamps bounds and falls back on invalid inputs', ()
   assert.equal(clampVisualFrameHeight('bad', 380), 380)
 })
 
-test('buildVisualThemePayload maps warm, clean, and dark wiki-desk themes to T3 vars', () => {
+test('buildVisualThemePayload maps warm, clean, and dark AI Desk themes to T3 vars', () => {
   const warm = buildVisualThemePayload('warm')
   assert.equal(warm.appearance, 'light')
   assert.equal(warm.variables['--background'], '#FAF7F2')

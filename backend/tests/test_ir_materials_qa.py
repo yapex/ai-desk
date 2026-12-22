@@ -9,8 +9,8 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.server import create_app
 
 
 def _seed_env(tmp_path: Path, monkeypatch) -> tuple[Path, Path, Path, Path]:

@@ -16,17 +16,17 @@ function createBuildId(): string {
 
 const APP_BUILD_ID = createBuildId()
 
-function wikiDeskBuildStamp(buildId: string): Plugin {
+function aiDeskBuildStamp(buildId: string): Plugin {
   let resolvedRoot = process.cwd()
   let resolvedOutDir = 'dist'
   return {
-    name: 'wiki-desk-build-stamp',
+    name: 'ai-desk-build-stamp',
     configResolved(config) {
       resolvedRoot = config.root || process.cwd()
       resolvedOutDir = config.build.outDir || 'dist'
     },
     transformIndexHtml(html) {
-      const metaTag = `    <meta name="wiki-desk-build" content="${buildId}" />\n`
+      const metaTag = `    <meta name="ai-desk-build" content="${buildId}" />\n`
       if (html.includes('</head>')) {
         return html.replace('</head>', `${metaTag}  </head>`)
       }
@@ -38,7 +38,7 @@ function wikiDeskBuildStamp(buildId: string): Plugin {
         const orig = fs.readFileSync(swPath, 'utf-8')
         const stamped = orig.replace(
           /const CACHE_NAME\s*=\s*['"][^'"]+['"];/,
-          `const CACHE_NAME = 'wiki-desk-shell-${buildId}';`
+          `const CACHE_NAME = 'ai-desk-shell-${buildId}';`
         )
         fs.writeFileSync(swPath, stamped, 'utf-8')
       }
@@ -77,7 +77,7 @@ function wikiDeskBuildStamp(buildId: string): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), wikiDeskBuildStamp(APP_BUILD_ID)],
+  plugins: [react(), tailwindcss(), aiDeskBuildStamp(APP_BUILD_ID)],
   define: {
     __APP_BUILD_ID__: JSON.stringify(APP_BUILD_ID),
   },

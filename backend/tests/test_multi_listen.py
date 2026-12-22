@@ -11,8 +11,8 @@ import httpx
 import pytest
 import uvicorn
 
-from wiki_desk.config import Settings
-from wiki_desk.server import bind_listen_sockets, create_app, parse_listen_endpoints
+from ai_desk.config import Settings
+from ai_desk.server import bind_listen_sockets, create_app, parse_listen_endpoints
 
 
 def test_parse_listen_endpoints_default_and_extra() -> None:
@@ -69,7 +69,7 @@ def test_bind_listen_sockets_dual_ephemeral_and_cleanup_on_conflict(
         created.append(s)
         return s
 
-    monkeypatch.setattr("wiki_desk.server.socket.socket", tracking_socket)
+    monkeypatch.setattr("ai_desk.server.socket.socket", tracking_socket)
     try:
         with pytest.raises(OSError):
             bind_listen_sockets([("127.0.0.1", 0), ("127.0.0.1", occupied_port)])
@@ -130,7 +130,7 @@ def test_uvicorn_multi_socket_serves_health_on_both_listeners(
 
 def test_launchd_plist_and_install_script_configure_lan_listener() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    plist_path = repo_root / "scripts" / "com.yapex.wiki-desk.plist"
+    plist_path = repo_root / "scripts" / "com.yapex.ai-desk.plist"
     data = plistlib.loads(plist_path.read_bytes())
     prog_args = data["ProgramArguments"]
     expected_tail = ["--host", "127.0.0.1", "--port", "8785", "--extra-listen", "0.0.0.0:8786"]

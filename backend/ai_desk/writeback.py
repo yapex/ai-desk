@@ -105,7 +105,7 @@ def _clean_sources(sources: Any, fallback_page_path: str = "") -> list[str]:
         if fp not in out and not fp.startswith(".."):
             out.append(fp)
     if not out:
-        out.append("会话:wiki-desk")
+        out.append("会话:ai-desk")
     return out
 
 
@@ -901,7 +901,7 @@ def _register_buffett_index_entry_sync(
         return False
 
     clean_sum = re.sub(r"[\r\n|]+", " ", (summary or f"{title}（问答完整沉淀）")).strip()[:100]
-    src_brief = re.sub(r"[\r\n|]+", " ", "、".join(sources[:3]) or "wiki-desk 问答").strip()[:80]
+    src_brief = re.sub(r"[\r\n|]+", " ", "、".join(sources[:3]) or "AI Desk 问答").strip()[:80]
     row = f"| [{title}](./{note_rel}) | {clean_sum} | {src_brief} |"
     lines.insert(last_table_row + 1, row)
     trailing = "\n" if txt.endswith("\n") else ""
@@ -1172,7 +1172,7 @@ async def generate_writeback_draft(
         "1. 只能输出一个 JSON 对象，不要附加解释文字。\n"
         "2. JSON 字段：title (str), intent ('raw'|'update_live'|'new_topic'), page_type ('idea'|'report'|'entity'|'research'|'concept'|'industry'|'people'|'topic'), "
         "category (str, raw/ideas 用 '对话产出'|'随机概念'|'随机漫步'|'精读'|'播客'|'未分类'), company (str), target_name (str, 活页官方简称/专题名), "
-        "tags (list[str]), sources (list[str], 遵循白名单如 '会话:wiki-desk' 或库内相对路径，禁止含英文逗号), summary (str, 一句话摘要), markdown (str, 正文不要写 YAML frontmatter)。\n"
+        "tags (list[str]), sources (list[str], 遵循白名单如 '会话:ai-desk' 或库内相对路径，禁止含英文逗号), summary (str, 一句话摘要), markdown (str, 正文不要写 YAML frontmatter)。\n"
         "3. 正文中引用的 [[wikilink]] 尽量匹配下方已有页面列表；活页类建议至少包含 2 个有效出链，且不编造未给出的财务数字。\n"
         "4. 若 intent='update_live'，markdown 只写本次追加的更新要点正文（不要重复原页旧内容和 YAML 头）。"
     )
@@ -1578,7 +1578,7 @@ def _apply_buffett_write_sync(
         f"\n## {today_iso}\n"
         f"**操作**: {op_kind}\n"
         f"### 完成的工作: 写入 `{touched[0]}`（{title}）\n"
-        f"### 来源: wiki-desk 问答沉淀（{', '.join(sources)}）\n"
+        f"### 来源: AI Desk 问答沉淀（{', '.join(sources)}）\n"
     )
     with open(log_file, "a", encoding="utf-8") as fh:
         fh.write(log_entry)
@@ -1973,7 +1973,7 @@ async def apply_writeback(
             diff_summary = ""
             if is_git and touched:
                 commit_msg = (
-                    f"wiki-desk: {eff_intent} {clean_title}\n\n"
+                    f"ai-desk: {eff_intent} {clean_title}\n\n"
                     f"Wiki-Desk-Run-Id: {run['id']}\n"
                     f"Wiki-Desk-Thread-Id: {thread_id or 'none'}\n"
                     f"Wiki-Desk-Intent: {eff_intent}\n"

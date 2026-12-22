@@ -223,7 +223,7 @@ class FilingAnnotationManager:
         cat_enum = "|".join(enabled_cats)
 
         system_instruction = (
-            "你是投研原始财报 AI 划线助手（wiki-desk Phase 3）。\n"
+            "你是投研原始财报 AI 划线助手（AI Desk Phase 3）。\n"
             f"任务：逐句比对当前财报页原文与知识库（Wiki）既有判断，挑出最具实质价值的 0–{max_anns} 条关键披露，返回严格 JSON。\n"
             f"类别定义：\n{cat_desc}\n"
             "输出要求：\n"

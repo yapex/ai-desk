@@ -744,7 +744,7 @@ async def complete_llm_prompt(
     *,
     system_instruction: str,
     prompt: str,
-    title: str = "wiki-desk",
+    title: str = "AI Desk",
     model_override: str | None = None,
     temperature: float = 0.2,
     max_tokens: int = 4096,

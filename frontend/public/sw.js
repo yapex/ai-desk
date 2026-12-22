@@ -1,5 +1,5 @@
 // Network-first navigation + immutable asset cache + remote cache-purge support for macOS/iPadOS PWA
-const CACHE_NAME = 'wiki-desk-shell-dev';
+const CACHE_NAME = 'ai-desk-shell-dev';
 
 self.addEventListener('install', () => {
   // Activate immediately; do NOT pre-cache '/' on install so standalone PWAs never freeze on stale HTML.

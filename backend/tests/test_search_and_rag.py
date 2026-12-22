@@ -8,10 +8,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.rag_context import build_wiki_qa_context
-from wiki_desk.search import parse_zg_output
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.rag_context import build_wiki_qa_context
+from ai_desk.search import parse_zg_output
+from ai_desk.server import create_app
 
 
 def _seed_search_wiki(root: Path) -> Path:

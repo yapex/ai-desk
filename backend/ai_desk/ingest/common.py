@@ -85,7 +85,7 @@ def format_entity_sources(
     company_dir: str,
     doc_id: str,
 ) -> list[str]:
-    sources = [f"raw/reports/{company}/", f"会话:wiki-desk/inbox/{doc_id}"]
+    sources = [f"raw/reports/{company}/", f"会话:ai-desk/inbox/{doc_id}"]
     default_ir = (Path.home() / "workspace" / "ir-materials").resolve()
     if company_dir and settings.ir_materials_dir == default_ir and (default_ir / company_dir).is_dir():
         sources.append(f"~/workspace/ir-materials/{company_dir}/")
@@ -167,7 +167,7 @@ def read_html_doc_if_html(inbox: InboxStore, doc: dict[str, Any]) -> str:
 
 
 def inbox_source_ref(doc_id: str) -> str:
-    return f"会话:wiki-desk/inbox/{doc_id}"
+    return f"会话:ai-desk/inbox/{doc_id}"
 
 
 async def write_item_via_adapter(

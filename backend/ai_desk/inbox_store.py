@@ -88,7 +88,7 @@ def _safe_asset_relpath(raw_rel: str, *, strip_assets_prefix: bool = False) -> P
 
 
 class InboxStore:
-    """Stores submitted HTML/Markdown report snapshots in wiki_desk.sqlite and inbox_docs/."""
+    """Stores submitted HTML/Markdown report snapshots in ai_desk.sqlite and inbox_docs/."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings

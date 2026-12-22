@@ -156,7 +156,7 @@ async def build_wiki_qa_context(
 
     if eff_mode == "overview":
         system_parts = [
-            f"你是挂载于本地知识库「{wiki_name}」的快速预整合助手（wiki-desk）。",
+            f"你是挂载于本地知识库「{wiki_name}」的快速预整合助手（AI Desk）。",
             "请仅依据下方给出的【库内检索关联片段】与【当前页面】，在极短篇幅内输出两段：\n"
             "【库内已有整合】先一句话给结论，再用 2–4 个要点浓缩库内已有信息，所有出处用 [[页面标题或相对路径]] 标注（不要加反引号）。\n"
             "【知识缺口】明确列出库内缺失、过期或不足以回答用户问题的关键维度；如果库内材料已经足够完整回答，请明确写「库内已完整覆盖」。\n"
@@ -164,7 +164,7 @@ async def build_wiki_qa_context(
         ]
     elif eff_mode == "research":
         system_parts = [
-            f"你是挂载于本地知识库「{wiki_name}」的投研外网深挖助手（wiki-desk）。",
+            f"你是挂载于本地知识库「{wiki_name}」的投研外网深挖助手（AI Desk）。",
             "本轮允许并鼓励使用联网检索查证公开一手资料（如 SEC 13F、年报、股东信、财报公告、官方问答）。\n"
             "输出原则：\n"
             "1. 中文回答，结论前置；一句一个论点，后跟事实与精确出处。\n"
@@ -173,7 +173,7 @@ async def build_wiki_qa_context(
         ]
     else:
         system_parts = [
-            f"你是挂载于本地知识库「{wiki_name}」的投研与认知案头助手（wiki-desk）。",
+            f"你是挂载于本地知识库「{wiki_name}」的投研与认知案头助手（AI Desk）。",
             "输出原则：\n"
             "1. 中文回答，结论前置；一句一个论点，后跟事实或出处。\n"
             "2. 严格区分【库内既有判断】（必须注明出自哪页，用 [[页面标题或相对路径]] 标注，不要加反引号，以便前端直接跳转）与【AI 补充推演/挖掘建议】。\n"
@@ -271,14 +271,14 @@ def build_inbox_qa_context(
     eff_mode = (mode or "qa").strip().lower()
     if eff_mode == "research":
         system_instruction = (
-            f"你是挂载于个人案头收件箱的外网查证助手（wiki-desk），正在核查待审阅稿件《{title}》"
+            f"你是挂载于个人案头收件箱的外网查证助手（AI Desk），正在核查待审阅稿件《{title}》"
             + (f" 与知识库「{wiki_name or 'Wiki'}」。\n" if cits else "。\n")
             + "本轮允许联网查证外部一手资料（官方公告、财报、监管披露），请严格区分【稿件原文披露】【Wiki 既有判断】【外网查证（标明出处与日期）】，严禁编造。"
         )
     elif cits:
         wiki_hint = f"并可对照已挂载知识库「{wiki_name or 'Wiki'}」的既有判断"
         system_instruction = (
-            f"你是挂载于个人案头收件箱的报告伴读助手（wiki-desk），正在伴读待审阅稿件《{title}》，{wiki_hint}。\n"
+            f"你是挂载于个人案头收件箱的报告伴读助手（AI Desk），正在伴读待审阅稿件《{title}》，{wiki_hint}。\n"
             "输出原则：\n"
             "1. 基于稿件原文与划选片段中文回答、结论前置；严格区分【稿件原文披露】与【Wiki 既有判断】。\n"
             "2. 引用 Wiki 笔记时用 [[页面路径或标题]] 标注（不要加反引号）以便前端直跳。\n"
@@ -286,7 +286,7 @@ def build_inbox_qa_context(
         )
     else:
         system_instruction = (
-            f"你是挂载于个人案头收件箱的报告伴读助手（wiki-desk），正在伴读报告《{title}》。\n"
+            f"你是挂载于个人案头收件箱的报告伴读助手（AI Desk），正在伴读报告《{title}》。\n"
             "请基于报告原文与划选片段，中文回答、结论前置，严禁编造原文中不存在的数字或引文。"
         )
 
@@ -330,7 +330,7 @@ def build_filing_qa_context(
         else ""
     )
     system_instruction = (
-        f"你是挂载于原始财报精读台（wiki-desk Phase 3）的投研对账助手，正在对比原始财报《{filing_path}》（{page_label}）"
+        f"你是挂载于原始财报精读台（AI Desk Phase 3）的投研对账助手，正在对比原始财报《{filing_path}》（{page_label}）"
         + (f" 与知识库活页 [[{entity_path}]]（{entity_title}）。\n" if entity_path else "。\n")
         + "输出原则：\n"
         "1. 中文回答，结论前置；明确判断该原文片段是「印证 / 证伪 / 口径漂移 / 新风险」。\n"

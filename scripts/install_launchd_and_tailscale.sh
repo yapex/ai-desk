@@ -3,20 +3,27 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PLIST_SRC="$SCRIPT_DIR/com.yapex.wiki-desk.plist"
-PLIST_DST="$HOME/Library/LaunchAgents/com.yapex.wiki-desk.plist"
+PLIST_SRC="$SCRIPT_DIR/com.yapex.ai-desk.plist"
+PLIST_DST="$HOME/Library/LaunchAgents/com.yapex.ai-desk.plist"
 DOMAIN="gui/$(id -u)"
-LABEL="com.yapex.wiki-desk"
+LABEL="com.yapex.ai-desk"
+LEGACY_LABEL="com.yapex.wiki-desk"
 
 "$SCRIPT_DIR/build_macos_app_launcher.sh"
 
 (cd "$ROOT_DIR/frontend" && /opt/homebrew/bin/pnpm build)
 
+if [[ -d "$HOME/.local/state/wiki-desk" && ! -d "$HOME/.local/state/ai-desk" ]]; then
+  echo "HINT: Legacy state dir detected at ~/.local/state/wiki-desk."
+  echo "      Run: $SCRIPT_DIR/migrate_wiki_desk_to_ai_desk.sh --apply"
+fi
+
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 cp "$PLIST_SRC" "$PLIST_DST"
 plutil -lint "$PLIST_DST"
 
-# Always use bootout + bootstrap rather than `launchctl kickstart -k` so WikiDeskServer forwards SIGTERM cleanly.
+# Always use bootout + bootstrap rather than `launchctl kickstart -k` so AIDeskServer forwards SIGTERM cleanly.
+launchctl bootout "$DOMAIN/$LEGACY_LABEL" 2>/dev/null || true
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 for _ in 1 2 3 4 5 6 7 8; do
   if ! lsof -nP -iTCP:8785,8786 -sTCP:LISTEN >/dev/null 2>&1; then

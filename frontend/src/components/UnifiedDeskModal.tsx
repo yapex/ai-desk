@@ -478,7 +478,7 @@ export function UnifiedDeskModal({
                 'Notification' in window &&
                 Notification.permission === 'granted'
               ) {
-                const n = new Notification('wiki-desk 研究已完成', {
+                const n = new Notification('AI Desk 研究已完成', {
                   body: labelTitle,
                 })
                 n.onclick = () => {
@@ -591,7 +591,7 @@ export function UnifiedDeskModal({
         'Notification' in window &&
         Notification.permission === 'granted'
       ) {
-        const n = new Notification('wiki-desk 研究已完成', { body: title })
+        const n = new Notification('AI Desk 研究已完成', { body: title })
         n.onclick = () => {
           window.focus()
           onSelectThread(tid)

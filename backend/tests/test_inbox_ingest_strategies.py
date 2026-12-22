@@ -9,8 +9,8 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.server import create_app
 
 SCRIPTS_DIR = Path("/Users/yapex/workspace/yapex-skills/ob-wiki/scripts")
 
@@ -28,7 +28,7 @@ def _git(repo: Path, *args: str) -> str:
 def _init_git_repo(repo: Path) -> None:
     _git(repo, "init")
     _git(repo, "config", "user.name", "Wiki Desk Test")
-    _git(repo, "config", "user.email", "test@wiki-desk.local")
+    _git(repo, "config", "user.email", "test@ai-desk.local")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "init ob test repo")
 
@@ -541,7 +541,7 @@ def test_single_doc_auto_plan_and_execute_zero_form(tmp_path: Path, monkeypatch)
     assert executed["doc"]["review_status"] == "ingested"
     assert executed["run"]["lint_report"]["regressed"] is False
     written = (ob_repo / "raw" / "ideas" / "精读" / "护城河复盘随笔.md").read_text(encoding="utf-8")
-    assert f"会话:wiki-desk/inbox/{doc_id}" in written
+    assert f"会话:ai-desk/inbox/{doc_id}" in written
     assert _git(ob_repo, "status", "--porcelain") == ""
 
     # Single doc with QA notes + overrides (advanced collapsed drawer flow)
@@ -553,7 +553,7 @@ def test_single_doc_auto_plan_and_execute_zero_form(tmp_path: Path, monkeypatch)
             "content": "# 现金流笔记草稿\n\n探讨 [[自由现金流]] 的真实性。",
         },
     ).json()
-    from wiki_desk.db import DeskStore
+    from ai_desk.db import DeskStore
     tmp_store = DeskStore(Settings(data_dir=tmp_path / "state"))
     th = tmp_store.create_qa_thread(scope_type="inbox", scope_id=qa_doc["doc_id"], page_path="", title="Q1")
     tmp_store.append_qa_message(thread_id=th["id"], role="user", content="为什么重视自由现金流？")

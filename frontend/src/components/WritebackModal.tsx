@@ -135,8 +135,8 @@ export function WritebackModal({
   const [tagsInput, setTagsInput] = useState('methodology')
   const [sourcesInput, setSourcesInput] = useState(() =>
     currentPagePath && !currentPagePath.startsWith('..')
-      ? `会话:wiki-desk, ${currentPagePath}`
-      : '会话:wiki-desk'
+      ? `会话:ai-desk, ${currentPagePath}`
+      : '会话:ai-desk'
   )
   const [summary, setSummary] = useState('')
   const [markdown, setMarkdown] = useState(sourceContent || '')
@@ -213,8 +213,8 @@ export function WritebackModal({
       setTitle(isWholeThread ? '' : firstLine.slice(0, 36))
       setSourcesInput(
         currentPagePath && !currentPagePath.startsWith('..')
-          ? `会话:wiki-desk, ${currentPagePath}`
-          : '会话:wiki-desk'
+          ? `会话:ai-desk, ${currentPagePath}`
+          : '会话:ai-desk'
       )
       setIncludeQaNotes(false)
       setMarkdown(isWholeThread && threadId ? '' : sourceContent || '')

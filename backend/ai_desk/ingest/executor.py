@@ -186,7 +186,7 @@ async def _execute_workup_strategy(
                 + "\n".join(v_lines)
                 + "\n\n## ② 产出物导航\n\n"
                 + "\n".join(n_lines)
-                + f"\n\n## ③ 更新日志\n\n- {today_iso}：从 wiki-desk 收件箱导入三环投研整包（`{doc_id}`）首次建档。\n"
+                + f"\n\n## ③ 更新日志\n\n- {today_iso}：从 AI Desk 收件箱导入三环投研整包（`{doc_id}`）首次建档。\n"
             )
         else:
             v_lines = [f"- **{lbl}**：{vd}" for lbl, _, vd in written_report_refs]
@@ -424,7 +424,7 @@ async def execute_inbox_ingest(
             diff_summary = ""
             if is_git and all_git_paths:
                 commit_msg = (
-                    f"wiki-desk: {strategy} {run_title}\n\n"
+                    f"ai-desk: {strategy} {run_title}\n\n"
                     f"Wiki-Desk-Run-Id: {run['id']}\n"
                     f"Wiki-Desk-Inbox-Doc: {doc_id}\n"
                     f"Wiki-Desk-Strategy: {strategy}\n"

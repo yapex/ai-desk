@@ -1,4 +1,4 @@
-"""FastAPI server and CLI entry point for wiki-desk (AI 案头)."""
+"""FastAPI server and CLI entry point for AI Desk (AI 案头)."""
 
 from __future__ import annotations
 
@@ -74,6 +74,7 @@ from .inbox_store import (
 from .llm import LLMAPIError, close_pooled_clients, list_remote_models, stream_llm_reply, test_llm_profile
 from .ir_downloader import IrDownloadManager, IrDownloadValidationError
 from .ir_materials_qa import detect_ir_suggestion
+from .pi_auth import PiAuthExpiredError, PiAuthManager
 from .qa_visuals import (
     VISUAL_ID_RE,
     capture_t3_visuals,
@@ -116,7 +117,7 @@ _NO_STORE_HEADERS = {
     "Pragma": "no-cache",
 }
 _BUILD_META_RE = re.compile(
-    r'<meta\s+name=["\']wiki-desk-build["\']\s+content=["\']([^"\']+)["\']',
+    r'<meta\s+name=["\'](?:ai-desk-build|wiki-desk-build)["\']\s+content=["\']([^"\']+)["\']',
     re.IGNORECASE,
 )
 
@@ -411,6 +412,8 @@ def create_app(
     gemini_dock_transport: httpx.AsyncBaseTransport | None = None,
     gd_poll_interval_sec: float = 1.2,
     ir_download_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    pi_auth_check_runner: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
+    pi_auth_login_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -425,6 +428,12 @@ def create_app(
         gemini_dock_ask_fn=gemini_dock_ask_fn,
     )
     ir_downloader = IrDownloadManager(cfg, runner_fn=ir_download_runner)
+    pi_auth = PiAuthManager(
+        cfg,
+        store,
+        login_launcher_fn=pi_auth_login_launcher,
+        check_runner_fn=pi_auth_check_runner,
+    )
     inflight_qa_counts: dict[str, int] = {}
     inflight_qa_tasks: set[asyncio.Task[None]] = set()
 
@@ -437,17 +446,19 @@ def create_app(
                 t.cancel()
             if inflight_qa_tasks:
                 await asyncio.gather(*inflight_qa_tasks, return_exceptions=True)
+            await pi_auth.shutdown()
             await ir_downloader.shutdown()
             await annotator.shutdown()
             await close_pooled_clients()
 
-    app = FastAPI(title="wiki-desk", docs_url="/api/docs-swagger", redoc_url=None, lifespan=_lifespan)
+    app = FastAPI(title="AI Desk", docs_url="/api/docs-swagger", redoc_url=None, lifespan=_lifespan)
     app.state.settings = cfg
     app.state.store = store
     app.state.inbox = inbox
     app.state.index_mgr = index_mgr
     app.state.annotator = annotator
     app.state.ir_downloader = ir_downloader
+    app.state.pi_auth = pi_auth
 
     app.add_middleware(
         CORSMiddleware,
@@ -481,6 +492,23 @@ def create_app(
     async def _handle_writeback_conflict(_: Request, exc: WritebackConflictError) -> JSONResponse:
         return JSONResponse({"error": "conflict", "detail": str(exc)}, status_code=409)
 
+    @app.exception_handler(PiAuthExpiredError)
+    async def _handle_pi_auth_expired(_: Request, exc: PiAuthExpiredError) -> JSONResponse:
+        return JSONResponse(
+            {
+                "error": "pi_auth_expired",
+                "detail": exc.message,
+                "provider": exc.provider,
+                "reauth_available": True,
+                "fallback_route": {
+                    "provider": cfg.pi_fallback_provider,
+                    "model": cfg.pi_fallback_model,
+                },
+                "auth_status": exc.auth_status,
+            },
+            status_code=409,
+        )
+
     build_id_cache: dict[str, Any] = {}
 
     @app.middleware("http")
@@ -507,11 +535,38 @@ def create_app(
         wikis = store.list_wikis()
         return {
             "status": "ok",
-            "service": "wiki-desk",
-            "version": "0.1.0",
+            "service": "ai-desk",
+            "version": "0.2.0",
             "wiki_count": len(wikis),
             "frontend_build": _read_frontend_build_id(cfg.frontend_dist_dir, build_id_cache),
         }
+
+    # ---------- Pi Agent Google OAuth 7-day Guard ----------
+
+    @app.get("/api/agent/auth/status")
+    async def get_agent_auth_status(provider: str | None = Query(default=None)) -> dict[str, Any]:
+        return await pi_auth.get_status(provider=provider)
+
+    @app.post("/api/agent/auth/reauth")
+    async def start_agent_reauth(request: Request) -> dict[str, Any]:
+        remote: bool | None = None
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and "remote" in body:
+                remote = bool(body["remote"])
+        except Exception:
+            pass
+        if remote is None:
+            client_host = (request.client.host if request.client else "").strip().lower()
+            remote = client_host not in ("127.0.0.1", "::1", "localhost", "testclient", "")
+        return await pi_auth.start_reauth(remote=remote)
+
+    @app.get("/api/agent/auth/reauth/{job_id}")
+    async def get_agent_reauth_job(job_id: str) -> dict[str, Any]:
+        job = pi_auth.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="未找到对应的授权任务")
+        return job
 
     @app.get("/api/config")
     @app.get("/api/settings")
@@ -1617,7 +1672,7 @@ def create_app(
         if req.sources:
             eff_sources = [s for s in req.sources if str(s).strip()]
         else:
-            eff_sources = [f"会话:wiki-desk/inbox/{doc_id}"]
+            eff_sources = [f"会话:ai-desk/inbox/{doc_id}"]
             if doc.get("source_hint"):
                 hint_clean = str(doc["source_hint"]).replace(",", " ").strip()
                 if hint_clean:
@@ -2105,7 +2160,7 @@ def create_app(
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
 
-    def _serve_spa_or_fallback(fallback_title: str = "wiki-desk · AI 案头") -> Response:
+    def _serve_spa_or_fallback(fallback_title: str = "AI Desk · AI 案头") -> Response:
         index_html = dist_dir / "index.html"
         if index_html.is_file():
             return FileResponse(
@@ -2116,7 +2171,7 @@ def create_app(
         return HTMLResponse(
             content=(
                 f"<!doctype html><html><head><meta charset='utf-8'><title>{fallback_title}</title></head>"
-                "<body><h2>wiki-desk API Running</h2><p>Frontend dist not built yet. Run <code>cd frontend && pnpm build</code>.</p></body></html>"
+                "<body><h2>AI Desk API Running</h2><p>Frontend dist not built yet. Run <code>cd frontend && pnpm build</code>.</p></body></html>"
             ),
             status_code=200,
         )
@@ -2143,7 +2198,7 @@ def create_app(
             )
         return JSONResponse(
             {
-                "name": "wiki-desk · AI 案头",
+                "name": "AI Desk · AI 案头",
                 "short_name": "AI 案头",
                 "start_url": "/",
                 "scope": "/",
@@ -2269,14 +2324,14 @@ def bind_listen_sockets(endpoints: Sequence[tuple[str, int]]) -> list[socket.soc
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="wiki-desk (AI 案头) web server")
-    parser.add_argument("--host", default=None, help="Bind host (default WIKI_DESK_HOST or 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=None, help="Bind port (default WIKI_DESK_PORT or 8785)")
+    parser = argparse.ArgumentParser(description="AI Desk (AI 案头) web server")
+    parser.add_argument("--host", default=None, help="Bind host (default AI_DESK_HOST or 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="Bind port (default AI_DESK_PORT or 8785)")
     parser.add_argument(
         "--extra-listen",
         action="append",
         default=None,
-        help="Additional host:port (or [ipv6]:port) to bind; repeatable or comma-separated (default WIKI_DESK_EXTRA_LISTEN)",
+        help="Additional host:port (or [ipv6]:port) to bind; repeatable or comma-separated (default AI_DESK_EXTRA_LISTEN)",
     )
     args = parser.parse_args()
 

@@ -224,7 +224,7 @@ export function WikiSidebar({
             <img src="/icon.svg" alt="" className="h-6 w-6 rounded-md" />
             <div>
               <div className="text-sm font-bold tracking-tight leading-none">AI 案头</div>
-              <div className="text-[10px] opacity-55 mt-0.5">wiki-desk</div>
+              <div className="text-[10px] opacity-55 mt-0.5">AI Desk</div>
             </div>
           </div>
           <div className="flex items-center gap-1">

@@ -1,4 +1,4 @@
-"""Tests for wiki-desk Route A (.md-first) MinerU integration and PyMuPDF fallback."""
+"""Tests for AI Desk Route A (.md-first) MinerU integration and PyMuPDF fallback."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ import httpx
 import pymupdf
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.filings import extract_pdf_page_text_prefer_md
-from wiki_desk.server import create_app
+from ai_desk.config import Settings
+from ai_desk.filings import extract_pdf_page_text_prefer_md
+from ai_desk.server import create_app
 
 
 def _make_pdf(path: Path, pages: list[str]) -> Path:
@@ -69,7 +69,7 @@ def test_catalog_folds_sibling_md_and_sets_has_markdown(tmp_path: Path) -> None:
 
 
 def test_get_filing_markdown_reads_sibling_md_without_calling_mineru(tmp_path: Path, monkeypatch) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     called = {"count": 0}
 
@@ -91,7 +91,7 @@ def test_get_filing_markdown_reads_sibling_md_without_calling_mineru(tmp_path: P
 
 
 def test_get_filing_markdown_calls_mineru_and_persists_sibling_md(tmp_path: Path, monkeypatch) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     calls: list[dict] = []
 
@@ -131,7 +131,7 @@ def test_get_filing_markdown_calls_mineru_and_persists_sibling_md(tmp_path: Path
 
 
 def test_get_filing_markdown_falls_back_when_mineru_offline(tmp_path: Path, monkeypatch) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     def _offline(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("down", request=request)
@@ -173,8 +173,8 @@ def test_ensure_filing_markdown_single_flight_and_no_tmp_leftovers(tmp_path: Pat
     import time
     from concurrent.futures import ThreadPoolExecutor
 
-    import wiki_desk.mineru_client as mc
-    from wiki_desk.filings import ensure_filing_markdown
+    import ai_desk.mineru_client as mc
+    from ai_desk.filings import ensure_filing_markdown
 
     lock = threading.Lock()
     calls = {"count": 0}
@@ -210,7 +210,7 @@ def test_ensure_filing_markdown_single_flight_and_no_tmp_leftovers(tmp_path: Pat
 
 
 def test_locate_quote_in_markdown_and_qa_ask_injects_page2(tmp_path: Path) -> None:
-    from wiki_desk.mineru_client import locate_quote_in_markdown
+    from ai_desk.mineru_client import locate_quote_in_markdown
 
     md = (
         "<!-- page: 1 -->\n\n## 封面\n\n这是第 1 页封面说明。\n\n"
@@ -257,8 +257,8 @@ def test_locate_quote_in_markdown_and_qa_ask_injects_page2(tmp_path: Path) -> No
 
 
 def test_parse_and_convert_deferred_section_splices_into_sibling_md(tmp_path: Path, monkeypatch) -> None:
-    import wiki_desk.mineru_client as mc
-    from wiki_desk.mineru_client import parse_deferred_sections, splice_deferred_section
+    import ai_desk.mineru_client as mc
+    from ai_desk.mineru_client import parse_deferred_sections, splice_deferred_section
 
     settings, pdf = _setup_wiki_and_ir(tmp_path, with_md=False)
     md_path = pdf.with_suffix(".md")
@@ -312,7 +312,7 @@ def test_parse_and_convert_deferred_section_splices_into_sibling_md(tmp_path: Pa
 def test_get_filing_markdown_prefer_queue_enqueues_large_pdf_and_promotes_partial(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     # Case 1: Large (>20p) unconverted PDF with prefer_queue=true returns queued_priority immediately.
     settings1, pdf1 = _setup_wiki_and_ir(tmp_path / "large", with_md=False)
@@ -423,7 +423,7 @@ def test_get_filing_markdown_prefer_queue_enqueues_large_pdf_and_promotes_partia
 def test_existing_complete_md_never_triggers_mineru_or_queue_even_with_prefer_queue(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     calls: list[tuple[str, str]] = []
 
@@ -477,7 +477,7 @@ def test_existing_complete_md_never_triggers_mineru_or_queue_even_with_prefer_qu
 def test_extract_pdf_page_text_reuses_unmarked_and_tier_c_existing_md_without_mineru(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     calls: list[str] = []
 
@@ -518,7 +518,7 @@ def test_extract_pdf_page_text_reuses_unmarked_and_tier_c_existing_md_without_mi
 def test_extract_pdf_page_text_persists_canonical_md_when_missing(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     # Subcase A: <= 20p PDF without .md -> converts full PDF once and persists canonical normalized .md
     calls_a: list[dict] = []
@@ -637,7 +637,7 @@ def test_extract_pdf_page_text_persists_canonical_md_when_missing(
 def test_convert_deferred_section_skips_if_already_present_and_keeps_page_order(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     calls: list[dict] = []
 
@@ -666,7 +666,7 @@ def test_convert_deferred_section_skips_if_already_present_and_keeps_page_order(
 def test_filing_qa_reuses_existing_md_for_general_and_page_scoped_queries(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import wiki_desk.mineru_client as mc
+    import ai_desk.mineru_client as mc
 
     calls: list[str] = []
 

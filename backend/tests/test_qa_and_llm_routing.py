@@ -10,11 +10,11 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
-from wiki_desk.config import Settings
-from wiki_desk.db import DeskStore
-from wiki_desk.llm import _build_client_kwargs, is_loopback_url
-from wiki_desk.server import create_app
-from wiki_desk import t3_bridge
+from ai_desk.config import Settings
+from ai_desk.db import DeskStore
+from ai_desk.llm import _build_client_kwargs, is_loopback_url
+from ai_desk.server import create_app
+from ai_desk import t3_bridge
 
 
 def _parse_sse(raw_text: str) -> list[tuple[str, dict[str, Any]]]:

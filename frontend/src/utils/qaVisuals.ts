@@ -1,6 +1,7 @@
 import type { QAMessageMeta, QAVisual } from '../types'
 
-export type WikiDeskTheme = 'warm' | 'clean' | 'dark'
+export type AiDeskTheme = 'warm' | 'clean' | 'dark'
+export type WikiDeskTheme = AiDeskTheme
 
 export const VISUAL_MIN_HEIGHT = 160
 export const VISUAL_MAX_HEIGHT = 2000
@@ -22,7 +23,7 @@ export function clampVisualFrameHeight(
   return Math.min(VISUAL_MAX_HEIGHT, Math.max(VISUAL_MIN_HEIGHT, Math.ceil(num)))
 }
 
-export function buildVisualThemePayload(theme: WikiDeskTheme): VisualThemePayload {
+export function buildVisualThemePayload(theme: AiDeskTheme): VisualThemePayload {
   if (theme === 'dark') {
     return {
       appearance: 'dark',
@@ -172,7 +173,7 @@ export function buildVisualThemePayload(theme: WikiDeskTheme): VisualThemePayloa
   }
 }
 
-export function buildVisualIframeUrl(baseUrl: string, theme: WikiDeskTheme): string {
+export function buildVisualIframeUrl(baseUrl: string, theme: AiDeskTheme): string {
   const cleanBase = (baseUrl || '').split('#')[0]
   const payload = buildVisualThemePayload(theme)
   return `${cleanBase}#t3-theme=${encodeURIComponent(JSON.stringify(payload))}`
