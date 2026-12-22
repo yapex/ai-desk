@@ -1,10 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Loader2, X } from 'lucide-react'
 import { api } from './api/client'
+import { AuthGuardModal } from './components/AuthGuardModal'
+import { DeskHomeView } from './components/DeskHomeView'
 import { EdgeSwipeBackIndicator } from './components/EdgeSwipeBackIndicator'
 import { InboxView } from './components/InboxView'
 import { PageView } from './components/PageView'
+import { ResearchReportView } from './components/ResearchReportView'
 import { UnifiedDeskModal } from './components/UnifiedDeskModal'
+import { VicDigestView } from './components/VicDigestView'
 import { WikiSidebar } from './components/WikiSidebar'
 import type { WritebackInboxDocInfo } from './components/WritebackModal'
 import { initPwaAutoUpdate } from './utils/pwaUpdate'
@@ -29,7 +33,11 @@ const WritebackModal = lazy(() =>
 )
 import type {
   ActiveQATask,
+  AgentAuthStatus,
   AppConfig,
+  ArchiveRunReports,
+  DeskRadarResponse,
+  EarningsReminderItem,
   FilingAnnotation,
   FilingCatalogCompany,
   FilingMaterialItem,
@@ -43,7 +51,10 @@ import type {
   QAMessage,
   QAThread,
   ReaderTheme,
+  RecentResearchItem,
   UnifiedModalMode,
+  VicDigestDetail,
+  VicOpportunityItem,
   WikiPageData,
   WikiPinnedItem,
   WikiProfile,
@@ -71,7 +82,17 @@ export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null)
   const [wikis, setWikis] = useState<WikiProfile[]>([])
   const [activeWikiId, setActiveWikiId] = useState<string>('')
-  const [activeTab, setActiveTab] = useState<'wiki' | 'inbox' | 'filings'>('wiki')
+  const [activeTab, setActiveTab] = useState<'home' | 'wiki' | 'inbox' | 'filings' | 'research' | 'vic'>('home')
+  const [radar, setRadar] = useState<DeskRadarResponse | null>(null)
+  const [radarLoading, setRadarLoading] = useState(false)
+  const [authStatus, setAuthStatus] = useState<AgentAuthStatus | null>(null)
+  const [authModalOpen, setAuthModalOpen] = useState(false)
+  const [vicDetail, setVicDetail] = useState<VicDigestDetail | null>(null)
+  const [vicLoading, setVicLoading] = useState(false)
+  const [vicError, setVicError] = useState<string | null>(null)
+  const [archiveReports, setArchiveReports] = useState<ArchiveRunReports | null>(null)
+  const [archiveLoading, setArchiveLoading] = useState(false)
+  const [archiveError, setArchiveError] = useState<string | null>(null)
 
   const [tree, setTree] = useState<WikiTreeNode[]>([])
   const [pinnedPages, setPinnedPages] = useState<WikiPinnedItem[]>([])
@@ -135,9 +156,7 @@ export default function App() {
   const [activeTasks, setActiveTasks] = useState<ActiveQATask[]>([])
   const [bgTaskStatus, setBgTaskStatus] = useState<'idle' | 'running' | 'done'>('idle')
 
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
-  )
+  const [sidebarOpen, setSidebarOpen] = useState(false)
   const [modalMode, setModalMode] = useState<UnifiedModalMode>('closed')
   const aiOpen = modalMode === 'compact' || modalMode === 'maximized'
   const [qaReturnAnchor, setQaReturnAnchor] = useState<{
@@ -484,6 +503,72 @@ export default function App() {
     }
   }, [activeWikiId, loadWikiTreeAndEntry])
 
+  const loadRadar = useCallback(async () => {
+    setRadarLoading(true)
+    try {
+      const res = await api.getDeskRadar()
+      setRadar(res)
+      if (res.auth_status) setAuthStatus(res.auth_status)
+    } catch (err) {
+      console.warn('加载 AI Desk 雷达失败', err)
+    } finally {
+      setRadarLoading(false)
+    }
+  }, [])
+
+  const openVicDigest = useCallback(async (runId: string) => {
+    setActiveTab('vic')
+    setSidebarOpen(false)
+    setVicLoading(true)
+    setVicError(null)
+    try {
+      const detail = await api.getVicDigest(runId)
+      setVicDetail(detail)
+    } catch (err) {
+      setVicDetail(null)
+      setVicError(err instanceof Error ? err.message : '加载 VIC 日报失败')
+    } finally {
+      setVicLoading(false)
+    }
+  }, [])
+
+  const openRecentResearch = useCallback(async (item: RecentResearchItem) => {
+    setActiveTab('research')
+    setSidebarOpen(false)
+    setArchiveLoading(true)
+    setArchiveError(null)
+    try {
+      const data =
+        item.source === 'local'
+          ? await api.getResearchRunReports(item.run_id)
+          : await api.getArchiveReports(item.run_id)
+      setArchiveReports(data)
+    } catch (err) {
+      setArchiveReports(null)
+      setArchiveError(err instanceof Error ? err.message : '加载投研报告失败')
+    } finally {
+      setArchiveLoading(false)
+    }
+  }, [])
+
+  const handleHomeSubmit = useCallback(
+    (text: string) => {
+      setPendingQuote('')
+      setPendingQuestion(text)
+      setModalMode('maximized')
+    },
+    []
+  )
+
+  const handleConvertVicItem = useCallback((item: VicOpportunityItem) => {
+    const label = item.company_cn || item.name || item.ticker
+    handleHomeSubmit(`分析 ${label}（${item.workup_symbol || item.ticker}）`)
+  }, [handleHomeSubmit])
+
+  const handleLaunchEarningsUpdate = useCallback((item: EarningsReminderItem) => {
+    handleHomeSubmit(`拆解 ${item.name} ${item.period} 财报`)
+  }, [handleHomeSubmit])
+
   // Initial Bootstrap
   useEffect(() => {
     let mounted = true
@@ -495,6 +580,7 @@ export default function App() {
         const list = wRes.wikis || []
         setWikis(list)
         void loadInboxList()
+        void loadRadar()
         void api
           .listActiveQA()
           .then((res) => {
@@ -517,6 +603,10 @@ export default function App() {
           (qWiki && list.find((w) => w.id === qWiki)?.id) || list[0]?.id || ''
         if (chosen) {
           setActiveWikiId(chosen)
+          if (qWiki || qPath) {
+            setActiveTab('wiki')
+            if (window.innerWidth >= 1024) setSidebarOpen(true)
+          }
           await loadWikiTreeAndEntry(chosen, qPath)
         }
       } catch (err) {
@@ -890,6 +980,13 @@ export default function App() {
     activeInboxDoc,
     activeFiling,
     filingPageNumber,
+    activeResearchRun: archiveReports
+      ? {
+          run_id: archiveReports.run_id,
+          company_name: archiveReports.company_name,
+          period: archiveReports.period,
+        }
+      : null,
   })
 
   const handleDeleteThread = async (threadId: string) => {
@@ -1258,7 +1355,7 @@ export default function App() {
         </div>
       )}
       {/* Desktop Collapsible Sidebar / Mobile Overlay Drawer */}
-      {sidebarOpen && (
+      {sidebarOpen && activeTab !== 'home' && activeTab !== 'vic' && activeTab !== 'research' && (
         <>
           <div
             className="fixed inset-0 z-30 bg-black/35 lg:hidden"
@@ -1268,7 +1365,9 @@ export default function App() {
             <WikiSidebar
               wikis={wikis}
               activeWikiId={activeWikiId}
-              activeTab={activeTab}
+              activeTab={
+                activeTab === 'inbox' || activeTab === 'filings' ? activeTab : 'wiki'
+              }
               tree={tree}
               pinnedPages={pinnedPages}
               totalPages={totalPages}
@@ -1295,6 +1394,12 @@ export default function App() {
               onOpenSettings={(tab) => {
                 setSettingsTab(tab || 'backends')
                 setSettingsOpen(true)
+              }}
+              onGoHome={() => {
+                setActiveTab('home')
+                setSidebarOpen(false)
+                void loadRadar()
+                window.history.replaceState(null, '', '/')
               }}
               onCloseMobile={() => setSidebarOpen(false)}
             />
@@ -1356,7 +1461,91 @@ export default function App() {
             </div>
           </div>
         )}
-        {activeTab === 'wiki' ? (
+        {activeTab === 'home' ? (
+          <DeskHomeView
+            wikis={wikis}
+            activeWikiId={activeWikiId}
+            radar={radar}
+            radarLoading={radarLoading}
+            inboxPendingCount={inboxCounts.pending}
+            authStatus={authStatus}
+            submittingIntent={false}
+            onSelectWiki={(id) => {
+              setActiveWikiId(id)
+              void loadWikiTreeAndEntry(id, undefined, false, false)
+            }}
+            onSubmitNaturalLanguage={handleHomeSubmit}
+            onOpenRecentResearch={(item) => void openRecentResearch(item)}
+            onOpenVicDigest={(rid) => void openVicDigest(rid)}
+            onConvertVicItem={handleConvertVicItem}
+            onLaunchEarningsUpdate={handleLaunchEarningsUpdate}
+            onOpenWikiTab={() => {
+              setActiveTab('wiki')
+              if (window.innerWidth >= 1024) setSidebarOpen(true)
+              if (activeWikiId) void loadThreads('wiki', activeWikiId)
+            }}
+            onOpenInboxTab={() => {
+              void handleSelectTab('inbox')
+              if (window.innerWidth >= 1024) setSidebarOpen(true)
+            }}
+            onOpenFilingsTab={() => {
+              void handleSelectTab('filings')
+              if (window.innerWidth >= 1024) setSidebarOpen(true)
+            }}
+            onOpenAuthModal={() => setAuthModalOpen(true)}
+            onOpenSettings={() => {
+              setSettingsTab('backends')
+              setSettingsOpen(true)
+            }}
+          />
+        ) : activeTab === 'vic' ? (
+          <VicDigestView
+            detail={vicDetail}
+            loading={vicLoading}
+            error={vicError}
+            prefs={
+              config?.reader_prefs || {
+                theme: 'warm',
+                font_size: 17,
+                font_family: 'sans',
+                line_height: 1.8,
+              }
+            }
+            onBack={() => {
+              setActiveTab('home')
+              void loadRadar()
+            }}
+            onConvertToResearch={handleConvertVicItem}
+            onOpenAi={(q) => {
+              setPendingQuote('')
+              setPendingQuestion(q || '')
+              setModalMode('maximized')
+            }}
+          />
+        ) : activeTab === 'research' ? (
+          <ResearchReportView
+            data={archiveReports}
+            loading={archiveLoading}
+            error={archiveError}
+            prefs={
+              config?.reader_prefs || {
+                theme: 'warm',
+                font_size: 17,
+                font_family: 'sans',
+                line_height: 1.8,
+              }
+            }
+            onBack={() => {
+              setActiveTab('home')
+              void loadRadar()
+            }}
+            onOpenAi={(quote, q) => {
+              if (quote) setPendingQuote(quote)
+              if (q) setPendingQuestion(q)
+              setModalMode('maximized')
+            }}
+          />
+        ) : activeTab === 'wiki' ? (
           <PageView
             page={pageData}
             loading={pageLoading}
@@ -1455,7 +1644,13 @@ export default function App() {
                 onMarkdownReady={handleFilingMarkdownReady}
                 onRegisterSwipeDocument={registerIframeDocument}
               />
-            </Suspense>
+              <AuthGuardModal
+          open={authModalOpen}
+          status={authStatus}
+          onClose={() => setAuthModalOpen(false)}
+          onStatusUpdated={(next) => setAuthStatus(next)}
+        />
+      </Suspense>
           ) : (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center space-y-3">
               <div className="text-sm font-bold">原始财报与电话会精读台（Phase 3）</div>
@@ -1638,6 +1833,12 @@ export default function App() {
             onInboxReverted={handleInboxReverted}
           />
         )}
+        <AuthGuardModal
+          open={authModalOpen}
+          status={authStatus}
+          onClose={() => setAuthModalOpen(false)}
+          onStatusUpdated={(next) => setAuthStatus(next)}
+        />
       </Suspense>
     </div>
   )

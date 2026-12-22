@@ -1,0 +1,459 @@
+"""Read-only radar aggregator for AI Desk home (recent research, earnings calendar, VIC dig)."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from .config import Settings
+from .ir_materials_qa import normalize_symbol_to_canonical
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_REPORT_KIND_PATTERNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("summary", "核心摘要", ("00_summary", "summary", "摘要")),
+    ("3r", "3R 分析", ("01_3r", "3r分析", "3r")),
+    ("risk", "排雷报告", ("02_risk", "risk_scan", "排雷")),
+    ("teardown", "财报拆解", ("03_teardown", "teardown", "拆解")),
+    ("l2_blind", "L2 盲审", ("l2_blind", "盲审")),
+)
+
+
+def _today_iso() -> str:
+    return date.today().isoformat()
+
+
+def _safe_read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _safe_symbol_key(raw: str) -> str:
+    norm = normalize_symbol_to_canonical(raw)
+    if norm:
+        return norm[0]
+    return re.sub(r"[^A-Za-z0-9]", "", (raw or "").upper())
+
+
+def _is_valid_run_id(run_id: str) -> bool:
+    s = (run_id or "").strip()
+    return bool(s and ".." not in s and "/" not in s and "\\" not in s and _SAFE_RUN_ID_RE.match(s))
+
+
+def load_recent_research(settings: Settings, store: Any | None = None, *, limit: int = 24) -> list[dict[str, Any]]:
+    """Merge local research_runs (if table exists) and GeminiDock runs_index.json (read-only)."""
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    if store is not None and hasattr(store, "list_research_runs"):
+        try:
+            for r in store.list_research_runs(limit=limit):
+                rid = str(r.get("id") or "")
+                if not rid or rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+                items.append(
+                    {
+                        "id": rid,
+                        "source": "local",
+                        "run_id": rid,
+                        "symbol": str(r.get("symbol") or ""),
+                        "company_dir": str(r.get("canonical_code") or ""),
+                        "company_name": str(r.get("company_name") or r.get("symbol") or ""),
+                        "period": str(r.get("period") or ""),
+                        "as_of": str((r.get("updated_at") or "")[:10]),
+                        "engine": str(r.get("engine") or "pi"),
+                        "model": str(r.get("model") or r.get("engine") or ""),
+                        "status": str(r.get("status") or "done"),
+                        "current_step": str(r.get("current_step") or ""),
+                        "l0_passed": r.get("l0_passed"),
+                        "created_at": str(r.get("created_at") or ""),
+                        "updated_at": str(r.get("updated_at") or r.get("created_at") or ""),
+                        "archive_dir": str(r.get("archive_dir") or ""),
+                        "companion_doc_id": "",
+                        "wiki_publish": None,
+                    }
+                )
+        except Exception:
+            pass
+
+    runs_idx = settings.gemini_dock_archive_dir / "runs_index.json"
+    if runs_idx.is_file():
+        data = _safe_read_json(runs_idx)
+        raw_runs = data.get("runs") if isinstance(data, dict) else []
+        if isinstance(raw_runs, list):
+            for entry in raw_runs:
+                if not isinstance(entry, dict):
+                    continue
+                rid = str(entry.get("run_id") or "").strip()
+                if not rid or rid in seen_ids:
+                    continue
+                if rid.startswith("VIC_SCREEN"):
+                    continue
+                seen_ids.add(rid)
+                items.append(
+                    {
+                        "id": rid,
+                        "source": "geminidock",
+                        "run_id": rid,
+                        "symbol": str(entry.get("symbol") or ""),
+                        "company_dir": str(entry.get("company_dir") or ""),
+                        "company_name": str(entry.get("company_name") or entry.get("symbol") or ""),
+                        "period": str(entry.get("period") or ""),
+                        "as_of": str(entry.get("as_of") or ""),
+                        "engine": "geminidock",
+                        "model": str(entry.get("model") or ""),
+                        "status": str(entry.get("status") or "archived"),
+                        "current_step": "",
+                        "l0_passed": entry.get("l0_passed"),
+                        "created_at": str(entry.get("created_at") or ""),
+                        "updated_at": str(entry.get("created_at") or ""),
+                        "archive_dir": str(entry.get("archive_dir") or ""),
+                        "companion_doc_id": str(entry.get("companion_doc_id") or ""),
+                        "wiki_publish": entry.get("wiki_publish"),
+                    }
+                )
+
+    items.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+    return items[:limit]
+
+
+def _period_matches(run_period: str, target_period: str) -> bool:
+    rp = re.sub(r"[\s_\-]", "", (run_period or "").upper())
+    tp = re.sub(r"[\s_\-]", "", (target_period or "").upper())
+    if not rp or not tp:
+        return False
+    if rp == tp or tp in rp or rp in tp:
+        return True
+    # Map Q1-Q3 / 9M against Q3
+    if "Q1Q3" in tp and "Q3" in rp:
+        return True
+    if "Q1Q3" in rp and "Q3" in tp:
+        return True
+    return False
+
+
+def _has_yapex_report(yapex_snapshot: Any | None, name: str, period: str) -> bool:
+    if yapex_snapshot is None or not hasattr(yapex_snapshot, "pages"):
+        return False
+    nm = (name or "").strip()
+    tp = re.sub(r"[\s_\-]", "", (period or "").upper())
+    if not nm or not tp:
+        return False
+    for rel_path in yapex_snapshot.pages.keys():
+        if nm in rel_path and ("拆解" in rel_path or "report" in rel_path.lower()):
+            norm_path = re.sub(r"[\s_\-]", "", rel_path.upper())
+            if tp in norm_path or ("Q1Q3" in tp and "Q3" in norm_path):
+                return True
+    return False
+
+
+def load_earnings_reminders(
+    settings: Settings,
+    recent_runs: list[dict[str, Any]],
+    *,
+    yapex_snapshot: Any | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Read portfolio-tracker tracking.json (read-only) and cross-check completed teardowns."""
+    tracking_file = settings.portfolio_tracking_path
+    if not tracking_file.is_file():
+        return {"explicit_alerts": [], "calendar_items": [], "tracking_available": False}
+
+    raw = _safe_read_json(tracking_file)
+    companies = raw.get("companies") if isinstance(raw, dict) else []
+    if not isinstance(companies, list):
+        return {"explicit_alerts": [], "calendar_items": [], "tracking_available": False}
+
+    today_dt = today or date.today()
+    calendar_items: list[dict[str, Any]] = []
+    explicit_alerts: list[dict[str, Any]] = []
+
+    for co in companies:
+        if not isinstance(co, dict) or not co.get("tracking_enabled", False):
+            continue
+        ec = co.get("earnings_calendar")
+        if not isinstance(ec, dict):
+            continue
+        next_report_str = str(ec.get("next_report") or "").strip()[:10]
+        if not next_report_str:
+            continue
+        try:
+            rep_dt = date.fromisoformat(next_report_str)
+        except ValueError:
+            continue
+
+        ticker = str(co.get("ticker") or "").strip()
+        name = str(co.get("name") or ticker).strip()
+        tier = str(co.get("tier") or "观察").strip()
+        period = str(ec.get("period") or "").strip()
+        source = str(ec.get("source") or "").strip()
+        norm = normalize_symbol_to_canonical(ticker)
+        canonical_code = norm[0] if norm else ""
+        sym_key = _safe_symbol_key(ticker)
+        days_delta = (rep_dt - today_dt).days
+
+        matched_run_id = ""
+        has_report = False
+        for run in recent_runs:
+            run_key = _safe_symbol_key(run.get("company_dir") or run.get("symbol") or "")
+            if (sym_key and run_key == sym_key) or (name and name == run.get("company_name")):
+                if _period_matches(str(run.get("period") or ""), period):
+                    if str(run.get("status") or "") in ("archived", "done", "published"):
+                        has_report = True
+                        matched_run_id = str(run.get("run_id") or "")
+                        break
+        if not has_report and _has_yapex_report(yapex_snapshot, name, period):
+            has_report = True
+
+        if has_report:
+            status = "done"
+        elif days_delta <= 0:
+            status = "due_pending"
+        elif days_delta <= 14:
+            status = "upcoming"
+        else:
+            status = "scheduled"
+
+        item = {
+            "ticker": ticker,
+            "canonical_code": canonical_code,
+            "name": name,
+            "tier": tier,
+            "period": period,
+            "next_report": next_report_str,
+            "days_delta": days_delta,
+            "source": source,
+            "status": status,
+            "matched_run_id": matched_run_id,
+        }
+        calendar_items.append(item)
+        if tier == "持仓" and status == "due_pending":
+            explicit_alerts.append(item)
+
+    status_rank = {"due_pending": 0, "upcoming": 1, "scheduled": 2, "done": 3}
+    tier_rank = {"持仓": 0, "观察": 1}
+    calendar_items.sort(
+        key=lambda x: (
+            status_rank.get(x["status"], 9),
+            tier_rank.get(x["tier"], 2),
+            abs(x["days_delta"]),
+        )
+    )
+    explicit_alerts.sort(key=lambda x: x["next_report"], reverse=True)
+    return {
+        "explicit_alerts": explicit_alerts,
+        "calendar_items": calendar_items,
+        "tracking_available": True,
+        "as_of": _today_iso(),
+    }
+
+
+def _normalize_vic_entry(entry: dict[str, Any], *, run_id: str, run_date: str) -> dict[str, Any]:
+    return {
+        "id": str(entry.get("id") or ""),
+        "run_id": run_id,
+        "run_date": run_date,
+        "ticker": str(entry.get("ticker") or ""),
+        "canonical_symbol": str(entry.get("canonical_symbol") or entry.get("ticker") or ""),
+        "workup_symbol": str(entry.get("workup_symbol") or ""),
+        "name": str(entry.get("name") or ""),
+        "company_cn": str(entry.get("company_cn") or entry.get("name") or ""),
+        "idea_date": str(entry.get("idea_date") or ""),
+        "author": str(entry.get("author") or ""),
+        "side": str(entry.get("side") or "long"),
+        "link": str(entry.get("link") or ""),
+        "one_liner": str(entry.get("one_liner") or ""),
+        "verdict": str(entry.get("verdict") or ""),
+        "reason": str(entry.get("reason") or ""),
+        "why_author": str(entry.get("why_author") or ""),
+        "market": str(entry.get("market") or ""),
+        "exchange": str(entry.get("exchange") or ""),
+        "workup_eligible": bool(entry.get("workup_eligible", False)),
+        "ineligible_reason": str(entry.get("ineligible_reason") or ""),
+        "top_l1_to_verify": str(entry.get("top_l1_to_verify") or ""),
+        "vault_match": str(entry.get("vault_match") or ""),
+        "five_q": entry.get("five_q") if isinstance(entry.get("five_q"), dict) else {},
+    }
+
+
+def load_vic_opportunities(settings: Settings) -> dict[str, Any]:
+    """Read latest VIC_SCREEN__*/vic_manifest.json and vic-dig quick notes (read-only)."""
+    archive_root = settings.gemini_dock_archive_dir
+    manifests: list[tuple[str, str, dict[str, Any], Path]] = []
+
+    if archive_root.is_dir():
+        for child in sorted(archive_root.iterdir(), reverse=True):
+            if not child.is_dir() or not child.name.startswith("VIC_SCREEN"):
+                continue
+            mf = child / "vic_manifest.json"
+            if not mf.is_file():
+                continue
+            data = _safe_read_json(mf)
+            if not isinstance(data, dict):
+                continue
+            rid = str(data.get("run_id") or child.name).strip()
+            created = str(data.get("created_at") or data.get("run_date") or child.name)
+            manifests.append((created, rid, data, child))
+
+    manifests.sort(key=lambda x: x[0], reverse=True)
+    yes_items: list[dict[str, Any]] = []
+    non_3market_yes: list[dict[str, Any]] = []
+    latest_run_id = ""
+    latest_run_date = ""
+    verdict_counts: dict[str, int] = {"Yes": 0, "No": 0, "Too Hard": 0}
+    digest_available = False
+    batches: list[dict[str, Any]] = []
+
+    for idx, (_created, rid, data, child) in enumerate(manifests[:10]):
+        r_date = str(data.get("run_date") or "")
+        vc = data.get("verdict_counts") if isinstance(data.get("verdict_counts"), dict) else {}
+        has_dig = (child / "vic_digest.md").is_file()
+        batches.append(
+            {
+                "run_id": rid,
+                "run_date": r_date,
+                "verdict_counts": vc,
+                "digest_available": has_dig,
+            }
+        )
+        if idx == 0:
+            latest_run_id = rid
+            latest_run_date = r_date
+            verdict_counts = {
+                "Yes": int(vc.get("Yes") or 0),
+                "No": int(vc.get("No") or 0),
+                "Too Hard": int(vc.get("Too Hard") or 0),
+            }
+            digest_available = has_dig
+            for row in data.get("yes_3market") or []:
+                if isinstance(row, dict):
+                    yes_items.append(_normalize_vic_entry(row, run_id=rid, run_date=r_date))
+            for row in data.get("non_3market_yes") or []:
+                if isinstance(row, dict):
+                    non_3market_yes.append(_normalize_vic_entry(row, run_id=rid, run_date=r_date))
+
+    quick_files: list[dict[str, Any]] = []
+    quick_dir = settings.vic_dig_dir / "analysis" / "quick"
+    if quick_dir.is_dir():
+        for qf in sorted(quick_dir.glob("*.md"), reverse=True):
+            if qf.name.upper() == "FRAMEWORK.MD":
+                continue
+            quick_files.append({"name": qf.name, "date": qf.stem})
+            if len(quick_files) >= 5:
+                break
+
+    return {
+        "latest_run_id": latest_run_id,
+        "latest_run_date": latest_run_date,
+        "verdict_counts": verdict_counts,
+        "digest_available": digest_available,
+        "yes_items": yes_items,
+        "non_3market_yes": non_3market_yes,
+        "batches": batches,
+        "quick_files": quick_files,
+    }
+
+
+def read_vic_digest(settings: Settings, run_id: str) -> dict[str, Any] | None:
+    """Safely load a VIC_SCREEN run manifest and vic_digest.md (anti path traversal)."""
+    if not _is_valid_run_id(run_id) or not run_id.startswith("VIC_SCREEN"):
+        return None
+    archive_root = settings.gemini_dock_archive_dir.resolve()
+    target_dir = (archive_root / run_id).resolve()
+    if not target_dir.is_relative_to(archive_root) or not target_dir.is_dir():
+        return None
+    mf = target_dir / "vic_manifest.json"
+    dg = target_dir / "vic_digest.md"
+    manifest = _safe_read_json(mf) if mf.is_file() else {}
+    digest_md = ""
+    if dg.is_file():
+        try:
+            digest_md = dg.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            digest_md = ""
+    if not manifest and not digest_md:
+        return None
+    r_date = str((manifest or {}).get("run_date") or "")
+    yes_3m = [
+        _normalize_vic_entry(r, run_id=run_id, run_date=r_date)
+        for r in ((manifest or {}).get("yes_3market") or [])
+        if isinstance(r, dict)
+    ]
+    non_3m = [
+        _normalize_vic_entry(r, run_id=run_id, run_date=r_date)
+        for r in ((manifest or {}).get("non_3market_yes") or [])
+        if isinstance(r, dict)
+    ]
+    return {
+        "run_id": run_id,
+        "run_date": r_date,
+        "verdict_counts": (manifest or {}).get("verdict_counts") or {},
+        "yes_items": yes_3m,
+        "non_3market_yes": non_3m,
+        "digest_markdown": digest_md,
+    }
+
+
+def _classify_report_file(filename: str) -> tuple[str, str]:
+    low = filename.lower()
+    for key, label, needles in _REPORT_KIND_PATTERNS:
+        if any(n in low for n in needles):
+            return key, label
+    return "other", Path(filename).stem
+
+
+def read_archive_reports(settings: Settings, run_id: str) -> dict[str, Any] | None:
+    """Safely read Markdown reports inside a GeminiDock archive run directory."""
+    if not _is_valid_run_id(run_id):
+        return None
+    archive_root = settings.gemini_dock_archive_dir.resolve()
+    target_dir = (archive_root / run_id).resolve()
+    if not target_dir.is_relative_to(archive_root) or not target_dir.is_dir():
+        return None
+
+    manifest = _safe_read_json(target_dir / "run_manifest.json")
+    if not isinstance(manifest, dict):
+        manifest = {}
+
+    reports_dir = target_dir / "reports"
+    scan_dir = reports_dir if reports_dir.is_dir() else target_dir
+    reports: list[dict[str, Any]] = []
+    order_map = {"3r": 1, "risk": 2, "teardown": 3, "l2_blind": 4, "summary": 0, "other": 9}
+
+    for fp in sorted(scan_dir.glob("*.md")):
+        if not fp.is_file() or fp.name.startswith("."):
+            continue
+        kind, label = _classify_report_file(fp.name)
+        try:
+            content = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        reports.append(
+            {
+                "key": kind,
+                "label": label,
+                "filename": fp.name,
+                "rel_path": fp.relative_to(target_dir).as_posix(),
+                "content": content,
+                "char_count": len(content),
+            }
+        )
+    reports.sort(key=lambda r: (order_map.get(r["key"], 9), r["filename"]))
+
+    return {
+        "run_id": run_id,
+        "symbol": str(manifest.get("symbol") or ""),
+        "company_dir": str(manifest.get("company_dir") or ""),
+        "company_name": str(manifest.get("company_name") or run_id.split("_")[0]),
+        "period": str(manifest.get("period") or ""),
+        "as_of": str(manifest.get("as_of") or ""),
+        "model": str(manifest.get("model") or ""),
+        "l0_passed": manifest.get("l0_passed"),
+        "archive_dir": str(target_dir),
+        "reports": reports,
+    }

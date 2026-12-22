@@ -47,6 +47,7 @@ interface WikiSidebarProps {
   onRefreshTree: () => void
   onOpenWritebackHistory: () => void
   onOpenSettings: (initialTab?: 'backends' | 'routing' | 'filings' | 'wikis') => void
+  onGoHome?: () => void
   onCloseMobile?: () => void
 }
 
@@ -173,6 +174,7 @@ export function WikiSidebar({
   onRefreshTree,
   onOpenWritebackHistory,
   onOpenSettings,
+  onGoHome,
   onCloseMobile,
 }: WikiSidebarProps) {
   const [filterText, setFilterText] = useState('')
@@ -220,13 +222,18 @@ export function WikiSidebar({
       {/* Top Brand + Wiki Switcher */}
       <div className="border-b p-3" style={{ borderColor: 'var(--wd-border)' }}>
         <div className="mb-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onGoHome}
+            title="返回 AI Desk 搜索首页"
+            className="flex items-center gap-2 text-left hover:opacity-85"
+          >
             <img src="/icon.svg" alt="" className="h-6 w-6 rounded-md" />
             <div>
-              <div className="text-sm font-bold tracking-tight leading-none">AI 案头</div>
-              <div className="text-[10px] opacity-55 mt-0.5">AI Desk</div>
+              <div className="text-sm font-bold tracking-tight leading-none">AI Desk</div>
+              <div className="text-[10px] opacity-55 mt-0.5">{onGoHome ? '← 返回首页' : 'AI 案头'}</div>
             </div>
-          </div>
+          </button>
           <div className="flex items-center gap-1">
             <button
               type="button"

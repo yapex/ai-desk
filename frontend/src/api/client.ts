@@ -1,6 +1,13 @@
 import type {
   ActiveQATask,
+  AgentAuthStatus,
+  AgentReauthJob,
   AppConfig,
+  ArchiveRunReports,
+  CuratorPrefs,
+  CuratorStatusResponse,
+  DeskIntentResponse,
+  DeskRadarResponse,
   FilingAnnotation,
   FilingAnnotationsResponse,
   FilingCatalogCompany,
@@ -25,6 +32,8 @@ import type {
   QAMode,
   QAThread,
   ReaderPrefs,
+  ResearchRunRecord,
+  VicDigestDetail,
   WikiPageData,
   WikiProfile,
   WikiSearchResponse,
@@ -619,5 +628,102 @@ export const api = {
   cancelIrJob: (jobId: string) =>
     reqJson<{ job: IrDownloadJob }>(`/api/ir/jobs/${encodeURIComponent(jobId)}/cancel`, {
       method: 'POST',
+    }),
+
+  // ---------- AI Desk: Auth Guard, Radar, Intent, Research Runs, Curator ----------
+
+  getAgentAuthStatus: (provider?: string) =>
+    reqJson<AgentAuthStatus>(
+      provider ? `/api/agent/auth/status?provider=${encodeURIComponent(provider)}` : '/api/agent/auth/status'
+    ),
+
+  startAgentReauth: (remote?: boolean) =>
+    reqJson<AgentReauthJob>('/api/agent/auth/reauth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(remote === undefined ? {} : { remote }),
+    }),
+
+  getAgentReauthJob: (jobId: string) =>
+    reqJson<AgentReauthJob>(`/api/agent/auth/reauth/${encodeURIComponent(jobId)}`),
+
+  getDeskRadar: () => reqJson<DeskRadarResponse>('/api/desk/radar'),
+
+  getVicDigest: (runId: string) =>
+    reqJson<VicDigestDetail>(`/api/desk/vic/${encodeURIComponent(runId)}`),
+
+  getArchiveReports: (runId: string) =>
+    reqJson<ArchiveRunReports>(`/api/desk/archive/${encodeURIComponent(runId)}`),
+
+  classifyDeskIntent: (payload: {
+    text: string
+    wiki_id?: string
+    extra_company?: { symbol?: string; name?: string; period?: string; from_vic?: boolean }
+  }) =>
+    reqJson<DeskIntentResponse>('/api/desk/intent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  startResearchRun: (payload: {
+    symbol: string
+    company_name?: string
+    period?: string
+    user_prompt?: string
+    intent_kind?: string
+    steps: string[]
+    engine?: 'geminidock' | 'pi'
+    allow_fallback?: boolean
+  }) =>
+    reqJson<{ run: ResearchRunRecord }>('/api/research/runs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listResearchRuns: () => reqJson<{ runs: ResearchRunRecord[] }>('/api/research/runs'),
+
+  getResearchRun: (runId: string) =>
+    reqJson<{ run: ResearchRunRecord }>(`/api/research/runs/${encodeURIComponent(runId)}`),
+
+  cancelResearchRun: (runId: string) =>
+    reqJson<{ run: ResearchRunRecord }>(`/api/research/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+    }),
+
+  getResearchRunReports: (runId: string) =>
+    reqJson<ArchiveRunReports>(`/api/research/runs/${encodeURIComponent(runId)}/reports`),
+
+  publishResearchRun: (runId: string, payload: { wiki_id?: string; force?: boolean }) =>
+    reqJson<{ ok: boolean; runs: WritebackRun[] }>(
+      `/api/research/runs/${encodeURIComponent(runId)}/publish`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  answerNowQAMessage: (messageId: string) =>
+    reqJson<{ ok: boolean; message_id: string; switching: boolean }>(
+      `/api/qa/messages/${encodeURIComponent(messageId)}/answer-now`,
+      { method: 'POST' }
+    ),
+
+  getCuratorStatus: () => reqJson<CuratorStatusResponse>('/api/curator/status'),
+
+  updateCuratorPrefs: (prefs: Partial<CuratorPrefs>) =>
+    reqJson<CuratorStatusResponse>('/api/curator/prefs', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(prefs),
+    }),
+
+  runCuratorNow: (payload?: { mode?: 'inbox_review' | 'auto_apply' }) =>
+    reqJson<{ run: Record<string, unknown> }>('/api/curator/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
     }),
 }

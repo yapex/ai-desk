@@ -6,7 +6,7 @@ export const DESKTOP_AI_AUTO_OPEN_MIN_WIDTH = 1280
 export const SLOW_RESEARCH_WARN_SEC = 150
 
 export interface AiDeskContextInput {
-  activeTab: 'wiki' | 'inbox' | 'filings'
+  activeTab: 'home' | 'wiki' | 'inbox' | 'filings' | 'research' | 'vic'
   activeWikiId: string
   activeWikiName?: string
   currentPath: string
@@ -18,6 +18,11 @@ export interface AiDeskContextInput {
     entityTitle: string
   } | null
   filingPageNumber: number
+  activeResearchRun?: {
+    run_id: string
+    company_name: string
+    period?: string
+  } | null
 }
 
 export interface AiDeskContext {
@@ -154,9 +159,17 @@ export function resolveAiDeskContext(input: AiDeskContextInput): AiDeskContext {
     available: Boolean(input.activeWikiId),
     scopeType: 'wiki',
     scopeId: input.activeWikiId,
-    scopeLabel: input.activeWikiName || '知识库',
-    currentPagePath: input.currentPath,
-    currentPageTitle: input.pageTitle || '',
+    scopeLabel:
+      input.activeTab === 'research' && input.activeResearchRun
+        ? `${input.activeResearchRun.company_name} ${input.activeResearchRun.period || ''}`.trim()
+        : input.activeWikiName || '知识库',
+    currentPagePath: input.activeTab === 'wiki' ? input.currentPath : '',
+    currentPageTitle:
+      input.activeTab === 'research' && input.activeResearchRun
+        ? `${input.activeResearchRun.company_name} ${input.activeResearchRun.period || ''}`.trim()
+        : input.activeTab === 'wiki'
+          ? input.pageTitle || ''
+          : '',
   }
 }
 

@@ -735,3 +735,242 @@ export interface FilingPrepassResponse {
   inflight_pages: number[]
   scanned_pages: number[]
 }
+
+// ---------- AI Desk: Auth Guard, Radar, VIC, Intent, Research Runs, Curator ----------
+
+export interface AgentAuthStatus {
+  provider: string
+  status: 'ok' | 'expiring_soon' | 'expired' | 'unconfigured'
+  cli_status?: string
+  remaining_hours: number | null
+  expires_at: string | null
+  last_reauth_at?: string | null
+  fallback_provider: string
+  fallback_model: string
+  reauth_available: boolean
+  message: string
+  checked_at: string
+}
+
+export interface AgentReauthJob {
+  ok: boolean
+  job_id: string
+  provider: string
+  mode: 'local_browser' | 'remote_url'
+  status: 'starting' | 'running' | 'waiting_user' | 'done' | 'error'
+  auth_url: string
+  user_code: string
+  message: string
+  started_at: string
+  finished_at: string | null
+  error: string
+}
+
+export interface RecentResearchItem {
+  id: string
+  source: 'local' | 'geminidock'
+  run_id: string
+  symbol: string
+  company_dir: string
+  company_name: string
+  period: string
+  as_of: string
+  engine: 'geminidock' | 'pi' | string
+  model: string
+  status: string
+  current_step?: string
+  l0_passed: boolean | null
+  created_at: string
+  updated_at: string
+  archive_dir: string
+  companion_doc_id?: string
+  wiki_publish?: unknown
+}
+
+export interface EarningsReminderItem {
+  ticker: string
+  canonical_code: string
+  name: string
+  tier: string
+  period: string
+  next_report: string
+  days_delta: number
+  source: string
+  status: 'due_pending' | 'upcoming' | 'scheduled' | 'done'
+  matched_run_id: string
+}
+
+export interface VicOpportunityItem {
+  id: string
+  run_id: string
+  run_date: string
+  ticker: string
+  canonical_symbol: string
+  workup_symbol: string
+  name: string
+  company_cn: string
+  idea_date: string
+  author: string
+  side: string
+  link: string
+  one_liner: string
+  verdict: string
+  reason: string
+  why_author: string
+  market: string
+  exchange: string
+  workup_eligible: boolean
+  ineligible_reason: string
+  top_l1_to_verify: string
+  vault_match: string
+  five_q: Record<string, string>
+}
+
+export interface DeskRadarResponse {
+  recent_research: RecentResearchItem[]
+  earnings: {
+    explicit_alerts: EarningsReminderItem[]
+    calendar_items: EarningsReminderItem[]
+    tracking_available: boolean
+    as_of?: string
+  }
+  vic: {
+    latest_run_id: string
+    latest_run_date: string
+    verdict_counts: Record<string, number>
+    digest_available: boolean
+    yes_items: VicOpportunityItem[]
+    non_3market_yes: VicOpportunityItem[]
+    batches: { run_id: string; run_date: string; verdict_counts: Record<string, number>; digest_available: boolean }[]
+    quick_files: { name: string; date: string }[]
+  }
+  auth_status: AgentAuthStatus
+  geminidock_health: {
+    online: boolean
+    active_total: number
+    total_slots: number
+    waiting_count: number
+  }
+}
+
+export interface VicDigestDetail {
+  run_id: string
+  run_date: string
+  verdict_counts: Record<string, number>
+  yes_items: VicOpportunityItem[]
+  non_3market_yes: VicOpportunityItem[]
+  digest_markdown: string
+}
+
+export interface ArchiveReportDoc {
+  key: 'summary' | '3r' | 'risk' | 'teardown' | 'l2_blind' | 'other' | string
+  label: string
+  filename: string
+  rel_path: string
+  content: string
+  char_count: number
+}
+
+export interface ArchiveRunReports {
+  run_id: string
+  symbol: string
+  company_dir: string
+  company_name: string
+  period: string
+  as_of: string
+  model: string
+  l0_passed: boolean | null
+  archive_dir: string
+  reports: ArchiveReportDoc[]
+}
+
+export interface ResearchFlowStepOption {
+  key: 'prep' | '3r' | 'risk' | 'teardown' | 'l2_blind' | 'auto_notify'
+  label: string
+  desc: string
+  default_selected: boolean
+}
+
+export interface ResearchDraftPlan {
+  symbol: string
+  canonical_code: string
+  company_name: string
+  period: string
+  intent_kind: 'precise' | 'broad' | 'vic'
+  selected_steps: string[]
+  available_steps: ResearchFlowStepOption[]
+  recommended_engine: 'geminidock' | 'pi'
+  engine_note: string
+}
+
+export interface DeskIntentResponse {
+  kind: 'general_qa' | 'research_precise' | 'research_broad'
+  query: string
+  reason: string
+  draft_plan: ResearchDraftPlan | null
+}
+
+export interface ResearchStepRecord {
+  id: string
+  run_id: string
+  step_key: string
+  label: string
+  status: 'pending' | 'running' | 'done' | 'error' | 'skipped' | 'cancelled'
+  report_path: string
+  l0_passed: boolean | null
+  l0_report: Record<string, unknown>
+  log_tail: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface ResearchRunRecord {
+  id: string
+  symbol: string
+  canonical_code: string
+  company_name: string
+  period: string
+  user_prompt: string
+  intent_kind: string
+  steps: string[]
+  engine: 'geminidock' | 'pi'
+  status: 'running' | 'done' | 'error' | 'cancelled'
+  current_step: string
+  gd_job_id: string
+  pi_session_id: string
+  work_dir: string
+  archive_dir: string
+  l0_summary: Record<string, unknown>
+  error: string
+  created_at: string
+  updated_at: string
+  finished_at: string | null
+  step_records?: ResearchStepRecord[]
+}
+
+export interface CuratorPrefs {
+  enabled: boolean
+  mode: 'inbox_review' | 'auto_apply'
+  target_wiki_id: string
+  min_messages: number
+  schedule_hint: string
+}
+
+export interface CuratorRunRecord {
+  id: string
+  trigger: string
+  mode: string
+  scanned_threads: number
+  extracted_count: number
+  items: Record<string, unknown>[]
+  status: string
+  error: string
+  created_at: string
+  finished_at: string | null
+}
+
+export interface CuratorStatusResponse {
+  prefs: CuratorPrefs
+  recent_runs: CuratorRunRecord[]
+  pending_thread_count: number
+}

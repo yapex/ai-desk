@@ -53,6 +53,13 @@ from .filings import (
     resolve_pdf_qa_excerpt,
 )
 from .mineru_client import get_mineru_queue_status
+from .desk_radar import (
+    load_earnings_reminders,
+    load_recent_research,
+    load_vic_opportunities,
+    read_archive_reports,
+    read_vic_digest,
+)
 from .gemini_dock_bridge import (
     DEFAULT_GEMINI_DOCK_MODEL,
     GeminiDockCancelConflictError,
@@ -567,6 +574,49 @@ def create_app(
         if not job:
             raise HTTPException(status_code=404, detail="未找到对应的授权任务")
         return job
+
+    # ---------- AI Desk Home Radar (read-only) ----------
+
+    @app.get("/api/desk/radar")
+    async def get_desk_radar() -> dict[str, Any]:
+        recent = load_recent_research(cfg, store)
+        yapex_snap = None
+        yapex_prof = store.get_wiki("yapex_ob")
+        if yapex_prof and yapex_prof.get("exists"):
+            try:
+                yapex_snap = index_mgr.get_snapshot(yapex_prof)
+            except Exception:
+                yapex_snap = None
+        earnings = load_earnings_reminders(cfg, recent, yapex_snapshot=yapex_snap)
+        vic = load_vic_opportunities(cfg)
+        auth_status = await pi_auth.get_status()
+        gd_sched = await get_gemini_dock_scheduler_snapshot(cfg, transport=eff_gd_transport)
+        return {
+            "recent_research": recent,
+            "earnings": earnings,
+            "vic": vic,
+            "auth_status": auth_status,
+            "geminidock_health": {
+                "online": gd_sched is not None,
+                "active_total": int((gd_sched or {}).get("active_total") or 0),
+                "total_slots": int((gd_sched or {}).get("total_slots") or 0),
+                "waiting_count": int((gd_sched or {}).get("waiting_count") or 0),
+            },
+        }
+
+    @app.get("/api/desk/vic/{run_id}")
+    async def get_desk_vic_digest(run_id: str) -> dict[str, Any]:
+        data = read_vic_digest(cfg, run_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"未找到 VIC 快筛记录：{run_id}")
+        return data
+
+    @app.get("/api/desk/archive/{run_id}")
+    async def get_desk_archive_reports(run_id: str) -> dict[str, Any]:
+        data = read_archive_reports(cfg, run_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"未找到归档投研包：{run_id}")
+        return data
 
     @app.get("/api/config")
     @app.get("/api/settings")
