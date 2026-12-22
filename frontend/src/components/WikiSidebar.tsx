@@ -1,20 +1,15 @@
 import { useMemo, useState } from 'react'
 import {
-  BookOpen,
   ChevronDown,
   ChevronRight,
   Database,
-  FileSpreadsheet,
   FileText,
   Folder,
   FolderOpen,
-  History,
-  Inbox,
   Pin,
   Plus,
   RefreshCw,
   Search,
-  Settings,
   X,
 } from 'lucide-react'
 import type {
@@ -33,8 +28,6 @@ interface WikiSidebarProps {
   pinnedPages: WikiPinnedItem[]
   totalPages: number
   currentPath: string
-  inboxCount: number
-  inboxPendingCount?: number
   loadingTree: boolean
   filingCatalog: FilingCatalogCompany[]
   loadingFilings: boolean
@@ -45,9 +38,7 @@ interface WikiSidebarProps {
   onSelectFiling: (item: FilingMaterialItem) => void
   onOpenSearch: () => void
   onRefreshTree: () => void
-  onOpenWritebackHistory: () => void
   onOpenSettings: (initialTab?: 'backends' | 'routing' | 'filings' | 'wikis') => void
-  onGoHome?: () => void
   onCloseMobile?: () => void
 }
 
@@ -160,8 +151,6 @@ export function WikiSidebar({
   pinnedPages,
   totalPages,
   currentPath,
-  inboxCount,
-  inboxPendingCount,
   loadingTree,
   filingCatalog,
   loadingFilings,
@@ -172,9 +161,7 @@ export function WikiSidebar({
   onSelectFiling,
   onOpenSearch,
   onRefreshTree,
-  onOpenWritebackHistory,
   onOpenSettings,
-  onGoHome,
   onCloseMobile,
 }: WikiSidebarProps) {
   const [filterText, setFilterText] = useState('')
@@ -217,115 +204,25 @@ export function WikiSidebar({
         borderColor: 'var(--wd-border)',
       }}
     >
-      {/* Top Brand + Wiki Switcher */}
-      <div className="border-b p-3" style={{ borderColor: 'var(--wd-border)' }}>
-        <div className="mb-2.5 flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={onGoHome}
-            title="返回 AI Desk 搜索首页"
-            className="flex items-center gap-2 text-left hover:opacity-85"
-          >
-            <img src="/icon.svg" alt="" className="h-6 w-6 rounded-md" />
-            <div>
-              <div className="text-sm font-bold tracking-tight leading-none">AI Desk</div>
-              <div className="text-[10px] opacity-55 mt-0.5">{onGoHome ? '← 返回首页' : 'AI 案头'}</div>
-            </div>
-          </button>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={onOpenWritebackHistory}
-              title="沉淀写回记录 · Diff/Lint 审计与 Git 回滚"
-              className="rounded-lg p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
-            >
-              <History className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenSettings('backends')}
-              title="设置（后端路由 / Wiki 挂载）"
-              className="rounded-lg p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
-            >
-              <Settings className="h-4 w-4" />
-            </button>
-            {onCloseMobile && (
-              <button
-                type="button"
-                onClick={onCloseMobile}
-                className="rounded-lg p-1.5 opacity-75 hover:bg-black/5 lg:hidden"
-                aria-label="关闭侧栏"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Mode Tabs: Wiki vs Inbox vs Filings */}
+      {/* Mobile-only drawer header — desktop uses persistent DeskTopBar above */}
+      {onCloseMobile && (
         <div
-          className="grid grid-cols-3 gap-1 rounded-xl p-1 text-xs font-medium"
-          style={{ backgroundColor: 'rgba(128, 128, 128, 0.1)' }}
+          className="flex items-center justify-between border-b px-3 py-2 lg:hidden"
+          style={{ borderColor: 'var(--wd-border)' }}
         >
+          <span className="text-xs font-bold opacity-75">
+            {activeTab === 'filings' ? '原始财报目录' : activeTab === 'inbox' ? '收件箱' : '知识库目录'}
+          </span>
           <button
             type="button"
-            onClick={() => onSelectTab('wiki')}
-            className="flex items-center justify-center gap-1 rounded-lg py-1.5 transition-all"
-            style={
-              activeTab === 'wiki'
-                ? { backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
-                : { color: 'var(--wd-muted)' }
-            }
+            onClick={onCloseMobile}
+            className="rounded-lg p-1 opacity-75 hover:bg-black/5 hover:opacity-100"
+            aria-label="关闭侧栏"
           >
-            <BookOpen className="h-3.5 w-3.5" />
-            知识库
-          </button>
-          <button
-            type="button"
-            onClick={() => onSelectTab('inbox')}
-            title={
-              inboxPendingCount !== undefined
-                ? `待审 ${inboxPendingCount} / 共 ${inboxCount}`
-                : undefined
-            }
-            className="flex items-center justify-center gap-1 rounded-lg py-1.5 transition-all"
-            style={
-              activeTab === 'inbox'
-                ? { backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
-                : { color: 'var(--wd-muted)' }
-            }
-          >
-            <Inbox className="h-3.5 w-3.5" />
-            收件箱
-            {(inboxPendingCount ?? inboxCount) > 0 && (
-              <span
-                className={`rounded-full px-1 text-[10px] ${
-                  (inboxPendingCount ?? 0) > 0
-                    ? 'bg-amber-500/20 text-amber-700 font-semibold'
-                    : 'opacity-75 bg-black/5'
-                }`}
-              >
-                {inboxPendingCount !== undefined && inboxPendingCount > 0
-                  ? inboxPendingCount
-                  : inboxCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => onSelectTab('filings')}
-            className="flex items-center justify-center gap-1 rounded-lg py-1.5 transition-all"
-            style={
-              activeTab === 'filings'
-                ? { backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' }
-                : { color: 'var(--wd-muted)' }
-            }
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            财报
+            <X className="h-4 w-4" />
           </button>
         </div>
-      </div>
+      )}
 
       {activeTab === 'wiki' ? (
         <>

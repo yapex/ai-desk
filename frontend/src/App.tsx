@@ -3,6 +3,7 @@ import { Loader2, X } from 'lucide-react'
 import { api } from './api/client'
 import { AuthGuardModal } from './components/AuthGuardModal'
 import { DeskHomeView } from './components/DeskHomeView'
+import { DeskTopBar } from './components/DeskTopBar'
 import { EdgeSwipeBackIndicator } from './components/EdgeSwipeBackIndicator'
 import { InboxView } from './components/InboxView'
 import { PageView } from './components/PageView'
@@ -1418,8 +1419,37 @@ export default function App() {
     },
   })
 
+  const handleGoHome = () => {
+    setActiveTab('home')
+    setSidebarOpen(false)
+    void loadRadar()
+    window.history.replaceState(null, '', '/')
+  }
+
+  const handleOpenWikiWorkspace = () => {
+    setActiveTab('wiki')
+    if (window.innerWidth >= 1024) setSidebarOpen(true)
+    if (activeWikiId) void loadThreads('wiki', activeWikiId)
+  }
+
+  const handleOpenInboxWorkspace = () => {
+    void handleSelectTab('inbox')
+    setSidebarOpen(false)
+  }
+
+  const handleOpenFilingsWorkspace = () => {
+    void handleSelectTab('filings')
+    if (window.innerWidth >= 1024) setSidebarOpen(true)
+  }
+
+  const showTopBar =
+    activeTab === 'home' ||
+    activeTab === 'wiki' ||
+    activeTab === 'inbox' ||
+    activeTab === 'filings'
+
   return (
-    <div className="relative flex h-full w-full overflow-hidden">
+    <div className="relative flex h-full w-full flex-col overflow-hidden">
       <EdgeSwipeBackIndicator gesture={swipeGesture} />
       {updateNotice && (
         <div
@@ -1496,6 +1526,30 @@ export default function App() {
           </div>
         </div>
       )}
+      {showTopBar && (
+        <DeskTopBar
+          activeTab={activeTab}
+          inboxPendingCount={inboxCounts.pending}
+          authStatus={authStatus}
+          onGoHome={handleGoHome}
+          onOpenWikiTab={handleOpenWikiWorkspace}
+          onOpenInboxTab={handleOpenInboxWorkspace}
+          onOpenFilingsTab={handleOpenFilingsWorkspace}
+          onOpenWritebackHistory={() => {
+            setWritebackInboxDoc(null)
+            setWritebackInitialRunId(null)
+            setWritebackSeed(null)
+            setWritebackMode('history')
+            setWritebackOpen(true)
+          }}
+          onOpenAuthModal={() => setAuthModalOpen(true)}
+          onOpenSettings={() => {
+            setSettingsTab('backends')
+            setSettingsOpen(true)
+          }}
+        />
+      )}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
       {/* Desktop Collapsible Sidebar / Mobile Overlay Drawer */}
       {sidebarOpen && activeTab !== 'home' && activeTab !== 'vic' && activeTab !== 'research' && activeTab !== 'flow' && (
         <>
@@ -1514,8 +1568,6 @@ export default function App() {
               pinnedPages={pinnedPages}
               totalPages={totalPages}
               currentPath={currentPath}
-              inboxCount={inboxCounts.all || inboxDocs.length}
-              inboxPendingCount={inboxCounts.pending}
               loadingTree={loadingTree}
               filingCatalog={filingCatalog}
               loadingFilings={loadingFilings}
@@ -1526,22 +1578,9 @@ export default function App() {
               onSelectFiling={(mat) => void openFilingMaterial(mat, '', '')}
               onOpenSearch={() => openUnifiedModalWithQuery('')}
               onRefreshTree={() => void loadWikiTreeAndEntry(activeWikiId, currentPath, true)}
-              onOpenWritebackHistory={() => {
-                setWritebackInboxDoc(null)
-                setWritebackInitialRunId(null)
-                setWritebackSeed(null)
-                setWritebackMode('history')
-                setWritebackOpen(true)
-              }}
               onOpenSettings={(tab) => {
                 setSettingsTab(tab || 'backends')
                 setSettingsOpen(true)
-              }}
-              onGoHome={() => {
-                setActiveTab('home')
-                setSidebarOpen(false)
-                void loadRadar()
-                window.history.replaceState(null, '', '/')
               }}
               onCloseMobile={() => setSidebarOpen(false)}
             />
@@ -1607,32 +1646,12 @@ export default function App() {
           <DeskHomeView
             radar={radar}
             radarLoading={radarLoading}
-            inboxPendingCount={inboxCounts.pending}
-            authStatus={authStatus}
             submittingIntent={submittingIntent}
             onSubmitNaturalLanguage={handleHomeSubmit}
             onOpenRecentResearch={(item) => void openRecentResearch(item)}
             onOpenVicDigest={(rid) => void openVicDigest(rid)}
             onConvertVicItem={handleConvertVicItem}
             onLaunchEarningsUpdate={handleLaunchEarningsUpdate}
-            onOpenWikiTab={() => {
-              setActiveTab('wiki')
-              if (window.innerWidth >= 1024) setSidebarOpen(true)
-              if (activeWikiId) void loadThreads('wiki', activeWikiId)
-            }}
-            onOpenInboxTab={() => {
-              void handleSelectTab('inbox')
-              if (window.innerWidth >= 1024) setSidebarOpen(true)
-            }}
-            onOpenFilingsTab={() => {
-              void handleSelectTab('filings')
-              if (window.innerWidth >= 1024) setSidebarOpen(true)
-            }}
-            onOpenAuthModal={() => setAuthModalOpen(true)}
-            onOpenSettings={() => {
-              setSettingsTab('backends')
-              setSettingsOpen(true)
-            }}
           />
         ) : activeTab === 'flow' && flowState ? (
           <ResearchFlowCard
@@ -1911,6 +1930,7 @@ export default function App() {
           />
         )}
       </main>
+      </div>
 
       {/* Unified Persistent Omnibox Modal (Google AI Overview × WeChat Floating Dock) */}
       <UnifiedDeskModal

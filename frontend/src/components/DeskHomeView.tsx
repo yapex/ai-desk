@@ -2,18 +2,13 @@ import { useRef, useState } from 'react'
 import {
   ArrowRight,
   Bell,
-  BookOpen,
   CalendarClock,
-  FileText,
   Gem,
-  Inbox,
   Loader2,
   Send,
-  Settings,
   X,
 } from 'lucide-react'
 import type {
-  AgentAuthStatus,
   DeskRadarResponse,
   EarningsReminderItem,
   RecentResearchItem,
@@ -24,37 +19,23 @@ import { computeAutoGrowHeight } from '../utils/aiDeskLayout'
 interface DeskHomeViewProps {
   radar: DeskRadarResponse | null
   radarLoading: boolean
-  inboxPendingCount: number
-  authStatus: AgentAuthStatus | null
   submittingIntent: boolean
   onSubmitNaturalLanguage: (text: string) => void
   onOpenRecentResearch: (item: RecentResearchItem) => void
   onOpenVicDigest: (runId: string) => void
   onConvertVicItem: (item: VicOpportunityItem) => void
   onLaunchEarningsUpdate: (item: EarningsReminderItem) => void
-  onOpenWikiTab: () => void
-  onOpenInboxTab: () => void
-  onOpenFilingsTab: () => void
-  onOpenAuthModal: () => void
-  onOpenSettings: () => void
 }
 
 export function DeskHomeView({
   radar,
   radarLoading,
-  inboxPendingCount,
-  authStatus,
   submittingIntent,
   onSubmitNaturalLanguage,
   onOpenRecentResearch,
   onOpenVicDigest,
   onConvertVicItem,
   onLaunchEarningsUpdate,
-  onOpenWikiTab,
-  onOpenInboxTab,
-  onOpenFilingsTab,
-  onOpenAuthModal,
-  onOpenSettings,
 }: DeskHomeViewProps) {
   const [input, setInput] = useState('')
   const [dockTab, setDockTab] = useState<'recent' | 'vic' | 'calendar'>('recent')
@@ -91,114 +72,11 @@ export function DeskHomeView({
   const recentItems = (radar?.recent_research || []).slice(0, 6)
   const calendarItems = (radar?.earnings.calendar_items || []).slice(0, 9)
 
-  const authState = authStatus?.status || 'unconfigured'
-  const showAuthWarn = authState === 'expiring_soon' || authState === 'expired'
-  const authPillLabel =
-    authState === 'expired'
-      ? 'Google 已过期'
-      : authState === 'expiring_soon'
-        ? `Google 剩 ${Math.max(1, Math.round(authStatus?.remaining_hours ?? 1))}h`
-        : '系统就绪'
-
   return (
     <div
       className="flex h-full min-h-0 flex-col overflow-y-auto"
       style={{ backgroundColor: 'var(--wd-bg)', color: 'var(--wd-ink)' }}
     >
-      {/* Ultra-minimal top header — no permanent left sidebar */}
-      <header className="flex shrink-0 items-center justify-between gap-2 px-4 py-3 sm:px-6">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="text-sm font-bold tracking-tight whitespace-nowrap">✦ AI Desk</span>
-          <nav
-            aria-label="主工作区切换"
-            className="wd-no-scrollbar inline-flex max-w-full overflow-x-auto rounded-full border p-0.5 text-[11px]"
-            style={{
-              backgroundColor: 'var(--wd-surface)',
-              borderColor: 'var(--wd-border)',
-            }}
-          >
-            <button
-              type="button"
-              aria-current="page"
-              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold text-white whitespace-nowrap"
-              style={{ backgroundColor: 'var(--wd-accent)' }}
-            >
-              案头
-            </button>
-            <button
-              type="button"
-              onClick={onOpenWikiTab}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold opacity-65 transition-colors hover:opacity-100 whitespace-nowrap"
-            >
-              <BookOpen className="h-3 w-3" />
-              知识库
-            </button>
-            <button
-              type="button"
-              onClick={onOpenInboxTab}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold opacity-65 transition-colors hover:opacity-100 whitespace-nowrap"
-            >
-              <Inbox className="h-3 w-3" />
-              收件箱
-              {inboxPendingCount > 0 && (
-                <span className="rounded-full bg-amber-500/20 px-1.5 py-0 text-[10px] font-bold text-amber-800 dark:text-amber-200 tabular-nums">
-                  {inboxPendingCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={onOpenFilingsTab}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold opacity-65 transition-colors hover:opacity-100 whitespace-nowrap"
-            >
-              <FileText className="h-3 w-3" />
-              原始财报
-            </button>
-          </nav>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onOpenAuthModal}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-              authState === 'expired'
-                ? 'border-rose-400 bg-rose-50 text-rose-800 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200'
-                : showAuthWarn
-                  ? 'border-amber-400 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
-                  : 'opacity-70 hover:opacity-100'
-            }`}
-            style={
-              !showAuthWarn
-                ? { backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }
-                : undefined
-            }
-            title={authStatus?.message || '查看 Pi Agent 授权与系统状态'}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                authState === 'expired'
-                  ? 'bg-rose-500'
-                  : showAuthWarn
-                    ? 'bg-amber-500'
-                    : 'bg-emerald-500'
-              }`}
-            />
-            {authPillLabel}
-          </button>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="rounded-full border p-1.5 opacity-65 hover:opacity-100"
-            style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-            aria-label="设置"
-            title="设置"
-          >
-            <Settings className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </header>
-
       {/* Search-engine centered workspace */}
       <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center gap-5 px-4 pb-16 pt-4 sm:pt-8">
         <div className="text-center space-y-1.5">
