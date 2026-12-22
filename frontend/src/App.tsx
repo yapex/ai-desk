@@ -188,7 +188,8 @@ export default function App() {
   const [searchInitialQ, setSearchInitialQ] = useState('')
   const [searchTriggerCounter, setSearchTriggerCounter] = useState(0)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'backends' | 'routing' | 'filings' | 'wikis'>('backends')
+  const [settingsTab, setSettingsTab] = useState<'backends' | 'routing' | 'filings' | 'wikis' | 'agent'>('backends')
+  const [publishingRun, setPublishingRun] = useState(false)
   const [updateNotice, setUpdateNotice] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [infoToast, setInfoToast] = useState<{
@@ -1705,6 +1706,24 @@ export default function App() {
               if (quote) setPendingQuote(quote)
               if (q) setPendingQuestion(q)
               setModalMode('maximized')
+            }}
+            publishing={publishingRun}
+            onPublish={(runId) => {
+              setPublishingRun(true)
+              void api
+                .publishResearchRun(runId, { wiki_id: activeWikiId })
+                .then((res) => {
+                  const firstId = res.runs?.[0]?.id
+                  notifyToast(
+                    `已合规归档 ${res.runs?.length || 0} 份正式报告到知识库`,
+                    firstId ? '查看 Diff/回滚' : undefined,
+                    firstId ? () => handleOpenIngestReport(firstId) : undefined
+                  )
+                  void loadRadar()
+                  if (activeWikiId) void handleWikiMutated(activeWikiId)
+                })
+                .catch((err) => reportError('验收归档失败', err))
+                .finally(() => setPublishingRun(false))
             }}
           />
         ) : activeTab === 'wiki' ? (

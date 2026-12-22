@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import (
+    DEFAULT_CURATOR_PREFS,
     DEFAULT_FILING_PREFS,
     FILING_CATEGORIES,
     FILING_SCAN_MODES,
@@ -88,6 +89,8 @@ CREATE TABLE IF NOT EXISTS qa_threads (
     t3_thread_id TEXT,
     t3_thread_link TEXT,
     gd_conv_id TEXT,
+    curated_message_count INTEGER NOT NULL DEFAULT 0,
+    curated_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -241,6 +244,22 @@ CREATE TABLE IF NOT EXISTS research_steps (
 
 CREATE INDEX IF NOT EXISTS idx_research_steps_run
 ON research_steps(run_id);
+
+CREATE TABLE IF NOT EXISTS curation_runs (
+    id TEXT PRIMARY KEY,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    mode TEXT NOT NULL DEFAULT 'inbox_review',
+    scanned_threads INTEGER NOT NULL DEFAULT 0,
+    extracted_count INTEGER NOT NULL DEFAULT 0,
+    items_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'done',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_curation_runs_created
+ON curation_runs(created_at DESC);
 """
 
 
@@ -1850,3 +1869,152 @@ class DeskStore:
                 (run_id, step_key),
             ).fetchone()
         return self._serialize_research_step(row)
+
+    # ---------- Nightly Curator (M4) ----------
+
+    @staticmethod
+    def _sanitize_curator_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
+        merged = dict(DEFAULT_CURATOR_PREFS)
+        if isinstance(raw, dict):
+            if "enabled" in raw:
+                merged["enabled"] = bool(raw["enabled"])
+            mode = str(raw.get("mode") or merged["mode"]).strip().lower()
+            if mode in ("inbox_review", "auto_apply"):
+                merged["mode"] = mode
+            tw = str(raw.get("target_wiki_id") or "").strip()
+            if tw and WIKI_ID_RE.match(tw):
+                merged["target_wiki_id"] = tw
+            if "min_messages" in raw:
+                try:
+                    merged["min_messages"] = max(1, min(20, int(raw["min_messages"])))
+                except (TypeError, ValueError):
+                    pass
+            sh = str(raw.get("schedule_hint") or "").strip()
+            if sh:
+                merged["schedule_hint"] = sh[:32]
+        return merged
+
+    def get_curator_prefs(self) -> dict[str, Any]:
+        raw = self.get_setting("curator_prefs", {})
+        return self._sanitize_curator_prefs(raw if isinstance(raw, dict) else {})
+
+    def save_curator_prefs(self, prefs: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_curator_prefs()
+        current.update(prefs or {})
+        clean = self._sanitize_curator_prefs(current)
+        self.set_setting("curator_prefs", clean)
+        return clean
+
+    def list_uncurated_qa_threads(self, *, min_messages: int = 2, limit: int = 30) -> list[dict[str, Any]]:
+        """Return threads with new messages past curated_message_count and >= min_messages done turns."""
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*,
+                    (SELECT COUNT(*) FROM qa_messages m WHERE m.thread_id = t.id) AS msg_cnt,
+                    (SELECT COUNT(*) FROM qa_messages m WHERE m.thread_id = t.id AND m.role = 'assistant' AND m.status = 'done') AS done_asst_cnt
+                FROM qa_threads t
+                WHERE (SELECT COUNT(*) FROM qa_messages m WHERE m.thread_id = t.id) > COALESCE(t.curated_message_count, 0)
+                ORDER BY t.updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(int(limit), 100)),),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                if int(r["done_asst_cnt"] or 0) < max(1, int(min_messages)):
+                    continue
+                mrows = conn.execute(
+                    "SELECT * FROM qa_messages WHERE thread_id = ? ORDER BY created_at ASC",
+                    (r["id"],),
+                ).fetchall()
+                t = self._serialize_thread(r, int(r["msg_cnt"] or 0))
+                t["curated_message_count"] = int(r["curated_message_count"] or 0)
+                t["curated_at"] = r["curated_at"]
+                t["messages"] = [self._serialize_message(mr) for mr in mrows]
+                out.append(t)
+        return out
+
+    def mark_thread_curated(self, thread_id: str, message_count: int) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE qa_threads SET curated_message_count = ?, curated_at = ? WHERE id = ?",
+                (int(message_count), utc_now_iso(), thread_id),
+            )
+
+    def create_curation_run(
+        self,
+        *,
+        trigger: str,
+        mode: str,
+        scanned_threads: int,
+        extracted_count: int,
+        items: list[dict[str, Any]],
+        status: str = "done",
+        error: str = "",
+    ) -> dict[str, Any]:
+        rid = f"cur-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO curation_runs (
+                    id, trigger, mode, scanned_threads, extracted_count,
+                    items_json, status, error, created_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    trigger,
+                    mode,
+                    int(scanned_threads),
+                    int(extracted_count),
+                    json.dumps(items, ensure_ascii=False),
+                    status,
+                    (error or "")[:500],
+                    now,
+                    now,
+                ),
+            )
+        return {
+            "id": rid,
+            "trigger": trigger,
+            "mode": mode,
+            "scanned_threads": int(scanned_threads),
+            "extracted_count": int(extracted_count),
+            "items": items,
+            "status": status,
+            "error": error,
+            "created_at": now,
+            "finished_at": now,
+        }
+
+    def list_curation_runs(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM curation_runs ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(int(limit), 100)),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                items = json.loads(r["items_json"] or "[]")
+                if not isinstance(items, list):
+                    items = []
+            except (TypeError, json.JSONDecodeError):
+                items = []
+            out.append(
+                {
+                    "id": r["id"],
+                    "trigger": r["trigger"],
+                    "mode": r["mode"],
+                    "scanned_threads": int(r["scanned_threads"] or 0),
+                    "extracted_count": int(r["extracted_count"] or 0),
+                    "items": items,
+                    "status": r["status"],
+                    "error": r["error"] or "",
+                    "created_at": r["created_at"],
+                    "finished_at": r["finished_at"],
+                }
+            )
+        return out

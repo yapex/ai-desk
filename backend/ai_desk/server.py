@@ -82,6 +82,7 @@ from .llm import LLMAPIError, close_pooled_clients, list_remote_models, stream_l
 from .ir_downloader import IrDownloadManager, IrDownloadValidationError
 from .ir_materials_qa import detect_ir_suggestion
 from .intent_router import classify_desk_intent
+from .nightly_curator import run_nightly_curation
 from .pi_auth import PiAuthExpiredError, PiAuthManager
 from .research_orchestrator import ResearchOrchestrator
 from .qa_visuals import (
@@ -424,6 +425,23 @@ class StartResearchRunRequest(BaseModel):
     allow_fallback: bool = False
 
 
+class PublishResearchRunRequest(BaseModel):
+    wiki_id: str = ""
+    force: bool = False
+
+
+class UpdateCuratorPrefsRequest(BaseModel):
+    enabled: bool | None = None
+    mode: str | None = None
+    target_wiki_id: str | None = None
+    min_messages: int | None = None
+    schedule_hint: str | None = None
+
+
+class RunCuratorRequest(BaseModel):
+    mode: str | None = None
+
+
 def _sse_event(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -699,6 +717,85 @@ def create_app(
         if data is None:
             raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
         return data
+
+    @app.post("/api/research/runs/{run_id}/publish")
+    async def publish_research_run(run_id: str, req: PublishResearchRunRequest) -> dict[str, Any]:
+        bundle = research_orch.read_run_reports(run_id) or read_archive_reports(cfg, run_id)
+        if bundle is None:
+            raise HTTPException(status_code=404, detail=f"未找到可发布的投研报告包：{run_id}")
+        l0_val = bundle.get("l0_passed")
+        if l0_val is False and not req.force:
+            raise HTTPException(
+                status_code=400,
+                detail="L0 机械门禁未通过，已拦截正式发布；如需强行发布请显式确认 force=true。",
+            )
+        target_wid = (req.wiki_id or "").strip()
+        if not target_wid:
+            wikis = store.list_wikis()
+            target_wid = "yapex_ob" if any(w["id"] == "yapex_ob" for w in wikis) else (wikis[0]["id"] if wikis else "")
+        if not target_wid:
+            raise HTTPException(status_code=400, detail="未找到目标知识库")
+
+        company = str(bundle.get("company_name") or bundle.get("symbol") or run_id).strip()
+        period = str(bundle.get("period") or "最新").strip()
+        published_runs: list[dict[str, Any]] = []
+        for rep in bundle.get("reports") or []:
+            key = str(rep.get("key") or "")
+            if key not in ("3r", "risk", "teardown"):
+                continue
+            fixed_title = (
+                "3R分析"
+                if key == "3r"
+                else ("排雷报告" if key == "risk" else f"{period}财报拆解")
+            )
+            wb = await apply_writeback(
+                cfg,
+                store,
+                index_mgr,
+                wiki_id=target_wid,
+                intent="new_topic",
+                title=f"{company}-{fixed_title}",
+                markdown=str(rep.get("content") or ""),
+                page_type="report",
+                category="财报报告",
+                company=company,
+                target_name=fixed_title,
+                tags=[company, key],
+                sources=[f"会话:ai-desk/research/{run_id}"],
+                summary=f"{company} {period} {rep.get('label') or key} 正式验收归档",
+            )
+            published_runs.append(wb)
+        return {"ok": True, "runs": published_runs}
+
+    # ---------- Nightly Curator (M4) ----------
+
+    @app.get("/api/curator/status")
+    async def get_curator_status() -> dict[str, Any]:
+        prefs = store.get_curator_prefs()
+        pending = store.list_uncurated_qa_threads(min_messages=prefs["min_messages"], limit=50)
+        return {
+            "prefs": prefs,
+            "recent_runs": store.list_curation_runs(limit=15),
+            "pending_thread_count": len(pending),
+        }
+
+    @app.put("/api/curator/prefs")
+    async def update_curator_prefs(req: UpdateCuratorPrefsRequest) -> dict[str, Any]:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        store.save_curator_prefs(patch)
+        return await get_curator_status()
+
+    @app.post("/api/curator/run")
+    async def run_curator_now(req: RunCuratorRequest) -> dict[str, Any]:
+        rec = await run_nightly_curation(
+            cfg,
+            store,
+            inbox,
+            index_mgr,
+            trigger="manual",
+            mode_override=req.mode,
+        )
+        return {"run": rec}
 
     @app.get("/api/config")
     @app.get("/api/settings")
@@ -2599,6 +2696,35 @@ def bind_listen_sockets(endpoints: Sequence[tuple[str, int]]) -> list[socket.soc
 
 
 def main() -> None:
+    import sys as _sys
+
+    if len(_sys.argv) >= 2 and _sys.argv[1] == "curate-sessions":
+        cp = argparse.ArgumentParser(prog="ai-desk curate-sessions", description="Run nightly QA session curator")
+        cp.add_argument("--mode", choices=["inbox_review", "auto_apply"], default=None)
+        cp.add_argument("--json", action="store_true", dest="as_json")
+        cargs = cp.parse_args(_sys.argv[2:])
+        cfg = Settings()
+        store = DeskStore(cfg)
+        inbox = InboxStore(cfg)
+        index_mgr = WikiIndexManager()
+        rec = asyncio.run(
+            run_nightly_curation(
+                cfg,
+                store,
+                inbox,
+                index_mgr,
+                trigger="cron",
+                mode_override=cargs.mode,
+            )
+        )
+        if cargs.as_json:
+            print(json.dumps(rec, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"curate-sessions done: mode={rec['mode']} scanned={rec['scanned_threads']} extracted={rec['extracted_count']}"
+            )
+        return
+
     parser = argparse.ArgumentParser(description="AI Desk (AI 案头) web server")
     parser.add_argument("--host", default=None, help="Bind host (default AI_DESK_HOST or 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="Bind port (default AI_DESK_PORT or 8785)")

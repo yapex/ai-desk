@@ -7,9 +7,11 @@ import {
   FileSpreadsheet,
   KeyRound,
   Loader2,
+  Moon,
   Plus,
   RefreshCw,
   Route,
+  Sparkles,
   Star,
   Trash2,
   X,
@@ -17,7 +19,10 @@ import {
 import { api } from '../api/client'
 import { CURRENT_APP_BUILD, checkForAppUpdate } from '../utils/pwaUpdate'
 import type {
+  AgentAuthStatus,
   AppConfig,
+  CuratorPrefs,
+  CuratorStatusResponse,
   FilingAnnotationCategory,
   FilingPrefs,
   FilingScanMode,
@@ -40,7 +45,7 @@ import {
 interface SettingsModalProps {
   config: AppConfig
   wikis: WikiProfile[]
-  initialTab?: 'backends' | 'routing' | 'filings' | 'wikis'
+  initialTab?: 'backends' | 'routing' | 'filings' | 'wikis' | 'agent'
   onClose: () => void
   onUpdated: (cfg: AppConfig) => void
   onWikisUpdated: () => Promise<void>
@@ -149,7 +154,16 @@ export function SettingsModal({
   onWikisUpdated,
 }: SettingsModalProps) {
   const [initialPartition] = useState(() => partitionSettingsProfiles(config))
-  const [tab, setTab] = useState<'backends' | 'routing' | 'filings' | 'wikis'>(initialTab)
+  const [tab, setTab] = useState<'backends' | 'routing' | 'filings' | 'wikis' | 'agent'>(initialTab)
+  const [authStatus, setAuthStatus] = useState<AgentAuthStatus | null>(null)
+  const [curatorStatus, setCuratorStatus] = useState<CuratorStatusResponse | null>(null)
+  const [curatorBusy, setCuratorBusy] = useState(false)
+
+  useEffect(() => {
+    if (tab !== 'agent') return
+    void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
+    void api.getCuratorStatus().then(setCuratorStatus).catch(() => {})
+  }, [tab])
   const [profiles, setProfiles] = useState<DraftProfile[]>(() => initialPartition.profiles)
   const [defaultProfileId, setDefaultProfileId] = useState<string>(config.default_profile_id)
   const [taskRoutes, setTaskRoutes] = useState<LLMTaskRoutes>(() =>
@@ -365,6 +379,7 @@ export function SettingsModal({
                 ['routing', '场景路由', Route],
                 ['filings', '财报划线', FileSpreadsheet],
                 ['wikis', 'Wiki 挂载', Database],
+                ['agent', 'Agent 与沉淀', Sparkles],
               ] as const
             ).map(([id, label, Icon]) => (
               <button
@@ -1039,6 +1054,138 @@ export function SettingsModal({
               </div>
             </div>
           )}
+          {tab === 'agent' && (
+            <div className="space-y-5 text-xs">
+              <section
+                className="rounded-xl border p-4 space-y-2.5"
+                style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold">Pi 投研 Agent · Google 7 天授权守卫</div>
+                    <div className="opacity-65 mt-0.5">
+                      隔离配置目录运行，仅挂载投研 Skill 白名单，严禁直写双库。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 hover:bg-black/5"
+                    style={{ borderColor: 'var(--wd-border)' }}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    刷新状态
+                  </button>
+                </div>
+                <div className="rounded-lg border px-3 py-2" style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}>
+                  <div>
+                    状态：<strong>{authStatus?.status || '检查中…'}</strong>
+                    {authStatus?.remaining_hours != null ? `（预计剩余 ${authStatus.remaining_hours.toFixed(1)} 小时）` : ''}
+                  </div>
+                  <div className="opacity-70 mt-1">{authStatus?.message || ''}</div>
+                  <div className="opacity-60 mt-1">
+                    备用路由：<code>{authStatus?.fallback_provider || 'magpie'}/{authStatus?.fallback_model || 'group/senior'}</code>
+                  </div>
+                </div>
+              </section>
+
+              <section
+                className="rounded-xl border p-4 space-y-3"
+                style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Moon className="h-4 w-4 opacity-70" />
+                    <div>
+                      <div className="text-sm font-bold">夜间定时自动沉淀策略</div>
+                      <div className="opacity-65">CLI 调度命令：<code>ai-desk curate-sessions --json</code></div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={curatorBusy}
+                    onClick={async () => {
+                      setCuratorBusy(true)
+                      try {
+                        await api.runCuratorNow()
+                        const fresh = await api.getCuratorStatus()
+                        setCuratorStatus(fresh)
+                        setMessage({ text: '已执行一次会话萃取' })
+                      } catch (err) {
+                        setMessage({ text: err instanceof Error ? err.message : '萃取失败', isError: true })
+                      } finally {
+                        setCuratorBusy(false)
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 font-semibold text-white disabled:opacity-50"
+                    style={{ backgroundColor: 'var(--wd-accent)' }}
+                  >
+                    {curatorBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    立即扫描萃取一次
+                  </button>
+                </div>
+
+                {curatorStatus && (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="font-medium opacity-75">沉淀模式</span>
+                      <select
+                        value={curatorStatus.prefs.mode}
+                        onChange={(e) => {
+                          const mode = e.target.value as CuratorPrefs['mode']
+                          void api.updateCuratorPrefs({ mode }).then(setCuratorStatus)
+                        }}
+                        className="w-full rounded-lg border px-2.5 py-1.5"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      >
+                        <option value="inbox_review">收件箱次日 5 秒放行（默认安全）</option>
+                        <option value="auto_apply">自动落盘 + Git 一键回滚</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-medium opacity-75">目标知识库</span>
+                      <select
+                        value={curatorStatus.prefs.target_wiki_id}
+                        onChange={(e) => {
+                          void api.updateCuratorPrefs({ target_wiki_id: e.target.value }).then(setCuratorStatus)
+                        }}
+                        className="w-full rounded-lg border px-2.5 py-1.5"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      >
+                        {wikis.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.name} ({w.id})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                )}
+
+                <div className="text-[11px] opacity-70">
+                  待萃取会话：{curatorStatus?.pending_thread_count ?? 0} 个 · 最近记录：{curatorStatus?.recent_runs?.length ?? 0} 次
+                </div>
+                {curatorStatus?.recent_runs && curatorStatus.recent_runs.length > 0 && (
+                  <div className="space-y-1">
+                    {curatorStatus.recent_runs.slice(0, 4).map((r) => (
+                      <div
+                        key={r.id}
+                        className="flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px]"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      >
+                        <span>
+                          {r.trigger === 'cron' ? '定时' : '手动'} · {r.mode} · 扫描 {r.scanned_threads} / 提炼 {r.extracted_count}
+                        </span>
+                        <span className="font-mono opacity-55">{r.created_at.slice(0, 16).replace('T', ' ')}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -1086,7 +1233,7 @@ export function SettingsModal({
             >
               关闭
             </button>
-            {tab !== 'wikis' && (
+            {tab !== 'wikis' && tab !== 'agent' && (
               <button
                 type="button"
                 disabled={saving}

@@ -163,6 +163,39 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
             """
         ),
     ),
+    (
+        7,
+        "nightly_curator_tables_and_watermarks",
+        "qa_threads",
+        lambda c: (
+            _ensure_columns(
+                c,
+                "qa_threads",
+                (
+                    ("curated_message_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("curated_at", "TEXT"),
+                ),
+            ),
+            c.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS curation_runs (
+                    id TEXT PRIMARY KEY,
+                    trigger TEXT NOT NULL DEFAULT 'manual',
+                    mode TEXT NOT NULL DEFAULT 'inbox_review',
+                    scanned_threads INTEGER NOT NULL DEFAULT 0,
+                    extracted_count INTEGER NOT NULL DEFAULT 0,
+                    items_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'done',
+                    error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_curation_runs_created
+                ON curation_runs(created_at DESC);
+                """
+            ),
+        ),
+    ),
 )
 
 
