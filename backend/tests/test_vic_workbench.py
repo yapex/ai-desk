@@ -277,6 +277,21 @@ def test_vic_workbench_endpoints_and_async_screener(
         assert r_ign.json()["counts"]["ignored"] == 1
         assert r_ign.json()["counts"]["actionable"] == 3
 
+        # Batch parallel all_pending=True screens remaining unscreened actionable items (600519)
+        r_all = client.post("/api/desk/vic/screen", json={"all_pending": True})
+        assert r_all.status_code == 200
+        all_job_id = r_all.json()["job"]["job_id"]
+        assert r_all.json()["job"]["total"] == 1
+        all_job = None
+        for _ in range(50):
+            all_job = client.get(f"/api/desk/vic/screen/{all_job_id}").json()["job"]
+            if all_job["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert all_job is not None and all_job["status"] == "done"
+        assert all_job["completed"] == 1
+        assert all_job["results"][0]["ticker"] == "600519"
+
         # Confirm vic-dig directory untouched
         after_files = sorted(p.relative_to(vic_dir).as_posix() for p in vic_dir.rglob("*") if p.is_file())
         assert after_files == before_files

@@ -705,7 +705,7 @@ export const api = {
       }
     ),
 
-  startVicScreen: (payload?: { idea_ids?: string[]; limit?: number }) =>
+  startVicScreen: (payload?: { idea_ids?: string[]; limit?: number; all_pending?: boolean }) =>
     reqJson<{ job: VicScreenJob }>('/api/desk/vic/screen', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -466,6 +466,7 @@ class UpdateVicItemRequest(BaseModel):
 class StartVicScreenRequest(BaseModel):
     idea_ids: list[str] | None = None
     limit: int = 3
+    all_pending: bool = False
 
 
 def _sse_event(event: str, data: Any) -> str:
@@ -793,6 +794,7 @@ def create_app(
         job = vic_screener.start_job(
             idea_ids=req.idea_ids,
             limit=req.limit,
+            all_pending=req.all_pending,
             yapex_snapshot=_get_yapex_snapshot(),
         )
         return {"job": job}

@@ -165,7 +165,7 @@ export function VicWorkbenchView({
     onClearInitialIdeaId?.()
   }, [initialIdeaId, openDetail, onClearInitialIdeaId])
 
-  // Poll active screening job every 2s
+  // Poll active screening job every 2s and refresh list incrementally as each item finishes
   useEffect(() => {
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current)
@@ -173,15 +173,16 @@ export function VicWorkbenchView({
     }
     if (!screenJob || screenJob.status !== 'running') return
 
+    const prevCompleted = screenJob.completed
     pollTimerRef.current = window.setTimeout(() => {
       void api
         .getVicScreenJob(screenJob.job_id)
         .then((res) => {
           setScreenJob(res.job)
-          if (res.job.status !== 'running') {
+          if (res.job.completed > prevCompleted || res.job.status !== 'running') {
             void loadList()
             onDataChanged?.()
-            if (detail && res.job.idea_ids.includes(detail.item.id)) {
+            if (detail && res.job.results.some((r) => r.idea_id === detail.item.id)) {
               void openDetail(detail.item.id)
             }
           }
@@ -197,16 +198,20 @@ export function VicWorkbenchView({
     }
   }, [screenJob, loadList, onDataChanged, detail, openDetail])
 
-  const handleStartScreen = async (ideaIds?: string[]) => {
+  const handleStartScreen = async (opts?: { ideaIds?: string[]; allPending?: boolean }) => {
     if (startingScreen || screenJob?.status === 'running') return
     setStartingScreen(true)
     setError(null)
     try {
-      const res = await api.startVicScreen(
-        ideaIds && ideaIds.length > 0 ? { idea_ids: ideaIds } : { limit: 3 }
-      )
+      const payload =
+        opts?.ideaIds && opts.ideaIds.length > 0
+          ? { idea_ids: opts.ideaIds }
+          : opts?.allPending
+            ? { all_pending: true }
+            : { limit: 3 }
+      const res = await api.startVicScreen(payload)
       setScreenJob(res.job)
-      if (ideaIds && ideaIds.length > 0) {
+      if (opts?.ideaIds && opts.ideaIds.length > 0) {
         setSelectedIds([])
       }
       if (res.job.status !== 'running') {
@@ -314,8 +319,15 @@ export function VicWorkbenchView({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            disabled={isScreening}
-            onClick={() => void handleStartScreen(selectedIds.length > 0 ? selectedIds : undefined)}
+            disabled={
+              isScreening ||
+              (selectedIds.length === 0 && (counts?.pending_actionable || 0) === 0)
+            }
+            onClick={() =>
+              void handleStartScreen(
+                selectedIds.length > 0 ? { ideaIds: selectedIds } : { allPending: true }
+              )
+            }
             className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-60"
             style={{
               borderColor: 'var(--wd-accent)',
@@ -330,7 +342,9 @@ export function VicWorkbenchView({
                 }`
               : selectedIds.length > 0
                 ? `AI 快筛选中 (${selectedIds.length})`
-                : 'AI 快筛前 3 篇'}
+                : (counts?.pending_actionable || 0) > 0
+                  ? `AI 补齐全部待筛 (${counts?.pending_actionable})`
+                  : '全部已快筛'}
           </button>
           {batches.length > 0 && (
             <button
@@ -636,7 +650,7 @@ export function VicWorkbenchView({
                           <button
                             type="button"
                             disabled={isScreening}
-                            onClick={() => void handleStartScreen([item.id])}
+                            onClick={() => void handleStartScreen({ ideaIds: [item.id] })}
                             className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:bg-black/5 disabled:opacity-50"
                             style={{ borderColor: 'var(--wd-border)' }}
                             title="调用大模型执行芒格门 + 五问快筛"
@@ -747,7 +761,7 @@ export function VicWorkbenchView({
                         <button
                           type="button"
                           disabled={isScreening}
-                          onClick={() => void handleStartScreen([detail.item.id])}
+                          onClick={() => void handleStartScreen({ ideaIds: [detail.item.id] })}
                           className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium hover:bg-black/5 disabled:opacity-50"
                           style={{ borderColor: 'var(--wd-border)' }}
                         >
@@ -845,12 +859,17 @@ export function VicWorkbenchView({
                 </div>
               ) : detail && detailMode === 'summary' ? (
                 <div className="space-y-4 text-xs leading-relaxed">
-                  {detail.item.one_liner && (
+                  {detail.item.one_liner ? (
                     <div>
                       <div className="mb-1 font-bold opacity-70">一句话生意模式</div>
                       <p>{detail.item.one_liner}</p>
                     </div>
-                  )}
+                  ) : detail.item.excerpt ? (
+                    <div>
+                      <div className="mb-1 font-bold opacity-70">作者摘要</div>
+                      <p className="opacity-85">{detail.item.excerpt}</p>
+                    </div>
+                  ) : null}
                   {detail.item.why_author && (
                     <div>
                       <div className="mb-1 font-bold opacity-70">作者核心论点</div>
@@ -892,6 +911,49 @@ export function VicWorkbenchView({
                           )
                         })}
                       </div>
+                    </div>
+                  ) : !detail.item.reason ? (
+                    <div className="space-y-4">
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-3"
+                        style={{ backgroundColor: 'var(--wd-accent-soft)', borderColor: 'var(--wd-accent)' }}
+                      >
+                        <div className="space-y-0.5">
+                          <div className="font-bold">尚未生成 AI 推荐理由与投资人五问</div>
+                          <div className="text-[11px] opacity-75">
+                            以下直接展示 VIC 原文；也可点击右侧按钮立即生成结构化推荐理由。
+                          </div>
+                        </div>
+                        {detail.item.workup_eligible && (
+                          <button
+                            type="button"
+                            disabled={isScreening}
+                            onClick={() => void handleStartScreen({ ideaIds: [detail.item.id] })}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60"
+                            style={{ backgroundColor: 'var(--wd-accent)' }}
+                          >
+                            {isScreening ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Wand2 className="h-3.5 w-3.5" />
+                            )}
+                            {isScreening ? '正在 AI 快筛…' : '立即 AI 快筛生成理由'}
+                          </button>
+                        )}
+                      </div>
+                      {detail.original_markdown && (
+                        <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--wd-border)' }}>
+                          <div className="text-[11px] font-bold opacity-65">VIC 原文</div>
+                          <article
+                            className={`wiki-prose ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
+                            style={{ fontSize: `${Math.min(prefs.font_size, 15)}px`, lineHeight: prefs.line_height }}
+                          >
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                              {detail.original_markdown}
+                            </ReactMarkdown>
+                          </article>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div
