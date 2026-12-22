@@ -448,27 +448,39 @@ async def enqueue_invest_workup_job(
     company_name: str = "",
     period: str = "",
     focus: str = "",
+    rings: list[str] | None = None,
+    bundle_path: str = "",
+    manifest_path: str = "",
+    prepare_materials: bool = True,
     fast: bool = True,
     submit_companion: bool = True,
     base_url: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Submit a 3-ring `invest.workup` job to GeminiDock daemon (P1 standard lane)."""
+    """Submit a 3-ring or subset-ring `invest.workup` job to GeminiDock daemon (P1 standard lane)."""
     sym = (symbol or "").strip()
     if not sym:
         raise GeminiDockError("缺少标的 symbol")
     url = resolve_gemini_dock_url(settings, base_url)
-    label = f"{company_name or sym} {period or '最新'} 三件套".strip()[:80]
+    ring_label = "三件套" if (not rings or len(rings) >= 3) else "/".join(rings)
+    label = f"{company_name or sym} {period or '最新'} {ring_label}".strip()[:80]
     payload: dict[str, Any] = {
         "symbol": sym,
         "company_name": (company_name or "").strip(),
         "period": (period or "").strip(),
         "focus": (focus or "").strip(),
         "fast": bool(fast),
+        "prepare_materials": bool(prepare_materials),
         "auto_archive": True,
         "render_html": True,
         "submit_companion": bool(submit_companion),
     }
+    if rings:
+        payload["rings"] = list(rings)
+    if bundle_path and bundle_path.strip():
+        payload["bundle_path"] = bundle_path.strip()
+    if manifest_path and manifest_path.strip():
+        payload["manifest_path"] = manifest_path.strip()
     body = {
         "task_type": "invest.workup",
         "priority": 1,

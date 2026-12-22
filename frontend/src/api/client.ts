@@ -695,7 +695,7 @@ export const api = {
     user_prompt?: string
     intent_kind?: string
     steps: string[]
-    engine?: 'geminidock' | 'pi'
+    engine?: 'hybrid' | 'geminidock' | 'pi'
     allow_fallback?: boolean
   }) =>
     reqJson<{ run: ResearchRunRecord }>('/api/research/runs', {

@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
+  Clock,
   Loader2,
   Play,
   Square,
@@ -10,7 +12,7 @@ import {
   BookOpen,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { ResearchDraftPlan, ResearchRunRecord } from '../types'
+import type { ExistingAnalysisHint, ResearchDraftPlan, ResearchRunRecord } from '../types'
 
 interface ResearchFlowCardProps {
   query: string
@@ -20,15 +22,30 @@ interface ResearchFlowCardProps {
   starting: boolean
   error: string | null
   onCancelCard: () => void
-  onConfirmStart: (steps: string[], engine: 'geminidock' | 'pi') => void
+  onConfirmStart: (steps: string[], engine: 'hybrid' | 'geminidock' | 'pi') => void
+  onOpenExistingReport?: (hint: ExistingAnalysisHint) => void
   onRunUpdated: (run: ResearchRunRecord) => void
   onOpenReports: (run: ResearchRunRecord) => void
 }
 
-function inferEngine(steps: string[]): 'geminidock' | 'pi' {
+function inferEngine(steps: string[]): 'hybrid' | 'geminidock' | 'pi' {
   const s = new Set(steps)
-  if (s.has('3r') && s.has('risk') && s.has('teardown')) return 'geminidock'
+  if (s.has('3r') || s.has('risk') || s.has('teardown')) return 'hybrid'
   return 'pi'
+}
+
+function engineBadgeLabel(engine: string): string {
+  if (engine === 'hybrid') return 'Pi (Helium xhigh) 备料 → GeminiDock 分析'
+  if (engine === 'geminidock') return 'GeminiDock（0 API 费）'
+  return 'Pi Agent (Helium xhigh)'
+}
+
+function formatDurationSec(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec))
+  if (s < 60) return `${s} 秒`
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  return `${m} 分 ${rem} 秒`
 }
 
 export function ResearchFlowCard({
@@ -40,17 +57,19 @@ export function ResearchFlowCard({
   error,
   onCancelCard,
   onConfirmStart,
+  onOpenExistingReport,
   onRunUpdated,
   onOpenReports,
 }: ResearchFlowCardProps) {
   const [selected, setSelected] = useState<string[]>(plan.selected_steps)
   const [cancelling, setCancelling] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
     setSelected(plan.selected_steps)
   }, [plan.symbol, plan.period, plan.intent_kind, plan.selected_steps.join(',')])
 
-  // Poll active run while running
+  // Poll active run & tick heartbeat clock while running
   useEffect(() => {
     if (!activeRun || activeRun.status !== 'running') return
     const timer = window.setInterval(() => {
@@ -58,9 +77,23 @@ export function ResearchFlowCard({
         .getResearchRun(activeRun.id)
         .then((res) => onRunUpdated(res.run))
         .catch(() => {})
-    }, 1800)
-    return () => window.clearInterval(timer)
+    }, 2500)
+    const tick = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => {
+      window.clearInterval(timer)
+      window.clearInterval(tick)
+    }
   }, [activeRun?.id, activeRun?.status, onRunUpdated])
+
+  const existingHint = plan.existing_analysis || null
+  const elapsedSec =
+    activeRun && activeRun.created_at
+      ? Math.max(0, (nowMs - Date.parse(activeRun.created_at)) / 1000)
+      : 0
+  const heartbeatAgeSec =
+    activeRun && activeRun.updated_at
+      ? Math.max(0, (nowMs - Date.parse(activeRun.updated_at)) / 1000)
+      : 0
 
   const effEngine = inferEngine(selected)
   const toggleStep = (key: string) => {
@@ -128,23 +161,49 @@ export function ResearchFlowCard({
             </div>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold whitespace-nowrap ${
-                effEngine === 'geminidock'
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
-                  : 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'
+                (activeRun ? activeRun.engine : effEngine) === 'pi'
+                  ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'
+                  : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
               }`}
             >
               {activeRun
-                ? activeRun.engine === 'geminidock'
-                  ? '引擎：GeminiDock'
-                  : '引擎：Pi Agent'
-                : effEngine === 'geminidock'
-                  ? '自动路由：GeminiDock（0 API费）'
-                  : '自动路由：Pi 投研 Agent'}
+                ? `引擎：${engineBadgeLabel(activeRun.engine)}`
+                : `自动路由：${engineBadgeLabel(effEngine)}`}
             </span>
           </div>
 
           {!activeRun ? (
             <>
+              {existingHint && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                    existingHint.recommend_skip
+                      ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-100'
+                      : 'border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-700/60 dark:bg-sky-950/40 dark:text-sky-100'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-semibold">
+                        {existingHint.recommend_skip ? '近期已有相同分析（可跳过重跑）' : 'Skill 版本已更新（建议重跑）'}
+                      </div>
+                      <div className="mt-0.5 text-[11px] opacity-85">{existingHint.message}</div>
+                    </div>
+                  </div>
+                  {onOpenExistingReport && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenExistingReport(existingHint)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-stone-900 shadow-xs ring-1 ring-black/10 hover:bg-white"
+                    >
+                      <BookOpen className="h-3 w-3" />
+                      直接查看已有报告
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {plan.available_steps.map((opt) => {
                   const isOn = selected.includes(opt.key)
@@ -189,7 +248,7 @@ export function ResearchFlowCard({
                 style={{ borderColor: 'var(--wd-border)' }}
               >
                 <span className="text-[11px] opacity-60">
-                  点击确认前不会启动下载或消耗算力；全三件套自动走 GeminiDock，单件走隔离 Pi Agent
+                  点击确认前不会启动下载或消耗算力；数据准备走 Pi Agent (Helium xhigh)，分析交由 GeminiDock（0 API 费）
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -208,13 +267,30 @@ export function ResearchFlowCard({
                     style={{ backgroundColor: 'var(--wd-accent)' }}
                   >
                     {starting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                    一键确认，开始执行
+                    {existingHint?.recommend_skip ? '仍要重新执行' : '一键确认，开始执行'}
                   </button>
                 </div>
               </div>
             </>
           ) : (
             <div className="space-y-3">
+              {activeRun.status === 'running' && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--wd-surface-soft)',
+                    borderColor: 'var(--wd-border)',
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Clock className="h-3.5 w-3.5 opacity-65" />
+                    当前阶段：{activeRun.current_step || '初始化'} · 已用时 {formatDurationSec(elapsedSec)}
+                  </span>
+                  <span className="opacity-65">
+                    最近活动 {formatDurationSec(heartbeatAgeSec)} 前
+                  </span>
+                </div>
+              )}
               <div className="space-y-2">
                 {(activeRun.step_records || []).map((st) => (
                   <div

@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from .config import Settings
+from .desk_radar import find_recent_matching_analysis, read_current_skill_versions
 from .ir_materials_qa import (
     _match_code_in_text,
     detect_requested_periods,
@@ -55,19 +56,21 @@ _QA_ONLY_KW = ("巴菲特", "怎么看", "为什么", "库里", "笔记", "最�
 
 def recommend_engine_for_steps(selected_steps: list[str]) -> tuple[str, str]:
     s = set(selected_steps)
-    if {"3r", "risk", "teardown"}.issubset(s):
+    if s.intersection({"3r", "risk", "teardown"}):
         return (
-            "geminidock",
-            "已包含完整三件套，默认路由至 GeminiDock（A2-Safe 零 API 费、不可变归档）",
+            "hybrid",
+            "Pi Agent (Helium xhigh) 负责数据准备，GeminiDock 负责实际分析（0 API 费、不可变归档）",
         )
     return (
         "pi",
-        "单件 / 按需组合，默认路由至隔离 Pi 投研 Agent（不占 Gemini.app 槽位、实时流式可见工具轨迹）",
+        "纯数据备料，默认路由至隔离 Pi Agent (Helium xhigh)",
     )
 
 
 def _build_draft_plan(
     *,
+    settings: Settings | None = None,
+    store: Any | None = None,
     symbol: str,
     canonical_code: str,
     company_name: str,
@@ -84,6 +87,19 @@ def _build_draft_plan(
         for item in FLOW_STEP_CATALOG
     ]
     engine, note = recommend_engine_for_steps(selected_steps)
+    skill_versions = read_current_skill_versions(settings) if settings is not None else {}
+    existing = (
+        find_recent_matching_analysis(
+            settings,
+            store,
+            canonical_code=canonical_code,
+            company_name=company_name,
+            period=period,
+            steps=selected_steps,
+        )
+        if settings is not None
+        else None
+    )
     return {
         "symbol": symbol,
         "canonical_code": canonical_code,
@@ -94,6 +110,8 @@ def _build_draft_plan(
         "available_steps": available,
         "recommended_engine": engine,
         "engine_note": note,
+        "skill_versions": skill_versions,
+        "existing_analysis": existing,
     }
 
 
@@ -102,6 +120,7 @@ def classify_desk_intent(
     *,
     text: str,
     extra_company: dict[str, Any] | None = None,
+    store: Any | None = None,
 ) -> dict[str, Any]:
     """Classify natural-language omnibox input into general_qa / research_precise / research_broad."""
     query = (text or "").strip()
@@ -145,6 +164,8 @@ def classify_desk_intent(
             "query": query,
             "reason": reason,
             "draft_plan": _build_draft_plan(
+                settings=settings,
+                store=store,
                 symbol=cli_sym or raw_name,
                 canonical_code=canon,
                 company_name=raw_name,
@@ -217,6 +238,8 @@ def classify_desk_intent(
             "query": query,
             "reason": f"识别为「{short_name}」完整三件套请求，确认后启动。",
             "draft_plan": _build_draft_plan(
+                settings=settings,
+                store=store,
                 symbol=cli_sym,
                 canonical_code=canon,
                 company_name=short_name,
@@ -240,6 +263,8 @@ def classify_desk_intent(
             "query": query,
             "reason": f"指令明确：已为「{short_name}」默认选中对应环节，可一键确认或微调。",
             "draft_plan": _build_draft_plan(
+                settings=settings,
+                store=store,
                 symbol=cli_sym,
                 canonical_code=canon,
                 company_name=short_name,

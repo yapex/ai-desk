@@ -15,6 +15,7 @@ from .config import DEFAULT_INVEST_SKILLS, Settings
 from .pi_auth import ensure_pi_route_ready
 
 STEP_SKILL_MAP: dict[str, tuple[str, ...]] = {
+    "prep": ("invest-shared", "data-pipeline"),
     "3r": ("invest-shared", "3r-framework"),
     "risk": ("invest-shared", "risk-scan"),
     "teardown": ("invest-shared", "earnings-teardown"),
@@ -86,6 +87,7 @@ def build_pi_command(
     session_id: str,
     provider: str,
     model: str,
+    thinking: str | None = None,
     skills: tuple[str, ...] = DEFAULT_INVEST_SKILLS,
     read_only_tools: bool = False,
 ) -> list[str]:
@@ -117,6 +119,9 @@ def build_pi_command(
     if read_only_tools:
         cmd.extend(["--tools", "read,bash,grep,find,ls"])
     cmd.extend(["--provider", provider, "--model", model])
+    eff_thinking = (thinking if thinking is not None else settings.pi_thinking).strip()
+    if eff_thinking and eff_thinking.lower() != "off":
+        cmd.extend(["--thinking", eff_thinking])
     cmd.extend(["--append-system-prompt", ISOLATED_SYSTEM_REDLINES])
     cmd.extend(["--mode", "json", "-p", prompt])
     return cmd
@@ -242,6 +247,7 @@ async def run_pi_json_turn(
     session_id: str | None = None,
     provider: str | None = None,
     model: str | None = None,
+    thinking: str | None = None,
     skills: tuple[str, ...] = DEFAULT_INVEST_SKILLS,
     read_only_tools: bool = False,
     allow_fallback: bool = False,
@@ -270,6 +276,7 @@ async def run_pi_json_turn(
         session_id=sid,
         provider=eff_provider,
         model=eff_model,
+        thinking=thinking,
         skills=skills,
         read_only_tools=read_only_tools,
     )

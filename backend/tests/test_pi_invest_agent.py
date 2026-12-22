@@ -268,3 +268,18 @@ async def test_run_pi_json_turn_handles_large_json_line_over_64k(tmp_path: Path)
     )
     assert res["ok"] is True
     assert res["reply"] == "大行事件后正常完成"
+
+
+def test_build_pi_command_defaults_to_helium_xhigh_thinking(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=tmp_path / "state", pi_bin="/usr/bin/pi")
+    cmd = build_pi_command(
+        cfg,
+        prompt="prepare data",
+        session_id="s-h",
+        provider=cfg.pi_provider,
+        model=cfg.pi_model,
+    )
+    assert cfg.pi_model == "gemini-helium"
+    assert cfg.pi_thinking == "xhigh"
+    assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "gemini-helium"
+    assert "--thinking" in cmd and cmd[cmd.index("--thinking") + 1] == "xhigh"

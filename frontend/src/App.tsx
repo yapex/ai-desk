@@ -99,7 +99,7 @@ export default function App() {
     starting: boolean
     error: string | null
   } | null>(null)
-  const pendingFallbackRetryRef = useRef<{ steps: string[]; engine: 'geminidock' | 'pi' } | null>(null)
+  const pendingFallbackRetryRef = useRef<{ steps: string[]; engine: 'hybrid' | 'geminidock' | 'pi' } | null>(null)
   const [vicDetail, setVicDetail] = useState<VicDigestDetail | null>(null)
   const [vicLoading, setVicLoading] = useState(false)
   const [vicError, setVicError] = useState<string | null>(null)
@@ -640,7 +640,7 @@ export default function App() {
   )
 
   const handleConfirmStartResearch = useCallback(
-    async (steps: string[], engine: 'geminidock' | 'pi', allowFallback = false) => {
+    async (steps: string[], engine: 'hybrid' | 'geminidock' | 'pi', allowFallback = false) => {
       if (!flowState) return
       setFlowState((prev) => (prev ? { ...prev, starting: true, error: null } : prev))
       try {
@@ -1648,6 +1648,25 @@ export default function App() {
               void loadRadar()
             }}
             onConfirmStart={(steps, engine) => void handleConfirmStartResearch(steps, engine, false)}
+            onOpenExistingReport={(hint) => {
+              void openRecentResearch({
+                id: hint.run_id,
+                source: hint.source,
+                run_id: hint.run_id,
+                symbol: flowState.plan.symbol,
+                company_dir: flowState.plan.canonical_code,
+                company_name: flowState.plan.company_name,
+                period: hint.period,
+                as_of: hint.as_of,
+                engine: hint.engine || 'hybrid',
+                model: hint.engine || 'hybrid',
+                status: hint.source === 'local' ? 'done' : 'archived',
+                l0_passed: hint.l0_passed,
+                created_at: hint.as_of,
+                updated_at: hint.as_of,
+                archive_dir: '',
+              })
+            }}
             onRunUpdated={(run) => {
               setFlowState((prev) => (prev ? { ...prev, activeRun: run } : prev))
               if (run.status === 'done' || run.status === 'error' || run.status === 'cancelled') {

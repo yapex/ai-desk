@@ -803,7 +803,7 @@ export interface RecentResearchItem {
   company_name: string
   period: string
   as_of: string
-  engine: 'geminidock' | 'pi' | string
+  engine: 'hybrid' | 'geminidock' | 'pi' | string
   model: string
   status: string
   current_step?: string
@@ -919,6 +919,24 @@ export interface ResearchFlowStepOption {
   default_selected: boolean
 }
 
+export interface ExistingAnalysisHint {
+  run_id: string
+  source: 'local' | 'geminidock'
+  period: string
+  as_of: string
+  days_ago: number | null
+  engine: string
+  l0_passed: boolean | null
+  covered_steps: string[]
+  prev_skill_versions: Record<string, string>
+  current_skill_versions: Record<string, string>
+  version_known: boolean
+  skill_changed: boolean
+  changed_skills: string[]
+  recommend_skip: boolean
+  message: string
+}
+
 export interface ResearchDraftPlan {
   symbol: string
   canonical_code: string
@@ -927,8 +945,10 @@ export interface ResearchDraftPlan {
   intent_kind: 'precise' | 'broad' | 'vic'
   selected_steps: string[]
   available_steps: ResearchFlowStepOption[]
-  recommended_engine: 'geminidock' | 'pi'
+  recommended_engine: 'hybrid' | 'geminidock' | 'pi'
   engine_note: string
+  skill_versions?: Record<string, string>
+  existing_analysis?: ExistingAnalysisHint | null
 }
 
 export interface DeskIntentResponse {
@@ -961,7 +981,7 @@ export interface ResearchRunRecord {
   user_prompt: string
   intent_kind: string
   steps: string[]
-  engine: 'geminidock' | 'pi'
+  engine: 'hybrid' | 'geminidock' | 'pi'
   status: 'running' | 'done' | 'error' | 'cancelled'
   current_step: string
   gd_job_id: string

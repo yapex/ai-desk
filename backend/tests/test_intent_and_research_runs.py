@@ -30,18 +30,18 @@ def test_intent_router_separates_general_precise_and_broad(tmp_path: Path) -> No
     g2 = classify_desk_intent(cfg, text="巴菲特怎么看苹果的资本配置与回购？")
     assert g2["kind"] == "general_qa"
 
-    # 2) Precise single-step research -> only prep + teardown + auto_notify -> Pi engine
+    # 2) Precise single-step research -> prep + teardown + auto_notify -> hybrid (Pi prep -> GeminiDock analysis)
     p = classify_desk_intent(cfg, text="帮我拆解腾讯最新一期财报")
     assert p["kind"] == "research_precise"
     assert p["draft_plan"]["canonical_code"] == "hk00700"
     assert p["draft_plan"]["selected_steps"] == ["prep", "teardown", "auto_notify"]
-    assert p["draft_plan"]["recommended_engine"] == "pi"
+    assert p["draft_plan"]["recommended_engine"] == "hybrid"
 
-    # 3) Broad company research -> full 3-piece default -> GeminiDock engine
+    # 3) Broad company research -> full 3-piece default -> hybrid engine
     b = classify_desk_intent(cfg, text="我要分析腾讯这家公司")
     assert b["kind"] == "research_broad"
     assert set(["prep", "3r", "risk", "teardown"]).issubset(set(b["draft_plan"]["selected_steps"]))
-    assert b["draft_plan"]["recommended_engine"] == "geminidock"
+    assert b["draft_plan"]["recommended_engine"] == "hybrid"
 
     # 4) VIC handoff -> configurable full 3-piece
     v = classify_desk_intent(
@@ -95,7 +95,7 @@ def test_research_run_requires_explicit_confirm_and_runs_pi_with_l0_gate(
     assert ri.json()["kind"] == "research_precise"
     assert calls == []
 
-    # Explicit confirmation starts the run
+    # Explicit confirmation starts the standalone Pi run
     rs = client.post(
         "/api/research/runs",
         json={
@@ -104,6 +104,7 @@ def test_research_run_requires_explicit_confirm_and_runs_pi_with_l0_gate(
             "period": "2026Q3",
             "intent_kind": "precise",
             "steps": ["prep", "teardown", "auto_notify"],
+            "engine": "pi",
         },
     )
     assert rs.status_code == 200
@@ -171,6 +172,7 @@ def test_research_run_routes_full_3piece_to_geminidock(
             "company_name": "标普全球",
             "period": "2026Q3",
             "steps": ["prep", "3r", "risk", "teardown", "auto_notify"],
+            "engine": "geminidock",
         },
     )
     assert rs.status_code == 200
@@ -379,6 +381,7 @@ def test_research_run_marks_running_step_error_on_unhandled_exception(
             "period": "2026Q3",
             "intent_kind": "precise",
             "steps": ["prep", "teardown"],
+            "engine": "pi",
         },
     )
     assert rs.status_code == 200
@@ -397,3 +400,163 @@ def test_research_run_marks_running_step_error_on_unhandled_exception(
     assert td_step["status"] == "error"
     assert td_step["finished_at"] is not None
     assert "boom: stream overflow" in td_step["log_tail"]
+
+
+def test_hybrid_pipeline_runs_pi_prep_then_geminidock_subset_rings_with_auto_notify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    skills_root = tmp_path / "skills"
+    td_dir = skills_root / "earnings-teardown"
+    td_dir.mkdir(parents=True)
+    (td_dir / "SKILL.md").write_text("---\nname: earnings-teardown\nversion: 4.2.1\n---\n", encoding="utf-8")
+
+    arch_dir = tmp_path / "archive"
+    arch_dir.mkdir()
+    run_arch = arch_dir / "hk09961_2026Q3__hyb"
+    (run_arch / "reports").mkdir(parents=True)
+    (run_arch / "reports" / "03_teardown_hk09961.md").write_text("# 携程 2026Q3", encoding="utf-8")
+
+    captured_gd: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/jobs":
+            body = json.loads(req.content.decode("utf-8"))
+            captured_gd.append(body)
+            return httpx.Response(202, json={"ok": True, "job": {"job_id": "gd-hyb-1", "status": "queued"}})
+        if req.method == "GET" and req.url.path == "/v1/jobs/gd-hyb-1":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "job": {
+                        "job_id": "gd-hyb-1",
+                        "status": "done",
+                        "result": {"archive_dir": str(run_arch), "l0_passed": True},
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async def auth_ok(_b: str, _p: str):
+        return 0, json.dumps({"status": "ready"}), ""
+
+    async def prep_fn(spec: dict):
+        wd = Path(spec["work_dir"])
+        b = wd / "bundle.json"
+        m = wd / "bundle_manifest.json"
+        b.write_text("{}", encoding="utf-8")
+        m.write_text("{}", encoding="utf-8")
+        return {"ok": True, "bundle_path": str(b), "manifest_path": str(m), "log_tail": "prep ok"}
+
+    cfg = Settings(data_dir=tmp_path / "state", gemini_dock_archive_dir=arch_dir, invest_skills_dir=skills_root)
+    client = TestClient(
+        create_app(
+            cfg,
+            pi_auth_check_runner=auth_ok,
+            research_prep_runner=prep_fn,
+            gemini_dock_transport=httpx.MockTransport(handler),
+            gd_poll_interval_sec=0.01,
+        )
+    )
+    rs = client.post(
+        "/api/research/runs",
+        json={
+            "symbol": "09961.HK",
+            "company_name": "携程集团",
+            "period": "2026Q3",
+            "intent_kind": "precise",
+            "steps": ["prep", "teardown", "auto_notify"],
+        },
+    )
+    assert rs.status_code == 200
+    run_id = rs.json()["run"]["id"]
+    assert rs.json()["run"]["engine"] == "hybrid"
+
+    final = None
+    for _ in range(40):
+        final = client.get(f"/api/research/runs/{run_id}").json()["run"]
+        if final["status"] in ("done", "error", "cancelled"):
+            break
+        asyncio.run(asyncio.sleep(0.03))
+    assert final is not None and final["status"] == "done"
+    assert len(captured_gd) == 1
+    gd_payload = captured_gd[0]["payload"]
+    assert gd_payload["rings"] == ["teardown"]
+    assert gd_payload["prepare_materials"] is False
+    assert gd_payload["bundle_path"].endswith("bundle.json")
+    assert gd_payload["manifest_path"].endswith("bundle_manifest.json")
+    assert final["l0_summary"]["skill_versions"]["teardown"] == "4.2.1"
+    notify_step = [s for s in final["step_records"] if s["step_key"] == "auto_notify"][0]
+    assert notify_step["status"] == "done"
+
+
+def test_intent_router_detects_existing_analysis_and_skill_version_change(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    td_dir = skills_root / "earnings-teardown"
+    td_dir.mkdir(parents=True)
+    skill_md = td_dir / "SKILL.md"
+    skill_md.write_text("---\nname: earnings-teardown\nversion: 4.2.1\n---\n", encoding="utf-8")
+
+    cfg = Settings(data_dir=tmp_path / "state", invest_skills_dir=skills_root)
+    store = DeskStore(cfg)
+    store.create_research_run(
+        run_id="run-prev",
+        symbol="09961.HK",
+        canonical_code="hk09961",
+        company_name="携程集团",
+        period="2026Q3",
+        user_prompt="拆解携程2026Q3",
+        intent_kind="precise",
+        steps=["prep", "teardown", "auto_notify"],
+        engine="hybrid",
+        status="done",
+        work_dir=str(tmp_path / "work"),
+    )
+    store.upsert_research_step(run_id="run-prev", step_key="teardown", label="财报拆解", status="done")
+    store.update_research_run(
+        "run-prev",
+        l0_summary={"all_passed": True, "skill_versions": {"teardown": "4.2.1"}},
+    )
+
+    same = classify_desk_intent(cfg, text="拆解携程 2026Q3 财报", store=store)
+    hint1 = same["draft_plan"]["existing_analysis"]
+    assert hint1 is not None
+    assert hint1["run_id"] == "run-prev"
+    assert hint1["skill_changed"] is False
+    assert hint1["recommend_skip"] is True
+
+    skill_md.write_text("---\nname: earnings-teardown\nversion: 4.3.0\n---\n", encoding="utf-8")
+    bumped = classify_desk_intent(cfg, text="拆解携程 2026Q3 财报", store=store)
+    hint2 = bumped["draft_plan"]["existing_analysis"]
+    assert hint2 is not None
+    assert hint2["skill_changed"] is True
+    assert hint2["changed_skills"] == ["teardown"]
+    assert hint2["recommend_skip"] is False
+
+
+def test_reconcile_interrupted_runs_closes_stale_running_run_and_step(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=tmp_path / "state")
+    store = DeskStore(cfg)
+    store.create_research_run(
+        run_id="run-stale",
+        symbol="09961.HK",
+        canonical_code="hk09961",
+        company_name="携程集团",
+        period="2026Q3",
+        user_prompt="test",
+        intent_kind="precise",
+        steps=["prep", "teardown"],
+        engine="hybrid",
+        status="running",
+        work_dir=str(tmp_path / "work"),
+    )
+    store.upsert_research_step(run_id="run-stale", step_key="prep", label="数据备料与原件", status="running")
+    orch = ResearchOrchestrator(cfg, store)
+    count = orch.reconcile_interrupted_runs()
+    assert count == 1
+    run = store.get_research_run("run-stale")
+    assert run is not None and run["status"] == "error"
+    assert "服务重启中断" in run["error"]
+    assert run["step_records"][0]["status"] == "error"

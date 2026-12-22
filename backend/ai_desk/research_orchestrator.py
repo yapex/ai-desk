@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -14,7 +15,7 @@ import httpx
 
 from .config import Settings
 from .db import DeskStore, utc_now_iso
-from .desk_radar import read_archive_reports
+from .desk_radar import read_archive_reports, read_current_skill_versions
 from .gemini_dock_bridge import (
     cancel_gemini_dock_job,
     enqueue_invest_workup_job,
@@ -41,7 +42,7 @@ STEP_LABELS: dict[str, str] = {
     "auto_notify": "完成后通知与待审入库",
 }
 
-EXEC_ORDER = ("prep", "3r", "risk", "teardown", "l2_blind")
+EXEC_ORDER = ("prep", "3r", "risk", "teardown", "l2_blind", "auto_notify")
 
 
 def _build_prep_cli_args(
@@ -102,6 +103,37 @@ class ResearchOrchestrator:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
 
+    def reconcile_interrupted_runs(self) -> int:
+        """Mark stale `running` runs/steps left by a crash or restart as `error`."""
+        now = utc_now_iso()
+        reconciled = 0
+        for run in self._store.list_research_runs(limit=100):
+            if str(run.get("status") or "") != "running":
+                continue
+            rid = str(run["id"])
+            for st in run.get("step_records") or []:
+                if st.get("status") == "running":
+                    prev_tail = str(st.get("log_tail") or "").strip()
+                    note = "服务重启中断，任务已自动收口"
+                    merged = (prev_tail + "\n" + note if prev_tail else note)[-2000:]
+                    self._store.upsert_research_step(
+                        run_id=rid,
+                        step_key=str(st["step_key"]),
+                        label=str(st.get("label") or STEP_LABELS.get(str(st["step_key"]), st["step_key"])),
+                        status="error",
+                        log_tail=merged,
+                        finished_at=now,
+                    )
+            self._store.update_research_run(
+                rid,
+                status="error",
+                current_step="interrupted",
+                error="服务重启中断，可重新发起或查看已有报告",
+                finished_at=now,
+            )
+            reconciled += 1
+        return reconciled
+
     async def start_run(
         self,
         *,
@@ -122,10 +154,10 @@ class ResearchOrchestrator:
             raise ValueError("至少需要勾选一个流程步骤。")
 
         rec_engine, _ = recommend_engine_for_steps(clean_steps)
-        eff_engine = engine_override if engine_override in ("geminidock", "pi") else rec_engine
+        eff_engine = engine_override if engine_override in ("hybrid", "geminidock", "pi") else rec_engine
 
-        # Pre-flight Google OAuth check when routing to Pi (fail-fast HTTP 409 before spawning!)
-        if eff_engine == "pi":
+        # Pre-flight Google OAuth check when Pi runs (standalone pi, or hybrid prep/l2_blind)
+        if eff_engine == "pi" or (eff_engine == "hybrid" and ("prep" in clean_steps or "l2_blind" in clean_steps)):
             await ensure_pi_route_ready(
                 self._settings,
                 self._store,
@@ -181,7 +213,11 @@ class ResearchOrchestrator:
         cancel_ev: asyncio.Event,
     ) -> None:
         try:
-            if engine == "geminidock":
+            if engine == "hybrid":
+                await self._execute_hybrid_pipeline(
+                    run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev
+                )
+            elif engine == "geminidock":
                 await self._execute_geminidock(run_id, symbol, company_name, period, user_prompt, steps, cancel_ev)
             else:
                 await self._execute_pi_pipeline(run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev)
@@ -280,7 +316,7 @@ class ResearchOrchestrator:
                 l0_ok = bool(res.get("l0_passed", True))
                 now = utc_now_iso()
                 for sk in EXEC_ORDER:
-                    if sk in steps:
+                    if sk in steps and sk != "auto_notify":
                         self._store.upsert_research_step(
                             run_id=run_id,
                             step_key=sk,
@@ -289,12 +325,25 @@ class ResearchOrchestrator:
                             l0_passed=l0_ok,
                             finished_at=now,
                         )
+                notify_res = (
+                    self._run_auto_notify_step(run_id, company_name, period, l0_ok, arch_dir)
+                    if "auto_notify" in steps
+                    else None
+                )
+                skill_versions = read_current_skill_versions(self._settings)
+                l0_sum: dict[str, Any] = {
+                    "all_passed": l0_ok,
+                    "engine": "geminidock",
+                    "skill_versions": skill_versions,
+                }
+                if notify_res is not None:
+                    l0_sum["notification"] = notify_res
                 self._store.update_research_run(
                     run_id,
                     status="done",
                     current_step="done",
                     archive_dir=arch_dir,
-                    l0_summary={"all_passed": l0_ok, "engine": "geminidock"},
+                    l0_summary=l0_sum,
                     finished_at=now,
                 )
                 return
@@ -310,6 +359,382 @@ class ResearchOrchestrator:
                 )
                 return
             await asyncio.sleep(max(0.01, float(self._gd_poll_interval_sec)))
+
+    def _run_auto_notify_step(
+        self,
+        run_id: str,
+        company_name: str,
+        period: str,
+        l0_ok: bool,
+        report_hint: str,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        status_label = "L0 全绿" if l0_ok else "L0 待核"
+        summary = f"已完成 {company_name} {period or '最新一期'} 投研任务（{status_label}），可进入报告精读、追问与验收归档。"
+        if report_hint:
+            summary += f"\n输出：{report_hint}"
+        notified_desktop = False
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            safe_title = "AI Desk 投研完成"
+            safe_msg = f"{company_name} {period or '最新一期'}（{status_label}）已就绪".replace('"', "'").replace("\\", "")
+            try:
+                subprocess.run(
+                    ["/usr/bin/osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+                notified_desktop = True
+            except Exception:
+                notified_desktop = False
+        self._store.upsert_research_step(
+            run_id=run_id,
+            step_key="auto_notify",
+            label=STEP_LABELS["auto_notify"],
+            status="done",
+            l0_passed=True,
+            log_tail=summary[-2000:],
+            finished_at=now,
+        )
+        return {"ok": True, "summary": summary, "desktop_notified": notified_desktop, "at": now}
+
+    async def _run_pi_prep_step(
+        self,
+        run_id: str,
+        symbol: str,
+        canonical_code: str,
+        company_name: str,
+        work_dir: Path,
+        *,
+        steps: list[str],
+        period: str,
+        allow_fallback: bool,
+        cancel_ev: asyncio.Event,
+    ) -> dict[str, Any]:
+        if self._prep_runner_fn is not None:
+            return await self._prep_runner_fn(
+                {
+                    "symbol": symbol,
+                    "work_dir": str(work_dir),
+                    "steps": list(steps),
+                    "period": period,
+                }
+            )
+
+        bundle_out = work_dir / "bundle.json"
+        manifest_out = work_dir / "bundle_manifest.json"
+        cli_args = _build_prep_cli_args(symbol, bundle_out, steps=steps, period=period)
+        prep_cmd_str = (
+            f"{self._settings.uv_bin} run --project {self._settings.data_pipeline_dir} "
+            f"python {self._settings.data_pipeline_dir / 'scripts' / 'data_pipeline.py'} "
+            + " ".join(cli_args)
+        )
+        prompt = (
+            f"你是两段式投研流水线的 Stage 1（数据准备专属 Agent）。目标：为「{company_name}」（`{symbol}`，`{period or '最新一期'}`）跑完 `data-pipeline`。\n"
+            f"请执行以下标准命令完成材料准备与数据包生成：\n`{prep_cmd_str}`\n"
+            f"环境变量：`IR_MATERIALS={self._settings.ir_materials_dir}`、`INVEST_DB_ROOT={self._settings.invest_db_dir}`。\n"
+            f"验收标准：确认 `{bundle_out}` 存在且 `validation.passed` 为真（若有缺口先尝试补齐短公告或复核）。\n"
+            "完成后立即停止并汇报结果 JSON 摘要。**严禁撰写 3R/排雷/拆解分析报告**（后续分析由 GeminiDock 接手）。"
+        )
+        trace_lines: list[str] = []
+        last_flush = 0.0
+
+        async def _on_trace(line: str) -> None:
+            nonlocal last_flush
+            if not line:
+                return
+            trace_lines.append(line)
+            now_m = time.monotonic()
+            if now_m - last_flush >= 1.5:
+                last_flush = now_m
+                self._store.upsert_research_step(
+                    run_id=run_id,
+                    step_key="prep",
+                    label=STEP_LABELS["prep"],
+                    status="running",
+                    log_tail="\n".join(trace_lines)[-2000:],
+                )
+
+        if self._pi_runner_fn is not None:
+            pi_res = await self._pi_runner_fn(
+                step_key="prep",
+                symbol=symbol,
+                prompt=prompt,
+                work_dir=work_dir,
+                report_file=bundle_out,
+                allow_fallback=allow_fallback,
+                cancel_event=cancel_ev,
+                thinking=self._settings.pi_thinking,
+            )
+        else:
+            pi_res = await run_pi_json_turn(
+                self._settings,
+                prompt=prompt,
+                cwd=work_dir,
+                store=self._store,
+                skills=STEP_SKILL_MAP["prep"],
+                thinking=self._settings.pi_thinking,
+                allow_fallback=allow_fallback,
+                on_tool_trace=_on_trace,
+                cancel_event=cancel_ev,
+                check_runner_fn=self._pi_auth_check_runner,
+            )
+        if pi_res.get("cancelled"):
+            return {
+                "ok": False,
+                "cancelled": True,
+                "bundle_path": "",
+                "manifest_path": "",
+                "log_tail": "\n".join(trace_lines)[-2000:],
+                "error": "已取消",
+            }
+        self._store.update_research_run(run_id, pi_session_id=str(pi_res.get("session_id") or ""))
+        if bundle_out.is_file():
+            return {
+                "ok": True,
+                "cancelled": False,
+                "bundle_path": str(bundle_out),
+                "manifest_path": str(manifest_out) if manifest_out.is_file() else "",
+                "log_tail": (
+                    "\n".join(pi_res.get("tool_traces") or trace_lines)
+                    + ("\n" + str(pi_res.get("reply") or "")[:400] if pi_res.get("reply") else "")
+                ).strip()[-2000:],
+                "error": "",
+            }
+        # Deterministic single fallback if Pi finished without creating bundle.json
+        fb = await self._run_prep_step(
+            run_id,
+            symbol,
+            work_dir,
+            steps=steps,
+            period=period,
+            cancel_ev=cancel_ev,
+        )
+        if fb.get("ok") and manifest_out.is_file():
+            fb["manifest_path"] = str(manifest_out)
+        return fb
+
+    async def _execute_hybrid_pipeline(
+        self,
+        run_id: str,
+        symbol: str,
+        canonical_code: str,
+        company_name: str,
+        period: str,
+        user_prompt: str,
+        steps: list[str],
+        work_dir: Path,
+        allow_fallback: bool,
+        cancel_ev: asyncio.Event,
+    ) -> None:
+        bundle_path = ""
+        manifest_path = ""
+        archive_dir = str(work_dir)
+        l0_ok = True
+        l0_results: dict[str, Any] = {}
+        skill_versions = read_current_skill_versions(self._settings)
+
+        # Stage 1: Pi Agent (Helium xhigh) prepares data-pipeline materials & bundle.json
+        if "prep" in steps:
+            if cancel_ev.is_set():
+                self._store.upsert_research_step(run_id=run_id, step_key="prep", label=STEP_LABELS["prep"], status="cancelled", finished_at=utc_now_iso())
+                self._store.update_research_run(run_id, status="cancelled", finished_at=utc_now_iso(), error="已取消")
+                return
+            self._store.update_research_run(run_id, current_step="prep:pi_helium_xhigh")
+            self._store.upsert_research_step(
+                run_id=run_id,
+                step_key="prep",
+                label=STEP_LABELS["prep"],
+                status="running",
+                started_at=utc_now_iso(),
+            )
+            prep = await self._run_pi_prep_step(
+                run_id,
+                symbol,
+                canonical_code,
+                company_name,
+                work_dir,
+                steps=steps,
+                period=period,
+                allow_fallback=allow_fallback,
+                cancel_ev=cancel_ev,
+            )
+            if prep.get("cancelled"):
+                self._store.upsert_research_step(
+                    run_id=run_id,
+                    step_key="prep",
+                    label=STEP_LABELS["prep"],
+                    status="cancelled",
+                    log_tail=str(prep.get("log_tail") or "已取消")[-2000:],
+                    finished_at=utc_now_iso(),
+                )
+                self._store.update_research_run(run_id, status="cancelled", finished_at=utc_now_iso(), error="已取消")
+                return
+            if not prep.get("ok"):
+                err = str(prep.get("error") or "Pi 数据备料失败")
+                self._store.upsert_research_step(
+                    run_id=run_id,
+                    step_key="prep",
+                    label=STEP_LABELS["prep"],
+                    status="error",
+                    log_tail=str(prep.get("log_tail") or err)[-2000:],
+                    finished_at=utc_now_iso(),
+                )
+                self._store.update_research_run(run_id, status="error", error=err, finished_at=utc_now_iso())
+                return
+            bundle_path = str(prep.get("bundle_path") or "")
+            manifest_path = str(prep.get("manifest_path") or "")
+            self._store.upsert_research_step(
+                run_id=run_id,
+                step_key="prep",
+                label=STEP_LABELS["prep"],
+                status="done",
+                report_path=bundle_path,
+                l0_passed=True,
+                log_tail=str(prep.get("log_tail") or "备料完成")[-2000:],
+                finished_at=utc_now_iso(),
+            )
+
+        # Stage 2: GeminiDock executes requested analysis ring(s) reusing bundle.json
+        ring_map = {"3r": "3r", "risk": "risk-scan", "teardown": "teardown"}
+        analysis_steps = [sk for sk in ("3r", "risk", "teardown") if sk in steps]
+        gd_rings = [ring_map[sk] for sk in analysis_steps]
+        if gd_rings:
+            if cancel_ev.is_set():
+                self._store.update_research_run(run_id, status="cancelled", finished_at=utc_now_iso(), error="已取消")
+                return
+            gd_started = time.monotonic()
+            self._store.update_research_run(run_id, current_step="geminidock_queued")
+            enq = await enqueue_invest_workup_job(
+                self._settings,
+                symbol=symbol,
+                company_name=company_name,
+                period="" if period == "最新一期" else period,
+                focus=user_prompt,
+                rings=gd_rings,
+                bundle_path=bundle_path,
+                manifest_path=manifest_path,
+                prepare_materials=(not bool(bundle_path)),
+                fast=True,
+                submit_companion=False,
+                transport=self._gd_transport,
+            )
+            gd_job_id = enq["job_id"]
+            self._store.update_research_run(run_id, gd_job_id=gd_job_id, current_step="geminidock_running")
+            for sk in analysis_steps:
+                self._store.upsert_research_step(
+                    run_id=run_id,
+                    step_key=sk,
+                    label=STEP_LABELS[sk],
+                    status="running",
+                    started_at=utc_now_iso(),
+                )
+            while True:
+                if cancel_ev.is_set():
+                    try:
+                        await cancel_gemini_dock_job(self._settings, gd_job_id, transport=self._gd_transport)
+                    except Exception:
+                        pass
+                    now = utc_now_iso()
+                    for sk in analysis_steps:
+                        self._store.upsert_research_step(
+                            run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status="cancelled", finished_at=now
+                        )
+                    self._store.update_research_run(run_id, status="cancelled", finished_at=now, error="已取消")
+                    return
+                info = await get_gemini_dock_job(self._settings, gd_job_id, transport=self._gd_transport)
+                st = info["status"]
+                stage = info.get("stage") or st
+                elapsed_s = int(time.monotonic() - gd_started)
+                self._store.update_research_run(run_id, current_step=f"geminidock:{stage}")
+                if st == "done":
+                    res = info.get("result") or {}
+                    archive_dir = str(res.get("archive_dir") or work_dir).strip()
+                    l0_ok = bool(res.get("l0_passed", True))
+                    now = utc_now_iso()
+                    for sk in analysis_steps:
+                        self._store.upsert_research_step(
+                            run_id=run_id,
+                            step_key=sk,
+                            label=STEP_LABELS[sk],
+                            status="done",
+                            l0_passed=l0_ok,
+                            log_tail=f"GeminiDock 完成（{elapsed_s}s）",
+                            finished_at=now,
+                        )
+                    l0_results["geminidock"] = {"passed": l0_ok, "rings": gd_rings, "gd_job_id": gd_job_id}
+                    break
+                if st in ("failed", "cancelled"):
+                    now = utc_now_iso()
+                    err = str(info.get("error") or ("任务已取消" if st == "cancelled" else "GeminiDock 执行失败"))
+                    final_st = "cancelled" if st == "cancelled" else "error"
+                    for sk in analysis_steps:
+                        self._store.upsert_research_step(
+                            run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status=final_st, log_tail=err[:2000], finished_at=now
+                        )
+                    self._store.update_research_run(run_id, status=final_st, current_step=st, error=err[:400], finished_at=now)
+                    return
+                for sk in analysis_steps:
+                    self._store.upsert_research_step(
+                        run_id=run_id,
+                        step_key=sk,
+                        label=STEP_LABELS[sk],
+                        status="running",
+                        log_tail=f"GeminiDock {stage}（已运行 {elapsed_s}s）",
+                    )
+                await asyncio.sleep(max(0.01, float(self._gd_poll_interval_sec)))
+
+        # Optional L2 blind review via Pi
+        if "l2_blind" in steps and not cancel_ev.is_set():
+            sk = "l2_blind"
+            report_file = work_dir / STEP_REPORT_FILENAME[sk]
+            self._store.update_research_run(run_id, current_step=sk)
+            self._store.upsert_research_step(run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status="running", started_at=utc_now_iso())
+            prompt = f"请对 {company_name}（{symbol} {period or '最新一期'}）在 {archive_dir} 中的报告做 L2 独立盲审，输出写入 {report_file}。"
+            if self._pi_runner_fn is not None:
+                res = await self._pi_runner_fn(
+                    step_key=sk, symbol=symbol, prompt=prompt, work_dir=work_dir, report_file=report_file, allow_fallback=allow_fallback, cancel_event=cancel_ev
+                )
+            else:
+                res = await run_pi_json_turn(
+                    self._settings, prompt=prompt, cwd=work_dir, store=self._store, skills=STEP_SKILL_MAP[sk], allow_fallback=allow_fallback, cancel_event=cancel_ev, check_runner_fn=self._pi_auth_check_runner
+                )
+            if res.get("ok"):
+                if not report_file.is_file() and res.get("reply"):
+                    report_file.write_text(str(res["reply"]), encoding="utf-8")
+                self._store.upsert_research_step(
+                    run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status="done", report_path=str(report_file), l0_passed=True, finished_at=utc_now_iso()
+                )
+            else:
+                err = str(res.get("error") or "L2 盲审失败")
+                self._store.upsert_research_step(
+                    run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status="error", log_tail=err, finished_at=utc_now_iso()
+                )
+
+        notify_res = (
+            self._run_auto_notify_step(run_id, company_name, period, l0_ok, archive_dir)
+            if "auto_notify" in steps
+            else None
+        )
+        l0_sum: dict[str, Any] = {
+            "all_passed": l0_ok,
+            "engine": "hybrid",
+            "rings": gd_rings,
+            "steps": l0_results,
+            "skill_versions": skill_versions,
+        }
+        if notify_res is not None:
+            l0_sum["notification"] = notify_res
+        self._store.update_research_run(
+            run_id,
+            status="done",
+            current_step="done",
+            archive_dir=archive_dir,
+            l0_summary=l0_sum,
+            finished_at=utc_now_iso(),
+        )
 
     async def _run_prep_step(
         self,
@@ -494,6 +919,16 @@ class ResearchOrchestrator:
                 )
                 continue
 
+            if sk == "auto_notify":
+                self._run_auto_notify_step(
+                    run_id,
+                    company_name,
+                    period,
+                    bool(l0_results) and all(bool(v.get("passed")) for v in l0_results.values()),
+                    str(work_dir),
+                )
+                continue
+
             report_file = work_dir / STEP_REPORT_FILENAME[sk]
             prior_hint = "\n".join(f"- 前环报告：{p}" for p in prior_reports)
             prompt = (
@@ -595,7 +1030,12 @@ class ResearchOrchestrator:
             status="done",
             current_step="done",
             archive_dir=str(work_dir),
-            l0_summary={"all_passed": all_passed, "steps": l0_results, "engine": "pi"},
+            l0_summary={
+                "all_passed": all_passed,
+                "steps": l0_results,
+                "engine": "pi",
+                "skill_versions": read_current_skill_versions(self._settings),
+            },
             finished_at=utc_now_iso(),
         )
 
@@ -606,7 +1046,7 @@ class ResearchOrchestrator:
         ev = self._cancel_events.get(run_id)
         if ev is not None:
             ev.set()
-        if run.get("engine") == "geminidock" and run.get("gd_job_id"):
+        if run.get("engine") in ("geminidock", "hybrid") and run.get("gd_job_id"):
             try:
                 await cancel_gemini_dock_job(self._settings, run["gd_job_id"], transport=self._gd_transport)
             except Exception:

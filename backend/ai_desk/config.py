@@ -21,9 +21,10 @@ DEFAULT_GEMINI_DOCK_APP_ID = "ai_desk"
 DEFAULT_GEMINI_DOCK_LANE = os.environ.get("AI_DESK_GEMINI_DOCK_LANE", "wiki_desk").strip() or "wiki_desk"
 DEFAULT_MINERU_SERVICE_URL = "http://127.0.0.1:8792"
 DEFAULT_PI_PROVIDER = "google-ai-ultra"
-DEFAULT_PI_MODEL = "gemini-4-neon"
+DEFAULT_PI_MODEL = "gemini-helium"
+DEFAULT_PI_THINKING = "xhigh"
 DEFAULT_PI_FALLBACK_PROVIDER = "magpie"
-DEFAULT_PI_FALLBACK_MODEL = "group/senior"
+DEFAULT_PI_FALLBACK_MODEL = "google/models/gemini-4-helium"
 
 
 def _env(ai_key: str, legacy_key: str | None = None, default: str = "") -> str:
@@ -601,6 +602,7 @@ class Settings:
     pi_auth_file: Path = field(default_factory=_default_pi_auth_file)
     pi_provider: str = field(default_factory=lambda: _env("AI_DESK_PI_PROVIDER", default=DEFAULT_PI_PROVIDER))
     pi_model: str = field(default_factory=lambda: _env("AI_DESK_PI_MODEL", default=DEFAULT_PI_MODEL))
+    pi_thinking: str = field(default_factory=lambda: _env("AI_DESK_PI_THINKING", default=DEFAULT_PI_THINKING))
     pi_fallback_provider: str = field(
         default_factory=lambda: _env("AI_DESK_PI_FALLBACK_PROVIDER", default=DEFAULT_PI_FALLBACK_PROVIDER)
     )

@@ -512,6 +512,7 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        research_orch.reconcile_interrupted_runs()
         try:
             yield
         finally:
@@ -736,7 +737,7 @@ def create_app(
 
     @app.post("/api/desk/intent")
     async def route_desk_intent(req: DeskIntentRequest) -> dict[str, Any]:
-        return classify_desk_intent(cfg, text=req.text, extra_company=req.extra_company)
+        return classify_desk_intent(cfg, text=req.text, extra_company=req.extra_company, store=store)
 
     @app.post("/api/research/runs")
     async def start_research_run(req: StartResearchRunRequest) -> dict[str, Any]:

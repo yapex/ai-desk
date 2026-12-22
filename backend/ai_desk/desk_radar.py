@@ -12,6 +12,13 @@ from .config import Settings
 from .ir_materials_qa import normalize_symbol_to_canonical
 
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FRONTMATTER_VERSION_RE = re.compile(r"^version:\s*[\"']?([^\"'\s]+)[\"']?\s*$", re.MULTILINE)
+_SKILL_DIR_BY_STEP: dict[str, str] = {
+    "prep": "data-pipeline",
+    "3r": "3r-framework",
+    "risk": "risk-scan",
+    "teardown": "earnings-teardown",
+}
 _REPORT_KIND_PATTERNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("summary", "核心摘要", ("00_summary", "summary", "摘要")),
     ("3r", "3R 分析", ("01_3r", "3r分析", "3r")),
@@ -44,6 +51,40 @@ def _is_valid_run_id(run_id: str) -> bool:
     return bool(s and ".." not in s and "/" not in s and "\\" not in s and _SAFE_RUN_ID_RE.match(s))
 
 
+def read_current_skill_versions(settings: Settings) -> dict[str, str]:
+    """Read YAML frontmatter `version:` from local invest-skills SKILL.md files."""
+    versions: dict[str, str] = {}
+    root = settings.invest_skills_dir
+    if not root.is_dir():
+        return versions
+    for step_key, folder in _SKILL_DIR_BY_STEP.items():
+        skill_md = root / folder / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        try:
+            head = skill_md.read_text(encoding="utf-8", errors="ignore")[:1200]
+        except OSError:
+            continue
+        if head.startswith("---"):
+            parts = head.split("---", 2)
+            fm = parts[1] if len(parts) >= 3 else head
+            m = _FRONTMATTER_VERSION_RE.search(fm)
+            if m:
+                versions[step_key] = m.group(1).strip()
+    return versions
+
+
+def _normalize_step_key(raw: str) -> str:
+    k = (raw or "").strip().lower()
+    if k in ("risk-scan", "risk"):
+        return "risk"
+    if k in ("earnings-teardown", "teardown"):
+        return "teardown"
+    if k in ("3r-framework", "3r"):
+        return "3r"
+    return k
+
+
 def load_recent_research(settings: Settings, store: Any | None = None, *, limit: int = 24) -> list[dict[str, Any]]:
     """Merge local research_runs (if table exists) and GeminiDock runs_index.json (read-only)."""
     items: list[dict[str, Any]] = []
@@ -56,6 +97,18 @@ def load_recent_research(settings: Settings, store: Any | None = None, *, limit:
                 if not rid or rid in seen_ids:
                     continue
                 seen_ids.add(rid)
+                l0_summary = r.get("l0_summary") if isinstance(r.get("l0_summary"), dict) else {}
+                raw_steps = r.get("steps") if isinstance(r.get("steps"), list) else []
+                done_steps = [
+                    _normalize_step_key(str(s.get("step_key") or ""))
+                    for s in (r.get("step_records") or [])
+                    if isinstance(s, dict) and s.get("status") == "done"
+                ]
+                eff_rings = [
+                    _normalize_step_key(k)
+                    for k in (done_steps or [str(x) for x in raw_steps])
+                    if _normalize_step_key(k) in ("3r", "risk", "teardown")
+                ]
                 items.append(
                     {
                         "id": rid,
@@ -71,6 +124,8 @@ def load_recent_research(settings: Settings, store: Any | None = None, *, limit:
                         "status": str(r.get("status") or "done"),
                         "current_step": str(r.get("current_step") or ""),
                         "l0_passed": r.get("l0_passed"),
+                        "rings": list(dict.fromkeys(eff_rings)),
+                        "skill_versions": dict(l0_summary.get("skill_versions") or {}),
                         "created_at": str(r.get("created_at") or ""),
                         "updated_at": str(r.get("updated_at") or r.get("created_at") or ""),
                         "archive_dir": str(r.get("archive_dir") or ""),
@@ -95,6 +150,12 @@ def load_recent_research(settings: Settings, store: Any | None = None, *, limit:
                 if rid.startswith("VIC_SCREEN"):
                     continue
                 seen_ids.add(rid)
+                raw_rings = entry.get("rings") if isinstance(entry.get("rings"), list) else ["3r", "risk-scan", "teardown"]
+                norm_rings = [
+                    _normalize_step_key(str(x))
+                    for x in raw_rings
+                    if _normalize_step_key(str(x)) in ("3r", "risk", "teardown")
+                ]
                 items.append(
                     {
                         "id": rid,
@@ -110,6 +171,8 @@ def load_recent_research(settings: Settings, store: Any | None = None, *, limit:
                         "status": str(entry.get("status") or "archived"),
                         "current_step": "",
                         "l0_passed": entry.get("l0_passed"),
+                        "rings": list(dict.fromkeys(norm_rings)),
+                        "skill_versions": dict(entry.get("skill_versions") or {}),
                         "created_at": str(entry.get("created_at") or ""),
                         "updated_at": str(entry.get("created_at") or ""),
                         "archive_dir": str(entry.get("archive_dir") or ""),
@@ -120,6 +183,104 @@ def load_recent_research(settings: Settings, store: Any | None = None, *, limit:
 
     items.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
     return items[:limit]
+
+
+def find_recent_matching_analysis(
+    settings: Settings,
+    store: Any | None = None,
+    *,
+    canonical_code: str,
+    company_name: str,
+    period: str,
+    steps: list[str],
+    recent_days: int = 14,
+    today: date | None = None,
+) -> dict[str, Any] | None:
+    """Detect whether a matching recent completed analysis already exists and compare skill versions."""
+    req_analysis = [
+        _normalize_step_key(s)
+        for s in steps
+        if _normalize_step_key(s) in ("3r", "risk", "teardown")
+    ]
+    if not req_analysis:
+        return None
+    req_set = set(req_analysis)
+    sym_key = _safe_symbol_key(canonical_code)
+    clean_name = (company_name or "").strip()
+    clean_period = (period or "").strip()
+    is_latest_period = clean_period in ("", "最新一期", "latest")
+    today_dt = today or date.today()
+    curr_versions = read_current_skill_versions(settings)
+
+    for run in load_recent_research(settings, store, limit=50):
+        if str(run.get("status") or "") not in ("done", "archived", "published"):
+            continue
+        run_sym_key = _safe_symbol_key(run.get("company_dir") or run.get("symbol") or "")
+        run_name = str(run.get("company_name") or "").strip()
+        sym_match = bool(sym_key and run_sym_key == sym_key)
+        name_match = bool(clean_name and run_name and clean_name == run_name)
+        if not (sym_match or name_match):
+            continue
+
+        run_period = str(run.get("period") or "").strip()
+        run_date_str = str(run.get("as_of") or run.get("updated_at") or run.get("created_at") or "")[:10]
+        within_recent = False
+        days_ago: int | None = None
+        if run_date_str:
+            try:
+                days_ago = max(0, (today_dt - date.fromisoformat(run_date_str)).days)
+                within_recent = days_ago <= recent_days
+            except ValueError:
+                pass
+
+        exact_period = (not is_latest_period) and _period_matches(run_period, clean_period)
+        if not exact_period and not (is_latest_period and within_recent):
+            continue
+
+        covered_set = {_normalize_step_key(str(x)) for x in (run.get("rings") or [])}
+        if not req_set.issubset(covered_set):
+            continue
+
+        prev_versions = run.get("skill_versions") if isinstance(run.get("skill_versions"), dict) else {}
+        changed_skills = [
+            k
+            for k in req_analysis
+            if prev_versions.get(k) and curr_versions.get(k) and prev_versions[k] != curr_versions[k]
+        ]
+        version_known = all(bool(prev_versions.get(k)) and bool(curr_versions.get(k)) for k in req_analysis)
+        skill_changed = bool(changed_skills)
+        recommend_skip = (not skill_changed) and (exact_period or within_recent)
+
+        age_note = f"{days_ago} 天前" if (days_ago is not None and days_ago > 0) else (run_date_str or "近期")
+        if skill_changed:
+            ver_desc = "、".join(
+                f"{k} {prev_versions[k]}→{curr_versions[k]}" for k in changed_skills
+            )
+            msg = f"已有 {run_period or '近期'} 分析（{age_note}），但 Skill 已升级（{ver_desc}），建议重跑。"
+        elif version_known:
+            ver_desc = "、".join(f"{k} v{curr_versions[k]}" for k in req_analysis)
+            msg = f"近期已完成 {run_period or clean_period} 分析（{age_note}），且 Skill 版本未变（{ver_desc}），可直接复用。"
+        else:
+            msg = f"近期已完成 {run_period or clean_period} 分析（{age_note}），且当前 Skill 未记录版本变更，可跳过重跑。"
+
+        return {
+            "run_id": str(run["run_id"]),
+            "source": str(run.get("source") or "local"),
+            "period": run_period,
+            "as_of": run_date_str,
+            "days_ago": days_ago,
+            "engine": str(run.get("engine") or ""),
+            "l0_passed": run.get("l0_passed"),
+            "covered_steps": sorted(covered_set),
+            "prev_skill_versions": {k: str(prev_versions[k]) for k in req_analysis if prev_versions.get(k)},
+            "current_skill_versions": {k: str(curr_versions[k]) for k in req_analysis if curr_versions.get(k)},
+            "version_known": version_known,
+            "skill_changed": skill_changed,
+            "changed_skills": changed_skills,
+            "recommend_skip": recommend_skip,
+            "message": msg,
+        }
+    return None
 
 
 def _period_matches(run_period: str, target_period: str) -> bool:
