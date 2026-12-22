@@ -163,8 +163,9 @@ async def check_pi_google_auth(
             last_reauth_raw = str(val.get("at") or "").strip()
 
     anchor_dt = _parse_iso(last_reauth_raw)
-    if anchor_dt is None and meta["has_provider"] and meta["mtime_dt"] is not None:
-        anchor_dt = meta["mtime_dt"]
+    if meta["has_provider"] and meta["mtime_dt"] is not None:
+        if anchor_dt is None or meta["mtime_dt"] > anchor_dt:
+            anchor_dt = meta["mtime_dt"]
 
     remaining_hours: float | None = None
     expires_at: str | None = None
@@ -303,8 +304,20 @@ class PiAuthManager:
             self._store.set_setting("pi_google_last_reauth_at", {"at": _now_iso()})
 
     async def start_reauth(self, *, remote: bool = False) -> dict[str, Any]:
-        job_id = f"auth-{uuid.uuid4().hex[:10]}"
         mode = "remote_url" if remote else "local_browser"
+        # Reuse any in-flight re-auth job of the same mode to prevent concurrent OAuth port collisions.
+        for existing_id, existing in list(self._jobs.items()):
+            if existing.get("mode") != mode:
+                continue
+            if existing.get("status") not in ("starting", "waiting_user", "running"):
+                continue
+            proc = self._procs.get(existing_id)
+            if proc is not None and proc.returncode is None:
+                return dict(existing)
+            if self._login_launcher_fn is not None and not existing.get("finished_at"):
+                return dict(existing)
+
+        job_id = f"auth-{uuid.uuid4().hex[:10]}"
         job: dict[str, Any] = {
             "ok": True,
             "job_id": job_id,

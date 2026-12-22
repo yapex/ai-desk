@@ -183,6 +183,7 @@ export default function App() {
   const lastOpenModalModeRef = useRef<'compact' | 'maximized'>('compact')
   const [pendingQuote, setPendingQuote] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState('')
+  const [pendingAutoSubmit, setPendingAutoSubmit] = useState(false)
   const [coarseSelection, setCoarseSelection] = useState('')
 
   const [searchInitialQ, setSearchInitialQ] = useState('')
@@ -577,8 +578,14 @@ export default function App() {
       }
     }
     setActiveTab('research')
+    setActiveThread(null)
+    setPendingQuote('')
+    setPendingQuestion('')
+    setPendingAutoSubmit(false)
+    setCoarseSelection('')
     setArchiveLoading(true)
     setArchiveError(null)
+    void loadThreads('research', item.run_id)
     try {
       const data =
         item.source === 'local'
@@ -625,8 +632,10 @@ export default function App() {
       } finally {
         setSubmittingIntent(false)
       }
+      setActiveThread(null)
       setPendingQuote('')
       setPendingQuestion(q)
+      setPendingAutoSubmit(Boolean(q))
       setModalMode('maximized')
     },
     [activeWikiId]
@@ -1825,20 +1834,7 @@ export default function App() {
                 onMarkdownReady={handleFilingMarkdownReady}
                 onRegisterSwipeDocument={registerIframeDocument}
               />
-              <AuthGuardModal
-          open={authModalOpen}
-          status={authStatus}
-          onClose={() => setAuthModalOpen(false)}
-          onStatusUpdated={(next) => setAuthStatus(next)}
-          onUseFallbackOnce={() => {
-            const retry = pendingFallbackRetryRef.current
-            pendingFallbackRetryRef.current = null
-            if (retry) {
-              void handleConfirmStartResearch(retry.steps, retry.engine, true)
-            }
-          }}
-        />
-      </Suspense>
+            </Suspense>
           ) : (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center space-y-3">
               <div className="text-sm font-bold">原始财报与电话会精读台（Phase 3）</div>
@@ -1920,13 +1916,17 @@ export default function App() {
         initialQueryCounter={searchTriggerCounter}
         pendingQuote={pendingQuote}
         pendingQuestion={pendingQuestion}
+        autoSubmitPendingQuestion={pendingAutoSubmit}
         presets={config?.wiki_presets || []}
         activeThread={activeThread}
         threads={threads}
         activeTasks={activeTasks}
         coarseSelection={coarseSelection}
         onClearQuote={() => setPendingQuote('')}
-        onClearPendingQuestion={() => setPendingQuestion('')}
+        onClearPendingQuestion={() => {
+          setPendingQuestion('')
+          setPendingAutoSubmit(false)
+        }}
         onSelectThread={(tid) => void handleSelectThread(tid)}
         onDeleteThread={(tid) => void handleDeleteThread(tid)}
         onThreadUpdated={handleThreadUpdated}

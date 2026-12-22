@@ -96,6 +96,7 @@ interface UnifiedDeskModalProps {
   initialQueryCounter?: number
   pendingQuote: string
   pendingQuestion?: string
+  autoSubmitPendingQuestion?: boolean
   presets: WikiPreset[]
   activeThread: QAThread | null
   threads: QAThread[]
@@ -186,6 +187,7 @@ export function UnifiedDeskModal({
   initialQueryCounter = 0,
   pendingQuote,
   pendingQuestion,
+  autoSubmitPendingQuestion = false,
   presets,
   activeThread,
   threads,
@@ -220,6 +222,7 @@ export function UnifiedDeskModal({
 
   const [includeCurrentPage, setIncludeCurrentPage] = useState(true)
   const [composerMode, setComposerMode] = useState<QAMode>('qa')
+  const [modePickerOpen, setModePickerOpen] = useState(false)
   const [followupInput, setFollowupInput] = useState('')
   const [expandedCits, setExpandedCits] = useState<Record<string, boolean>>({})
   const [quickSavingThread, setQuickSavingThread] = useState(false)
@@ -380,15 +383,6 @@ export function UnifiedDeskModal({
       }
     }
   }, [])
-
-  // Incoming pendingQuestion (e.g. from filing annotation card)
-  useEffect(() => {
-    if (pendingQuestion && pendingQuestion.trim()) {
-      setFollowupInput(pendingQuestion)
-      onClearPendingQuestion?.()
-      window.setTimeout(() => followupRef.current?.focus(), 80)
-    }
-  }, [pendingQuestion, onClearPendingQuestion])
 
   // Clear unread if activeThread finishes while visible
   useEffect(() => {
@@ -807,6 +801,27 @@ export function UnifiedDeskModal({
       notifyCompletionIfHidden,
     ]
   )
+
+  // Incoming pendingQuestion (auto-submit for home natural-language QA, prefill for filing annotations)
+  useEffect(() => {
+    const trimmed = (pendingQuestion || '').trim()
+    if (!trimmed) return
+    if (autoSubmitPendingQuestion && scopeId) {
+      setComposerMode('qa')
+      setQuery('')
+      setFollowupInput('')
+      onClearPendingQuestion?.()
+      void sendTurn({
+        question: trimmed,
+        mode: 'qa',
+        newThread: true,
+      })
+      return
+    }
+    setFollowupInput(pendingQuestion || '')
+    onClearPendingQuestion?.()
+    window.setTimeout(() => followupRef.current?.focus(), 80)
+  }, [pendingQuestion, autoSubmitPendingQuestion, scopeId, onClearPendingQuestion, sendTurn])
 
   // Proactive local ir-materials / invest-db detection (never auto-attaches without user consent)
   const effectiveIrProbeQuery = useMemo(() => {
@@ -1640,37 +1655,67 @@ export function UnifiedDeskModal({
               }}
             >
               <div className={isMobileSheet ? 'flex shrink-0 items-center gap-1.5' : 'flex flex-wrap items-center gap-1.5'}>
-                {(['overview', 'qa', 'research'] as const).map((m) => {
-                  const active = composerMode === m
-                  return (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setComposerMode(m)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium transition-colors"
-                      style={
-                        active
-                          ? m === 'research'
+                <span
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 font-medium"
+                  style={
+                    composerMode === 'research'
+                      ? {
+                          backgroundColor: 'rgba(14, 165, 233, 0.14)',
+                          borderColor: 'rgba(14, 165, 233, 0.6)',
+                          color: '#0284c7',
+                        }
+                      : {
+                          backgroundColor: 'var(--wd-accent-soft)',
+                          borderColor: 'var(--wd-accent)',
+                          color: 'var(--wd-accent)',
+                        }
+                  }
+                >
+                  {composerMode === 'overview' && <Zap className="h-3 w-3" />}
+                  {composerMode === 'qa' && <Sparkles className="h-3 w-3" />}
+                  {composerMode === 'research' && <Globe className="h-3 w-3" />}
+                  {composerMode === 'overview'
+                    ? '快整合模式'
+                    : composerMode === 'research'
+                      ? '外网深挖 · 可切立刻回答'
+                      : '深度思考 · 运行中可切立刻回答'}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => setModePickerOpen((v) => !v)}
+                  className="shrink-0 rounded-full border px-2 py-0.5 opacity-70 hover:opacity-100"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  {modePickerOpen ? '收起' : '切换模式'}
+                </button>
+
+                {modePickerOpen &&
+                  (['overview', 'qa', 'research'] as const).map((m) => {
+                    const active = composerMode === m
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          setComposerMode(m)
+                          setModePickerOpen(false)
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition-colors"
+                        style={
+                          active
                             ? {
-                                backgroundColor: 'rgba(14, 165, 233, 0.14)',
-                                borderColor: 'rgba(14, 165, 233, 0.6)',
-                                color: '#0284c7',
-                              }
-                            : {
-                                backgroundColor: 'var(--wd-accent-soft)',
+                                backgroundColor: 'var(--wd-surface)',
                                 borderColor: 'var(--wd-accent)',
                                 color: 'var(--wd-accent)',
                               }
-                          : { borderColor: 'var(--wd-border)' }
-                      }
-                    >
-                      {m === 'overview' && <Zap className="h-3 w-3" />}
-                      {m === 'qa' && <Sparkles className="h-3 w-3" />}
-                      {m === 'research' && <Globe className="h-3 w-3" />}
-                      {m === 'overview' ? '库内快整合' : m === 'qa' ? '库内追问' : '外网深挖'}
-                    </button>
-                  )
-                })}
+                            : { borderColor: 'var(--wd-border)' }
+                        }
+                      >
+                        {m === 'overview' ? '库内快整合' : m === 'qa' ? '深度思考' : '外网深挖'}
+                      </button>
+                    )
+                  })}
 
                 <button
                   type="button"
@@ -2496,12 +2541,15 @@ export function UnifiedDeskModal({
                           <div className="flex flex-wrap gap-1.5 border-b pb-2" style={{ borderColor: 'var(--wd-border)' }}>
                             {msg.citations.map((c) => {
                               const isFilingCit = c.kind === 'filing'
+                              const isReportCit = c.kind === 'research_report'
                               return (
                                 <button
                                   key={`${c.kind || 'wiki'}:${c.rel_path}`}
                                   type="button"
                                   onClick={() => {
-                                    if (isFilingCit) {
+                                    if (isReportCit) {
+                                      onChangeModalMode('minimized')
+                                    } else if (isFilingCit) {
                                       onOpenFilingLink?.(c.rel_path)
                                     } else {
                                       handleJumpAndMinimize(c.rel_path)
@@ -2509,12 +2557,18 @@ export function UnifiedDeskModal({
                                   }}
                                   className="rounded px-2 py-0.5 text-[10px] font-medium hover:underline"
                                   style={
-                                    isFilingCit
-                                      ? { backgroundColor: 'rgba(16, 185, 129, 0.14)', color: '#047857' }
-                                      : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
+                                    isReportCit
+                                      ? { backgroundColor: 'rgba(99, 102, 241, 0.14)', color: '#4338ca' }
+                                      : isFilingCit
+                                        ? { backgroundColor: 'rgba(16, 185, 129, 0.14)', color: '#047857' }
+                                        : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
                                   }
                                 >
-                                  {isFilingCit ? `📄 ${c.tier ? `[${c.tier}] ` : ''}${c.title}` : c.title}
+                                  {isReportCit
+                                    ? `📑 ${c.title}`
+                                    : isFilingCit
+                                      ? `📄 ${c.tier ? `[${c.tier}] ` : ''}${c.title}`
+                                      : c.title}
                                 </button>
                               )
                             })}

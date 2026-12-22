@@ -121,8 +121,16 @@ async def run_nightly_curation(
                     temperature=0.2,
                 )
                 proposal = _extract_json_obj(raw)
-            except Exception:
-                proposal = _fallback_extract(thread, transcript)
+            except Exception as exc:
+                items.append(
+                    {
+                        "thread_id": tid,
+                        "title": thread.get("title") or tid,
+                        "action": "error",
+                        "error": str(exc)[:200],
+                    }
+                )
+                continue
 
         if not proposal or not proposal.get("worthy"):
             store.mark_thread_curated(tid, msg_count)

@@ -114,3 +114,93 @@ async def test_run_l0_report_gate_fallback_check(tmp_path: Path) -> None:
 
     missing = await run_l0_report_gate(cfg, "teardown", tmp_path / "missing.md")
     assert missing["passed"] is False
+
+
+def test_build_pi_command_symlinks_auth_and_only_allowlists_magpie_ext(tmp_path: Path) -> None:
+    fake_pi_home = tmp_path / "pi-home"
+    (fake_pi_home / "extensions").mkdir(parents=True)
+    (fake_pi_home / "auth.json").write_text('{"google-ai-ultra":{"type":"oauth"}}', encoding="utf-8")
+    (fake_pi_home / "models.json").write_text("{}", encoding="utf-8")
+    (fake_pi_home / "settings.json").write_text("{}", encoding="utf-8")
+    (fake_pi_home / "extensions" / "magpie.ts").write_text("// magpie", encoding="utf-8")
+    (fake_pi_home / "extensions" / "hippocamp.ts").write_text("// should not load", encoding="utf-8")
+
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        pi_auth_file=fake_pi_home / "auth.json",
+        pi_bin="/usr/bin/pi",
+    )
+    agent_dir = cfg.pi_invest_agent_dir
+    assert agent_dir is not None
+
+    cmd_google = build_pi_command(
+        cfg,
+        prompt="hi",
+        session_id="s-g",
+        provider="google-ai-ultra",
+        model="gemini-4-neon",
+    )
+    assert (agent_dir / "auth.json").is_symlink()
+    assert (agent_dir / "models.json").is_symlink()
+    assert not (agent_dir / "settings.json").exists()
+    assert not (agent_dir / "extensions").exists()
+    assert "-e" not in cmd_google
+
+    cmd_magpie = build_pi_command(
+        cfg,
+        prompt="hi",
+        session_id="s-m",
+        provider="magpie",
+        model="group/senior",
+    )
+    assert "-e" in cmd_magpie
+    ext_arg = cmd_magpie[cmd_magpie.index("-e") + 1]
+    assert ext_arg.endswith("magpie.ts")
+    assert "hippocamp.ts" not in " ".join(cmd_magpie)
+
+
+@pytest.mark.asyncio
+async def test_run_l0_report_gate_uses_named_md_flag_for_3r_and_transcripts_dir_for_teardown(
+    tmp_path: Path,
+) -> None:
+    skills_root = tmp_path / "skills"
+    s3r = skills_root / "3r-framework" / "scripts"
+    std = skills_root / "earnings-teardown" / "scripts"
+    s3r.mkdir(parents=True)
+    std.mkdir(parents=True)
+    captured_args = tmp_path / "captured.json"
+    stub_py = (
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(captured_args)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        "print('OK')\n"
+    )
+    (s3r / "lint_report.py").write_text(stub_py, encoding="utf-8")
+    (std / "accept_report.py").write_text(stub_py, encoding="utf-8")
+
+    ir_root = tmp_path / "ir"
+    tr_dir = ir_root / "hk00700" / "transcripts"
+    tr_dir.mkdir(parents=True)
+
+    fake_uv = tmp_path / "fake_uv.sh"
+    fake_uv.write_text(f"#!/usr/bin/env bash\nshift 2\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        invest_skills_dir=skills_root,
+        ir_materials_dir=ir_root,
+        uv_bin=str(fake_uv),
+    )
+    rep = tmp_path / "report.md"
+    rep.write_text("# report", encoding="utf-8")
+
+    g_3r = await run_l0_report_gate(cfg, "3r", rep)
+    assert g_3r["passed"] is True
+    args_3r = json.loads(captured_args.read_text(encoding="utf-8"))
+    assert args_3r == ["--md", str(rep), "--mode", "local"]
+
+    g_td = await run_l0_report_gate(cfg, "teardown", rep, canonical_code="hk00700")
+    assert g_td["passed"] is True
+    args_td = json.loads(captured_args.read_text(encoding="utf-8"))
+    assert "--md" in args_td and str(rep) in args_td
+    assert "--transcripts-dir" in args_td and str(tr_dir) in args_td

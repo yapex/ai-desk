@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from .config import DEFAULT_GEMINI_DOCK_APP_ID, DEFAULT_GEMINI_DOCK_URL, Settings
+from .config import DEFAULT_GEMINI_DOCK_APP_ID, DEFAULT_GEMINI_DOCK_LANE, DEFAULT_GEMINI_DOCK_URL, Settings
 
 DEFAULT_GEMINI_DOCK_MODEL = "gemini-app-current"
 
@@ -203,7 +203,7 @@ async def ask_via_gemini_dock(
 
     payload: dict[str, Any] = {
         "app_id": DEFAULT_GEMINI_DOCK_APP_ID,
-        "lane": DEFAULT_GEMINI_DOCK_APP_ID,
+        "lane": DEFAULT_GEMINI_DOCK_LANE,
         "isolation": isolation,
         "priority": 0,
         "system": (system_instruction or "").strip(),
@@ -249,7 +249,7 @@ async def ask_via_gemini_dock(
         "job_id": str(data.get("job_id") or ""),
         "conv_id": str(data.get("conv_id") or ""),
         "reused_slot": bool(data.get("reused_slot", False)),
-        "lane": str(data.get("lane") or DEFAULT_GEMINI_DOCK_APP_ID),
+        "lane": str(data.get("lane") or DEFAULT_GEMINI_DOCK_LANE),
     }
 
 
@@ -287,7 +287,7 @@ async def enqueue_gemini_dock_job(
 
     job_payload: dict[str, Any] = {
         "app_id": DEFAULT_GEMINI_DOCK_APP_ID,
-        "lane": DEFAULT_GEMINI_DOCK_APP_ID,
+        "lane": DEFAULT_GEMINI_DOCK_LANE,
         "isolation": isolation,
         "system": (system_instruction or "").strip(),
         "prompt": (prompt or "").strip(),

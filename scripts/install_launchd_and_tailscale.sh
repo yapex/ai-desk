@@ -18,8 +18,29 @@ if [[ -d "$HOME/.local/state/wiki-desk" && ! -d "$HOME/.local/state/ai-desk" ]];
   echo "      Run: $SCRIPT_DIR/migrate_wiki_desk_to_ai_desk.sh --apply"
 fi
 
+AI_DESK_BIN_PATH="$ROOT_DIR/.venv/bin/ai-desk"
+if [[ ! -x "$AI_DESK_BIN_PATH" ]]; then
+  echo "ERROR: Expected executable not found at $AI_DESK_BIN_PATH" >&2
+  echo "       Run '/opt/homebrew/bin/uv sync' in $ROOT_DIR first." >&2
+  exit 1
+fi
+
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-cp "$PLIST_SRC" "$PLIST_DST"
+ROOT_DIR_VAL="$ROOT_DIR" AI_DESK_BIN_VAL="$AI_DESK_BIN_PATH" PLIST_SRC_VAL="$PLIST_SRC" PLIST_DST_VAL="$PLIST_DST" \
+  python3 - <<'PY'
+import os, pathlib, plistlib
+
+src = pathlib.Path(os.environ["PLIST_SRC_VAL"])
+dst = pathlib.Path(os.environ["PLIST_DST_VAL"])
+with src.open("rb") as fh:
+    data = plistlib.load(fh)
+data["WorkingDirectory"] = os.environ["ROOT_DIR_VAL"]
+env = dict(data.get("EnvironmentVariables") or {})
+env["AI_DESK_BIN"] = os.environ["AI_DESK_BIN_VAL"]
+data["EnvironmentVariables"] = env
+with dst.open("wb") as fh:
+    plistlib.dump(data, fh)
+PY
 plutil -lint "$PLIST_DST"
 
 # Always use bootout + bootstrap rather than `launchctl kickstart -k` so AIDeskServer forwards SIGTERM cleanly.

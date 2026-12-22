@@ -311,8 +311,6 @@ class ResearchOrchestrator:
         l0_results: dict[str, Any] = {}
         prior_reports: list[str] = []
         bundle_path = ""
-        gate_fn = self._l0_gate_fn or run_l0_report_gate
-
         for sk in EXEC_ORDER:
             if sk not in steps:
                 continue
@@ -402,7 +400,15 @@ class ResearchOrchestrator:
             if not report_file.is_file() and res.get("reply"):
                 report_file.write_text(str(res["reply"]), encoding="utf-8")
 
-            gate = await gate_fn(self._settings, sk, report_file)
+            if self._l0_gate_fn is not None:
+                gate = await self._l0_gate_fn(self._settings, sk, report_file)
+            else:
+                gate = await run_l0_report_gate(
+                    self._settings,
+                    sk,
+                    report_file,
+                    canonical_code=canonical_code,
+                )
             l0_ok = bool(gate.get("passed", False))
             l0_results[sk] = gate
             prior_reports.append(str(report_file))

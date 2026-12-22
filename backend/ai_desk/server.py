@@ -78,7 +78,14 @@ from .inbox_store import (
     InvalidDocumentError,
     PayloadTooLargeError,
 )
-from .llm import LLMAPIError, close_pooled_clients, list_remote_models, stream_llm_reply, test_llm_profile
+from .llm import (
+    LLMAPIError,
+    close_pooled_clients,
+    complete_llm_prompt,
+    list_remote_models,
+    stream_llm_reply,
+    test_llm_profile,
+)
 from .ir_downloader import IrDownloadManager, IrDownloadValidationError
 from .ir_materials_qa import detect_ir_suggestion
 from .intent_router import classify_desk_intent
@@ -108,6 +115,7 @@ from .writeback import (
     WritebackConflictError,
     WritebackError,
     apply_writeback,
+    detect_wiki_adapter,
     generate_writeback_draft,
     quick_save_thread_to_wiki,
     revert_writeback_run,
@@ -619,8 +627,16 @@ def create_app(
         except Exception:
             pass
         if remote is None:
+            xff = (request.headers.get("x-forwarded-for") or "").strip()
+            host_raw = (request.headers.get("host") or "").strip().lower()
+            if host_raw.startswith("["):
+                host_name = host_raw.split("]", 1)[0] + "]"
+            else:
+                host_name = host_raw.split(":", 1)[0]
             client_host = (request.client.host if request.client else "").strip().lower()
-            remote = client_host not in ("127.0.0.1", "::1", "localhost", "testclient", "")
+            local_clients = ("127.0.0.1", "::1", "localhost", "testclient", "")
+            local_hosts = ("127.0.0.1", "localhost", "[::1]", "testserver", "")
+            remote = not (not xff and client_host in local_clients and host_name in local_hosts)
         return await pi_auth.start_reauth(remote=remote)
 
     @app.get("/api/agent/auth/reauth/{job_id}")
@@ -736,6 +752,8 @@ def create_app(
         if not target_wid:
             raise HTTPException(status_code=400, detail="未找到目标知识库")
 
+        target_wiki = _require_wiki(target_wid)
+        adapter = detect_wiki_adapter(cfg, target_wiki)
         company = str(bundle.get("company_name") or bundle.get("symbol") or run_id).strip()
         period = str(bundle.get("period") or "最新").strip()
         published_runs: list[dict[str, Any]] = []
@@ -748,18 +766,19 @@ def create_app(
                 if key == "3r"
                 else ("排雷报告" if key == "risk" else f"{period}财报拆解")
             )
+            scoped_title = fixed_title if adapter == "yapex_ob" else f"{company}-{fixed_title}"
             wb = await apply_writeback(
                 cfg,
                 store,
                 index_mgr,
                 wiki_id=target_wid,
-                intent="new_topic",
-                title=f"{company}-{fixed_title}",
+                intent="raw",
+                title=scoped_title,
                 markdown=str(rep.get("content") or ""),
                 page_type="report",
                 category="财报报告",
                 company=company,
-                target_name=fixed_title,
+                target_name=f"{company}-{fixed_title}",
                 tags=[company, key],
                 sources=[f"会话:ai-desk/research/{run_id}"],
                 summary=f"{company} {period} {rep.get('label') or key} 正式验收归档",
@@ -1529,10 +1548,22 @@ def create_app(
         inflight_qa_controls[msg_id_str] = qa_ctrl
         inflight_qa_counts[tid_str] = inflight_qa_counts.get(tid_str, 0) + 1
 
+        def _pick_fast_override_profile() -> dict[str, Any]:
+            cand = store.resolve_llm_profile("overview")
+            if cand["protocol"] not in ("t3", "gemini_dock"):
+                return cand
+            if profile["protocol"] not in ("t3", "gemini_dock"):
+                return profile
+            for p in store.get_runtime_ai_config().get("llm_profiles") or []:
+                if p.get("protocol") in ("openai_compatible", "gemini", "anthropic"):
+                    req_key = bool(p.get("requires_api_key", True))
+                    has_key = bool((p.get("api_key") or "").strip())
+                    if not req_key or has_key:
+                        return p
+            return cand
+
         async def _stream_fast_override() -> str:
-            fast_profile = store.resolve_llm_profile("overview")
-            if fast_profile["protocol"] in ("t3", "gemini_dock"):
-                fast_profile = profile
+            fast_profile = _pick_fast_override_profile()
             await event_q.put(
                 (
                     "status",
@@ -1549,15 +1580,58 @@ def create_app(
             fast_parts: list[str] = []
             fast_sys = system_instruction + "\n\n【立刻回答模式】请跳过耗时的脚本重算与外网查证，基于当前已掌握的上下文立刻给出结论前置、简洁准确的快速回答。"
             fast_history = [*history_turns, {"role": "user", "content": context_prompt}]
-            async for delta in stream_llm_reply(
-                profile=fast_profile,
+            if fast_profile["protocol"] not in ("t3", "gemini_dock"):
+                async for delta in stream_llm_reply(
+                    profile=fast_profile,
+                    system_instruction=fast_sys,
+                    history=fast_history,
+                    transport=llm_transport,
+                ):
+                    fast_parts.append(delta)
+                    await event_q.put(("delta", {"text": delta}))
+                return "".join(fast_parts).strip()
+            fallback_txt = await complete_llm_prompt(
+                cfg,
+                fast_profile,
                 system_instruction=fast_sys,
-                history=fast_history,
+                prompt=context_prompt,
+                title=f"立刻回答 · {thread['title'][:24]}",
                 transport=llm_transport,
-            ):
-                fast_parts.append(delta)
-                await event_q.put(("delta", {"text": delta}))
-            return "".join(fast_parts).strip()
+                t3_ask_fn=t3_ask_fn,
+                gemini_dock_ask_fn=gemini_dock_ask_fn,
+            )
+            if fallback_txt:
+                await event_q.put(("delta", {"text": fallback_txt}))
+            return fallback_txt.strip()
+
+        async def _await_or_answer_now(coro: Awaitable[Any]) -> tuple[bool, Any]:
+            if answer_now_event.is_set():
+                if hasattr(coro, "close"):
+                    coro.close()
+                return True, None
+            work_task = asyncio.create_task(coro)  # type: ignore[arg-type]
+            ev_task = asyncio.create_task(answer_now_event.wait())
+            done, _pending = await asyncio.wait(
+                {work_task, ev_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if ev_task in done and answer_now_event.is_set():
+                if not work_task.done():
+                    work_task.cancel()
+                    try:
+                        await work_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                elif not work_task.cancelled():
+                    # Consume any exception cleanly
+                    _ = work_task.exception()
+                return True, None
+            ev_task.cancel()
+            try:
+                await ev_task
+            except asyncio.CancelledError:
+                pass
+            return False, work_task.result()
 
         async def _run_qa_turn() -> None:
             full_parts: list[str] = []
@@ -1569,7 +1643,7 @@ def create_app(
             answered_fast_override = False
             tool_traces: list[str] = []
             try:
-                if qa_deep_runner is not None and eff_mode != "overview":
+                if eff_mode != "overview":
                     await event_q.put(
                         (
                             "status",
@@ -1582,6 +1656,7 @@ def create_app(
                             },
                         )
                     )
+                if qa_deep_runner is not None and eff_mode != "overview":
 
                     async def _on_trace(line: str) -> None:
                         tool_traces.append(line)
@@ -1625,8 +1700,8 @@ def create_app(
                         profile.get("t3_options") or {},
                     )
                     full_prompt = f"{system_instruction}\n\n{context_prompt}" if not t3_tid else context_prompt
-                    if t3_ask_fn is not None:
-                        res = await t3_ask_fn(
+                    t3_coro = (
+                        t3_ask_fn(
                             settings=cfg,
                             prompt=full_prompt,
                             title=thread["title"],
@@ -1636,8 +1711,8 @@ def create_app(
                             model=eff_model or cfg.t3_model,
                             options=t3_opts,
                         )
-                    else:
-                        res = await ask_via_t3(
+                        if t3_ask_fn is not None
+                        else ask_via_t3(
                             cfg,
                             prompt=full_prompt,
                             title=thread["title"],
@@ -1647,28 +1722,36 @@ def create_app(
                             model=eff_model or cfg.t3_model,
                             options=t3_opts,
                         )
-                    reply_text = str(res.get("reply") or "").strip()
-                    t3_tid = res.get("thread_id") or t3_tid
-                    t3_link = res.get("thread_link") or t3_link
-                    if t3_tid:
-                        store.update_qa_thread(
-                            tid_str,
-                            t3_thread_id=t3_tid,
-                            t3_thread_link=t3_link,
-                            backend_id=profile["id"],
-                        )
-                        t3_captured_visuals = capture_t3_visuals(
-                            cfg,
-                            t3_tid,
-                            exclude_names=t3_before_names,
-                            min_mtime=t3_turn_started_ts - 5.0,
-                        )
-                    if reply_text:
-                        full_parts.append(reply_text)
-                        await event_q.put(("delta", {"text": reply_text}))
+                    )
+                    interrupted, res = await _await_or_answer_now(t3_coro)
+                    if interrupted:
+                        answered_fast_override = True
+                        fast_txt = await _stream_fast_override()
+                        if fast_txt:
+                            full_parts.append(fast_txt)
+                    else:
+                        reply_text = str(res.get("reply") or "").strip()
+                        t3_tid = res.get("thread_id") or t3_tid
+                        t3_link = res.get("thread_link") or t3_link
+                        if t3_tid:
+                            store.update_qa_thread(
+                                tid_str,
+                                t3_thread_id=t3_tid,
+                                t3_thread_link=t3_link,
+                                backend_id=profile["id"],
+                            )
+                            t3_captured_visuals = capture_t3_visuals(
+                                cfg,
+                                t3_tid,
+                                exclude_names=t3_before_names,
+                                min_mtime=t3_turn_started_ts - 5.0,
+                            )
+                        if reply_text:
+                            full_parts.append(reply_text)
+                            await event_q.put(("delta", {"text": reply_text}))
                 elif protocol == "gemini_dock" and gemini_dock_ask_fn is not None:
                     dock_url = (profile.get("base_url") or "").strip() or None
-                    res = await gemini_dock_ask_fn(
+                    gd_coro = gemini_dock_ask_fn(
                         settings=cfg,
                         system_instruction=system_instruction,
                         prompt=context_prompt,
@@ -1678,10 +1761,17 @@ def create_app(
                         base_url=dock_url,
                         allow_web=eff_allow_web,
                     )
-                    reply_text = str(res.get("reply") or "").strip()
-                    if reply_text:
-                        full_parts.append(reply_text)
-                        await event_q.put(("delta", {"text": reply_text}))
+                    interrupted, res = await _await_or_answer_now(gd_coro)
+                    if interrupted:
+                        answered_fast_override = True
+                        fast_txt = await _stream_fast_override()
+                        if fast_txt:
+                            full_parts.append(fast_txt)
+                    else:
+                        reply_text = str(res.get("reply") or "").strip()
+                        if reply_text:
+                            full_parts.append(reply_text)
+                            await event_q.put(("delta", {"text": reply_text}))
                 elif protocol == "gemini_dock":
                     dock_url = (profile.get("base_url") or "").strip() or None
                     enq = await enqueue_gemini_dock_job(
@@ -1709,12 +1799,38 @@ def create_app(
                     max_wait_sec = max(60.0, float(cfg.gemini_dock_timeout_min) * 60.0 + 120.0)
                     poll_idx = 0
                     while True:
-                        job_info = await get_gemini_dock_job(
-                            cfg,
-                            gd_job_id,
-                            base_url=dock_url,
-                            transport=eff_gd_transport,
+                        if answer_now_event.is_set():
+                            try:
+                                await cancel_gemini_dock_job(
+                                    cfg, gd_job_id, base_url=dock_url, transport=eff_gd_transport
+                                )
+                            except Exception:
+                                pass
+                            answered_fast_override = True
+                            fast_txt = await _stream_fast_override()
+                            if fast_txt:
+                                full_parts.append(fast_txt)
+                            break
+                        interrupted, job_info = await _await_or_answer_now(
+                            get_gemini_dock_job(
+                                cfg,
+                                gd_job_id,
+                                base_url=dock_url,
+                                transport=eff_gd_transport,
+                            )
                         )
+                        if interrupted:
+                            try:
+                                await cancel_gemini_dock_job(
+                                    cfg, gd_job_id, base_url=dock_url, transport=eff_gd_transport
+                                )
+                            except Exception:
+                                pass
+                            answered_fast_override = True
+                            fast_txt = await _stream_fast_override()
+                            if fast_txt:
+                                full_parts.append(fast_txt)
+                            break
                         j_status = job_info["status"]
                         j_stage = job_info["stage"] or j_status
                         elapsed_sec = round(max(0.0, asyncio.get_running_loop().time() - t0_mono), 1)
@@ -1726,6 +1842,7 @@ def create_app(
                             "status": j_status,
                             "elapsed_sec": elapsed_sec,
                             "model": eff_model or DEFAULT_GEMINI_DOCK_MODEL,
+                            "can_answer_now": True,
                         }
                         if j_status == "queued":
                             sched = await get_gemini_dock_scheduler_snapshot(
@@ -1781,22 +1898,61 @@ def create_app(
                                 ("error", {"detail": "已取消排队", "thread_id": tid_str, "cancelled": True})
                             )
                             return
-                        await asyncio.sleep(max(0.005, float(gd_poll_interval_sec)))
+                        try:
+                            await asyncio.wait_for(
+                                answer_now_event.wait(),
+                                timeout=max(0.005, float(gd_poll_interval_sec)),
+                            )
+                        except asyncio.TimeoutError:
+                            pass
                 else:
                     chat_history = [*history_turns, {"role": "user", "content": context_prompt}]
-                    async for delta in stream_llm_reply(
+                    aiter = stream_llm_reply(
                         profile=profile,
                         system_instruction=system_instruction,
                         history=chat_history,
                         model_override=eff_model or None,
                         enable_web_search=(eff_mode == "research" and protocol == "gemini"),
                         transport=llm_transport,
-                    ):
-                        if answer_now_event.is_set():
-                            answered_fast_override = True
-                            break
-                        full_parts.append(delta)
-                        await event_q.put(("delta", {"text": delta}))
+                    ).__aiter__()
+                    try:
+                        while True:
+                            if answer_now_event.is_set():
+                                answered_fast_override = True
+                                break
+                            next_task = asyncio.create_task(aiter.__anext__())
+                            ev_task = asyncio.create_task(answer_now_event.wait())
+                            done, _pending = await asyncio.wait(
+                                {next_task, ev_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if ev_task in done and answer_now_event.is_set():
+                                if not next_task.done():
+                                    next_task.cancel()
+                                    try:
+                                        await next_task
+                                    except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                                        pass
+                                elif not next_task.cancelled():
+                                    _ = next_task.exception()
+                                answered_fast_override = True
+                                break
+                            ev_task.cancel()
+                            try:
+                                await ev_task
+                            except asyncio.CancelledError:
+                                pass
+                            try:
+                                delta = next_task.result()
+                            except StopAsyncIteration:
+                                break
+                            full_parts.append(delta)
+                            await event_q.put(("delta", {"text": delta}))
+                    finally:
+                        try:
+                            await aiter.aclose()
+                        except Exception:
+                            pass
                     if answered_fast_override and not "".join(full_parts).strip():
                         fast_txt = await _stream_fast_override()
                         if fast_txt:

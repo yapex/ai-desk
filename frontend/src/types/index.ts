@@ -247,7 +247,7 @@ export interface QACitation {
   heading: string
   snippet: string
   engine?: string
-  kind?: 'wiki' | 'filing'
+  kind?: 'wiki' | 'filing' | 'research_report'
   tier?: string
 }
 

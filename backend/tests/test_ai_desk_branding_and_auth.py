@@ -85,14 +85,18 @@ async def test_pi_google_auth_states_and_never_leaks_tokens(tmp_path: Path) -> N
     assert "SUPER_SECRET" not in json.dumps(s_ok)
 
     # 2) Within 24h -> expiring_soon
-    soon_iso = (datetime.now(timezone.utc) - timedelta(days=6, hours=10)).isoformat().replace("+00:00", "Z")
+    soon_dt = datetime.now(timezone.utc) - timedelta(days=6, hours=10)
+    soon_iso = soon_dt.isoformat().replace("+00:00", "Z")
+    os.utime(auth_file, (soon_dt.timestamp(), soon_dt.timestamp()))
     store.set_setting("pi_google_last_reauth_at", {"at": soon_iso})
     s_warn = await check_pi_google_auth(cfg, store=store, runner_fn=ok_runner)
     assert s_warn["status"] == "expiring_soon"
     assert s_warn["remaining_hours"] is not None and 0 < s_warn["remaining_hours"] <= 24
 
     # 3) Over 7 days -> expired
-    old_iso = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+    old_dt = datetime.now(timezone.utc) - timedelta(days=8)
+    old_iso = old_dt.isoformat().replace("+00:00", "Z")
+    os.utime(auth_file, (old_dt.timestamp(), old_dt.timestamp()))
     store.set_setting("pi_google_last_reauth_at", {"at": old_iso})
     s_exp = await check_pi_google_auth(cfg, store=store, runner_fn=ok_runner)
     assert s_exp["status"] == "expired"
@@ -179,3 +183,68 @@ def test_agent_auth_http_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     os.utime(dist_dir / "index.html", None)
     client_legacy = TestClient(create_app(Settings(data_dir=tmp_path / "s2", frontend_dist_dir=dist_dir)))
     assert client_legacy.get("/api/health").json()["frontend_build"] == "legacy-999"
+
+
+@pytest.mark.asyncio
+async def test_pi_google_auth_uses_newer_mtime_and_deduplicates_reauth(tmp_path: Path) -> None:
+    data_dir = tmp_path / "state"
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"google-ai-ultra": {"type": "oauth"}}), encoding="utf-8")
+    # Set file mtime to 1 hour ago
+    now_ts = datetime.now(timezone.utc).timestamp()
+    os.utime(auth_file, (now_ts - 3600, now_ts - 3600))
+
+    cfg = Settings(data_dir=data_dir, pi_auth_file=auth_file)
+    store = DeskStore(cfg)
+    # DB record is stale (8 days ago), simulating manual CLI re-login outside UI
+    stale_iso = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat().replace("+00:00", "Z")
+    store.set_setting("pi_google_last_reauth_at", {"at": stale_iso})
+
+    async def ok_runner(_bin: str, _prov: str) -> tuple[int, str, str]:
+        return 0, json.dumps({"status": "ready"}), ""
+
+    st = await check_pi_google_auth(cfg, store=store, runner_fn=ok_runner)
+    assert st["status"] == "ok"
+    assert st["remaining_hours"] is not None and st["remaining_hours"] > 160
+
+    # Concurrent start_reauth of same mode reuses in-flight job
+    calls = {"count": 0}
+
+    async def mock_login(_spec: dict) -> dict:
+        calls["count"] += 1
+        return {"ok": True, "status": "waiting_user", "auth_url": "https://accounts.google.com/mock", "message": "wait"}
+
+    from ai_desk.pi_auth import PiAuthManager
+
+    mgr = PiAuthManager(cfg, store, login_launcher_fn=mock_login, check_runner_fn=ok_runner)
+    j1 = await mgr.start_reauth(remote=True)
+    j2 = await mgr.start_reauth(remote=True)
+    assert j1["job_id"] == j2["job_id"]
+    assert calls["count"] == 1
+
+
+def test_reauth_auto_detects_remote_behind_tailscale_proxy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    cfg = Settings(data_dir=tmp_path / "state")
+    seen_remote: list[bool] = []
+
+    async def mock_login(spec: dict) -> dict:
+        seen_remote.append(bool(spec["remote"]))
+        return {"ok": True, "status": "done", "message": "ok"}
+
+    client = TestClient(create_app(cfg, pi_auth_login_launcher=mock_login))
+    r_proxy = client.post(
+        "/api/agent/auth/reauth",
+        headers={"X-Forwarded-For": "100.64.0.12", "Host": "mac-mini.tail1234.ts.net:8785"},
+    )
+    assert r_proxy.status_code == 200
+    assert r_proxy.json()["mode"] == "remote_url"
+    assert seen_remote == [True]
+
+    r_local = client.post("/api/agent/auth/reauth", headers={"Host": "127.0.0.1:8785"})
+    assert r_local.status_code == 200
+    assert r_local.json()["mode"] == "local_browser"
+    assert seen_remote == [True, False]

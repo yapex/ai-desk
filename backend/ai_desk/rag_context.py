@@ -395,7 +395,7 @@ async def build_research_qa_context(
                 "page_type": "research",
                 "heading": period,
                 "snippet": _truncate(content, 200),
-                "kind": "filing",
+                "kind": "research_report",
                 "tier": "REPORT",
             }
         )
@@ -437,7 +437,10 @@ async def build_research_qa_context(
                 settings, buffett_wiki, buffett_snap, query=question, limit=2, snippet_limit=700
             )
             if full_b:
-                b_blocks = [f"- [[warren_buffett_wiki:{c['rel_path']}]]（{c['title']}）：{c['snippet']}" for c in full_b]
+                b_blocks = [
+                    f"- [[wiki:warren_buffett_wiki/{c['rel_path']}|{c['title']}]]：{c['snippet']}"
+                    for c in full_b
+                ]
                 parts.append("【巴菲特 Wiki 思想参照】\n" + "\n".join(b_blocks))
                 citations.extend(short_b)
         except Exception:

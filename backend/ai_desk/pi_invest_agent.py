@@ -37,6 +37,47 @@ ISOLATED_SYSTEM_REDLINES = (
 )
 
 
+def _prepare_isolated_agent_dir(
+    settings: Settings,
+    agent_dir: Path,
+    provider: str,
+) -> list[str]:
+    """Symlink only read-only auth/model catalogs into the isolated agent dir.
+
+    Never links settings.json, sessions/, hippocamp.ts, or orca-*.ts.
+    Returns extra CLI args (e.g. `-e .../magpie.ts` when provider == 'magpie').
+    """
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    base_pi_dir = settings.pi_auth_file.parent
+    extra_args: list[str] = []
+    if not base_pi_dir.is_dir():
+        return extra_args
+
+    for fname in ("auth.json", "models.json", "models-store.json"):
+        src = base_pi_dir / fname
+        if not src.is_file():
+            continue
+        dest = agent_dir / fname
+        try:
+            if dest.is_symlink():
+                try:
+                    cur_target = dest.resolve(strict=False)
+                except OSError:
+                    cur_target = None
+                if cur_target != src.resolve(strict=False):
+                    dest.unlink()
+            if not dest.exists() and not dest.is_symlink():
+                dest.symlink_to(src.resolve())
+        except OSError:
+            continue
+
+    if (provider or "").strip() == "magpie":
+        magpie_ext = base_pi_dir / "extensions" / "magpie.ts"
+        if magpie_ext.is_file():
+            extra_args.extend(["-e", str(magpie_ext.resolve())])
+    return extra_args
+
+
 def build_pi_command(
     settings: Settings,
     *,
@@ -50,7 +91,7 @@ def build_pi_command(
     """Build strictly isolated Pi CLI invocation using explicit allowlists."""
     agent_dir = Path(settings.pi_invest_agent_dir or (settings.data_dir / "pi-invest-agent"))
     sessions_dir = agent_dir / "sessions"
-    agent_dir.mkdir(parents=True, exist_ok=True)
+    extra_ext_args = _prepare_isolated_agent_dir(settings, agent_dir, provider)
     sessions_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
@@ -63,6 +104,7 @@ def build_pi_command(
         session_id,
         "--no-mcp",
         "--no-extensions",
+        *extra_ext_args,
         "--no-context-files",
         "--no-skills",
     ]
@@ -292,6 +334,8 @@ async def run_l0_report_gate(
     settings: Settings,
     step_key: str,
     report_path: Path,
+    *,
+    canonical_code: str = "",
 ) -> dict[str, Any]:
     """Programmatically run skill L0 gate scripts (accept_report / lint_report / check_report)."""
     if not report_path.is_file():
@@ -301,9 +345,13 @@ async def run_l0_report_gate(
     if step_key == "teardown":
         s_dir = settings.invest_skills_dir / "earnings-teardown" / "scripts"
         if (s_dir / "accept_report.py").is_file():
-            candidates.append(
-                ("accept_report.py", s_dir / "accept_report.py", ["--md", str(report_path)])
-            )
+            args = ["--md", str(report_path)]
+            code_clean = (canonical_code or "").strip()
+            if code_clean:
+                tr_dir = settings.ir_materials_dir / code_clean / "transcripts"
+                if tr_dir.is_dir():
+                    args.extend(["--transcripts-dir", str(tr_dir)])
+            candidates.append(("accept_report.py", s_dir / "accept_report.py", args))
     elif step_key == "risk":
         s_dir = settings.invest_skills_dir / "risk-scan" / "scripts"
         if (s_dir / "check_report.py").is_file():
@@ -311,7 +359,13 @@ async def run_l0_report_gate(
     elif step_key == "3r":
         s_dir = settings.invest_skills_dir / "3r-framework" / "scripts"
         if (s_dir / "lint_report.py").is_file():
-            candidates.append(("lint_report.py", s_dir / "lint_report.py", [str(report_path)]))
+            candidates.append(
+                (
+                    "lint_report.py",
+                    s_dir / "lint_report.py",
+                    ["--md", str(report_path), "--mode", "local"],
+                )
+            )
 
     if not candidates:
         size = report_path.stat().st_size

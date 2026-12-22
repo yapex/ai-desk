@@ -195,3 +195,120 @@ def test_publish_research_run_enforces_l0_gate_and_curator_http_endpoints(
     rr = client.post("/api/curator/run", json={})
     assert rr.status_code == 200
     assert rr.json()["run"]["status"] == "done"
+
+
+def test_publish_research_run_yapex_ob_writes_raw_reports_without_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_wiki_py = Path.home() / ".gemini" / "config" / "skills" / "ob-wiki" / "scripts" / "wiki.py"
+    if not real_wiki_py.is_file():
+        pytest.skip("ob-wiki wiki.py not present")
+
+    vault = tmp_path / "yapex_ob"
+    vault.mkdir(parents=True)
+    (vault / "index.md").write_text("# 首页\n", encoding="utf-8")
+    (vault / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (vault / "AGENTS.md").write_text("使用 ob-wiki skill 的 wiki.py 写入\n", encoding="utf-8")
+    (vault / "log.md").write_text("# Log\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(vault), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.email", "test@ai-desk.local"], check=True)
+    subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(vault), "commit", "-qm", "init"], check=True)
+
+    arch_dir = tmp_path / "archive"
+    for rid, sym, name in (
+        ("SPGI_2026Q3__a", "SPGI", "标普全球"),
+        ("MSFT_2026Q3__b", "MSFT", "微软"),
+    ):
+        rd = arch_dir / rid / "reports"
+        rd.mkdir(parents=True)
+        (arch_dir / rid / "run_manifest.json").write_text(
+            json.dumps({"symbol": sym, "company_name": name, "period": "2026Q3", "l0_passed": True}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (rd / f"01_3r_{sym}.md").write_text(f"# {name} 3R\n护城河强。", encoding="utf-8")
+
+    monkeypatch.setenv(
+        "AI_DESK_WIKIS_JSON",
+        json.dumps([{"id": "yapex_ob", "name": "yapex_ob", "root_path": str(vault), "log_page": "log.md"}]),
+    )
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        gemini_dock_archive_dir=arch_dir,
+        ob_wiki_scripts_dir=real_wiki_py.parent,
+        writeback_trigger_hooks=False,
+    )
+    client = TestClient(create_app(cfg))
+
+    r1 = client.post("/api/research/runs/SPGI_2026Q3__a/publish", json={"wiki_id": "yapex_ob"})
+    assert r1.status_code == 200, r1.text
+    r2 = client.post("/api/research/runs/MSFT_2026Q3__b/publish", json={"wiki_id": "yapex_ob"})
+    assert r2.status_code == 200, r2.text
+
+    p1 = r1.json()["runs"][0]["target_paths"]
+    p2 = r2.json()["runs"][0]["target_paths"]
+    assert any(p.startswith("raw/reports/标普全球/") and p.endswith(".md") for p in p1), p1
+    assert any(p.startswith("raw/reports/微软/") and p.endswith(".md") for p in p2), p2
+    assert len(list((vault / "raw" / "reports").rglob("*.md"))) == 2
+    assert not (vault / "research").exists()
+
+
+@pytest.mark.asyncio
+async def test_curator_llm_failure_does_not_mark_curated_and_sql_does_not_starve_old_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    wiki_root = tmp_path / "wiki"
+    _init_git_wiki(wiki_root)
+    monkeypatch.setenv(
+        "AI_DESK_WIKIS_JSON",
+        json.dumps([{"id": "test_wiki", "name": "Test Wiki", "root_path": str(wiki_root), "log_page": "wiki/log.md"}]),
+    )
+    cfg = Settings(data_dir=tmp_path / "state", writeback_trigger_hooks=False)
+    store = DeskStore(cfg)
+    inbox = InboxStore(cfg)
+    idx = WikiIndexManager()
+    store.save_curator_prefs({"mode": "auto_apply", "target_wiki_id": "test_wiki", "min_messages": 2})
+
+    # Seed 1 older multi-turn deep thread + 35 newer 1-turn threads
+    deep_tid = _seed_thread(
+        store,
+        "老的深度研究",
+        "为什么 FICO 分数有极强定价权？",
+        "因为银行监管模型深度嵌入了 FICO 评分，且它在房贷总成本中占比极低，提价弹性极低。" * 4,
+        turns=2,
+    )
+    for i in range(35):
+        _seed_thread(store, f"单轮-{i}", "问个短问题", "这是单轮回复。" * 10, turns=1)
+
+    uncurated = store.list_uncurated_qa_threads(min_messages=2, limit=30)
+    assert [t["id"] for t in uncurated] == [deep_tid]
+
+    # Force writeback LLM profile to fail HTTP 500; curator must NOT auto-apply raw fallback or mark curated
+    store.save_llm_config(
+        profiles=[
+            {
+                "id": "broken-http",
+                "name": "Broken",
+                "protocol": "openai_compatible",
+                "base_url": "http://127.0.0.1:1/v1",
+                "model": "broken",
+                "requires_api_key": False,
+            }
+        ],
+        default_profile_id="broken-http",
+        task_routes={"writeback": "broken-http"},
+    )
+    rec = await run_nightly_curation(cfg, store, inbox, idx, trigger="manual")
+    assert rec["extracted_count"] == 0
+    assert rec["items"][0]["action"] == "error"
+    # Thread remains uncurated for retry
+    still_pending = store.list_uncurated_qa_threads(min_messages=2, limit=30)
+    assert [t["id"] for t in still_pending] == [deep_tid]
+    assert inbox.list_recent(limit=10) == []
+    assert not any((wiki_root / "wiki" / "research").glob("*.md"))
+    _ = httpx

@@ -1907,6 +1907,8 @@ class DeskStore:
 
     def list_uncurated_qa_threads(self, *, min_messages: int = 2, limit: int = 30) -> list[dict[str, Any]]:
         """Return threads with new messages past curated_message_count and >= min_messages done turns."""
+        eff_min = max(1, int(min_messages))
+        eff_limit = max(1, min(int(limit), 100))
         with self._lock, self._conn() as conn:
             rows = conn.execute(
                 """
@@ -1915,15 +1917,14 @@ class DeskStore:
                     (SELECT COUNT(*) FROM qa_messages m WHERE m.thread_id = t.id AND m.role = 'assistant' AND m.status = 'done') AS done_asst_cnt
                 FROM qa_threads t
                 WHERE (SELECT COUNT(*) FROM qa_messages m WHERE m.thread_id = t.id) > COALESCE(t.curated_message_count, 0)
+                  AND (SELECT COUNT(*) FROM qa_messages m WHERE m.thread_id = t.id AND m.role = 'assistant' AND m.status = 'done') >= ?
                 ORDER BY t.updated_at DESC
                 LIMIT ?
                 """,
-                (max(1, min(int(limit), 100)),),
+                (eff_min, eff_limit),
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
-                if int(r["done_asst_cnt"] or 0) < max(1, int(min_messages)):
-                    continue
                 mrows = conn.execute(
                     "SELECT * FROM qa_messages WHERE thread_id = ? ORDER BY created_at ASC",
                     (r["id"],),

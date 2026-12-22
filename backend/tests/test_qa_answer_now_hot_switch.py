@@ -154,3 +154,149 @@ def test_qa_answer_now_hot_switches_deep_turn_to_fast_stream(
             assert any("dcf_scenario.py" in t for t in done_events[0]["message"]["meta"].get("tool_trace", []))
 
     asyncio.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_research_qa_context_uses_wiki_prefix_and_research_report_kind(tmp_path: Path) -> None:
+    from ai_desk.wiki_index import WikiIndexManager
+
+    bf_root = tmp_path / "bf"
+    (bf_root / "wiki" / "concepts").mkdir(parents=True)
+    (bf_root / "wiki" / "concepts" / "moat.md").write_text(
+        "---\ntitle: 护城河\n---\n定价权与资本回报率是护城河核心。\n",
+        encoding="utf-8",
+    )
+    bf_wiki = {
+        "id": "warren_buffett_wiki",
+        "name": "巴菲特 Wiki",
+        "root_path": str(bf_root),
+        "entry_page": "index.md",
+    }
+    bf_snap = WikiIndexManager().get_snapshot(bf_wiki)
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        ir_materials_dir=tmp_path / "ir",
+        invest_db_dir=tmp_path / "invest-db",
+    )
+    _sys, prompt, cits = await build_research_qa_context(
+        cfg,
+        run_id="run-2",
+        company_name="苹果",
+        symbol="AAPL",
+        period="2026Q3",
+        reports=[{"key": "3r", "label": "3R 分析", "filename": "3R分析报告.md", "content": "现金流充沛。"}],
+        question="护城河和定价权",
+        buffett_wiki=bf_wiki,
+        buffett_snap=bf_snap,
+    )
+    assert cits[0]["kind"] == "research_report"
+    assert "[[wiki:warren_buffett_wiki/" in prompt
+    assert "[[warren_buffett_wiki:" not in prompt
+
+
+@pytest.mark.parametrize("slow_protocol", ["t3", "gemini_dock"])
+def test_qa_answer_now_works_on_production_t3_and_geminidock_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    slow_protocol: str,
+) -> None:
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    arch_dir = tmp_path / "archive"
+    rdir = arch_dir / "AAPL_2026Q3__test"
+    (rdir / "reports").mkdir(parents=True)
+    (rdir / "reports" / "01_3r_AAPL.md").write_text("# 3R\n回购缩股。", encoding="utf-8")
+
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        gemini_dock_archive_dir=arch_dir,
+        ir_materials_dir=tmp_path / "ir",
+        invest_db_dir=tmp_path / "invest-db",
+    )
+    store = DeskStore(cfg)
+    store.save_llm_config(
+        profiles=[
+            {
+                "id": "fast-http",
+                "name": "Fast HTTP",
+                "protocol": "openai_compatible",
+                "base_url": "http://127.0.0.1:19999/v1",
+                "model": "mock-fast",
+                "requires_api_key": False,
+            },
+            {
+                "id": "slow-prof",
+                "name": f"Slow {slow_protocol}",
+                "protocol": slow_protocol,
+                "model": "slow-model",
+                "requires_api_key": False,
+            },
+        ],
+        default_profile_id="slow-prof",
+        task_routes={"overview": "fast-http", "qa": "slow-prof"},
+    )
+
+    def fast_sse_handler(_req: httpx.Request) -> httpx.Response:
+        sse = (
+            'data: {"choices":[{"delta":{"content":"⚡速答：回购增厚EPS。"}}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+    async def slow_fn(**_kwargs):
+        await asyncio.sleep(5.0)
+        return {"reply": "太慢了"}
+
+    gd_cancelled = {"flag": False}
+
+    def gd_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/jobs":
+            return httpx.Response(202, json={"ok": True, "job": {"job_id": "gd-slow", "status": "queued"}})
+        if req.method == "GET" and req.url.path == "/v1/jobs/gd-slow":
+            return httpx.Response(200, json={"ok": True, "job": {"job_id": "gd-slow", "status": "running", "progress": {"stage": "thinking"}}})
+        if req.method == "POST" and req.url.path == "/v1/jobs/gd-slow/cancel":
+            gd_cancelled["flag"] = True
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"ok": True, "scheduler": {}})
+
+    app = create_app(
+        cfg,
+        llm_transport=httpx.MockTransport(fast_sse_handler),
+        gemini_dock_transport=httpx.MockTransport(gd_handler),
+        gd_poll_interval_sec=0.05,
+        t3_ask_fn=slow_fn if slow_protocol == "t3" else None,
+        # Notice: qa_deep_runner is None (production path!)
+    )
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            ask_task = asyncio.create_task(
+                ac.post(
+                    "/api/qa/ask",
+                    json={
+                        "scope_type": "research",
+                        "scope_id": "AAPL_2026Q3__test",
+                        "question": "回购怎么看",
+                        "mode": "qa",
+                    },
+                )
+            )
+            msg_id = ""
+            for _ in range(40):
+                active = (await ac.get("/api/qa/active")).json().get("tasks") or []
+                if active:
+                    msg_id = active[0]["message_id"]
+                    break
+                await asyncio.sleep(0.02)
+            assert msg_id
+            await asyncio.sleep(0.08)
+            sw = await ac.post(f"/api/qa/messages/{msg_id}/answer-now")
+            assert sw.status_code == 200 and sw.json()["switching"] is True
+            resp = await ask_task
+            assert resp.status_code == 200
+            assert "⚡速答：回购增厚EPS。" in resp.text
+            assert '"answered_fast_override": true' in resp.text.lower()
+            if slow_protocol == "gemini_dock":
+                assert gd_cancelled["flag"] is True
+
+    asyncio.run(_run())
