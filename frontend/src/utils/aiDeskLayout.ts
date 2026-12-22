@@ -47,15 +47,13 @@ export interface AiDeskPresentation {
 export interface UnifiedModalLayoutInput {
   viewportWidth: number
   isCoarsePointer: boolean
-  modalMode: 'closed' | 'minimized' | 'compact' | 'maximized'
-  hasActiveThread: boolean
+  modalMode: 'closed' | 'minimized' | 'maximized'
 }
 
 export interface UnifiedModalLayout {
   isMobileSheet: boolean
   useTouchFab: boolean
   showKeyboardHints: boolean
-  collapseTopOmnibox: boolean
   showDesktopHistorySidebar: boolean
 }
 
@@ -182,13 +180,11 @@ export function resolveUnifiedModalLayout(input: UnifiedModalLayoutInput): Unifi
   const isMobileSheet = input.viewportWidth < MOBILE_SHEET_MAX_WIDTH
   const useTouchFab = input.viewportWidth < DESKTOP_SIDEBAR_MIN_WIDTH || input.isCoarsePointer
   const showKeyboardHints = !input.isCoarsePointer && input.viewportWidth >= DESKTOP_SIDEBAR_MIN_WIDTH
-  const collapseTopOmnibox = isMobileSheet && input.hasActiveThread
   const showDesktopHistorySidebar = !isMobileSheet && input.modalMode === 'maximized'
   return {
     isMobileSheet,
     useTouchFab,
     showKeyboardHints,
-    collapseTopOmnibox,
     showDesktopHistorySidebar,
   }
 }
@@ -263,7 +259,7 @@ export function resolveMobileFabState(input: {
   }
   return {
     tone: 'default',
-    label: '问库 / 检索',
+    label: '问 AI',
     showSpinner: false,
     showDot: false,
     hasMultiTasks: false,
@@ -275,7 +271,7 @@ export function formatCoarseSelectionFabLabel(
   scopeType: 'wiki' | 'inbox' | 'filing',
   filingPageNumber = 0
 ): string {
-  if (!coarseSelection) return '问库 / 检索'
+  if (!coarseSelection) return '问 AI'
   if (scopeType === 'filing' && filingPageNumber > 0) {
     return `引用选中提问 (${coarseSelection.length}字 · p.${filingPageNumber})`
   }
@@ -433,22 +429,21 @@ export function resolveSearchHitsExpanded(input: {
 }
 
 export interface CmdJAction {
-  nextModalMode: 'closed' | 'minimized' | 'compact' | 'maximized'
+  nextModalMode: 'closed' | 'minimized' | 'maximized'
   resumeThreadId: string | null
 }
 
 export function resolveCmdJAction(input: {
-  modalMode: 'closed' | 'minimized' | 'compact' | 'maximized'
+  modalMode: 'closed' | 'minimized' | 'maximized'
   hasActiveThread: boolean
   latestThreadId: string | null
-  restoreModalMode?: 'compact' | 'maximized'
   returnAnchorThreadId?: string | null
 }): CmdJAction {
-  const isOpen = input.modalMode === 'compact' || input.modalMode === 'maximized'
+  const isOpen = input.modalMode === 'maximized'
   if (isOpen) {
     if (!input.hasActiveThread && input.latestThreadId) {
       return {
-        nextModalMode: input.modalMode,
+        nextModalMode: 'maximized',
         resumeThreadId: input.latestThreadId,
       }
     }
@@ -457,15 +452,14 @@ export function resolveCmdJAction(input: {
       resumeThreadId: null,
     }
   }
-  const reopenMode = input.restoreModalMode ?? 'compact'
   if (input.returnAnchorThreadId) {
     return {
-      nextModalMode: reopenMode,
+      nextModalMode: 'maximized',
       resumeThreadId: input.returnAnchorThreadId,
     }
   }
   return {
-    nextModalMode: reopenMode,
+    nextModalMode: 'maximized',
     resumeThreadId: !input.hasActiveThread ? input.latestThreadId : null,
   }
 }
@@ -532,4 +526,68 @@ export function computeAutoGrowHeight(input: AutoGrowHeightInput): AutoGrowHeigh
     return { height: maxH, overflowY: 'auto' }
   }
   return { height: raw, overflowY: 'hidden' }
+}
+
+export interface ModalViewportBoxInput {
+  isMobileSheet: boolean
+  useTouchFab: boolean
+  visualViewportHeight: number | null
+  visualViewportOffsetTop: number
+}
+
+export interface ModalViewportBox {
+  backdropTopPx: number | null
+  backdropHeightPx: number | null
+  backdropPaddingTopPx: number | null
+  backdropPaddingBottomPx: number | null
+  cardHeightPx: number | null
+  cardMaxHeightPx: number | null
+}
+
+/**
+ * Compute explicit backdrop & card pixel bounds pinned to window.visualViewport
+ * on touch devices so fullscreen iPad/iPhone modals keep the single bottom
+ * composer pinned cleanly above the software keyboard.
+ */
+export function resolveModalViewportBox(input: ModalViewportBoxInput): ModalViewportBox {
+  if (
+    !(input.isMobileSheet || input.useTouchFab) ||
+    input.visualViewportHeight === null ||
+    !Number.isFinite(input.visualViewportHeight) ||
+    input.visualViewportHeight <= 0
+  ) {
+    return {
+      backdropTopPx: null,
+      backdropHeightPx: null,
+      backdropPaddingTopPx: null,
+      backdropPaddingBottomPx: null,
+      cardHeightPx: null,
+      cardMaxHeightPx: null,
+    }
+  }
+
+  const vvH = Math.round(input.visualViewportHeight)
+  const vvTop = Math.max(0, Math.round(input.visualViewportOffsetTop || 0))
+
+  if (input.isMobileSheet) {
+    return {
+      backdropTopPx: vvTop,
+      backdropHeightPx: vvH,
+      backdropPaddingTopPx: 0,
+      backdropPaddingBottomPx: 0,
+      cardHeightPx: vvH,
+      cardMaxHeightPx: vvH,
+    }
+  }
+
+  const pad = 8
+  const avail = Math.max(180, vvH - pad * 2)
+  return {
+    backdropTopPx: vvTop,
+    backdropHeightPx: vvH,
+    backdropPaddingTopPx: pad,
+    backdropPaddingBottomPx: pad,
+    cardHeightPx: avail,
+    cardMaxHeightPx: avail,
+  }
 }

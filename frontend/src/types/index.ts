@@ -1,7 +1,7 @@
 export type LLMProtocol = 't3' | 'gemini_dock' | 'openai_compatible' | 'anthropic' | 'gemini'
 export type LLMTaskSlot = 'overview' | 'qa' | 'research' | 'writeback' | 'annotate'
 export type QAMode = 'overview' | 'qa' | 'research'
-export type UnifiedModalMode = 'closed' | 'minimized' | 'compact' | 'maximized'
+export type UnifiedModalMode = 'closed' | 'minimized' | 'maximized'
 export type LLMReasoningEffort = '' | 'none' | 'low' | 'medium' | 'high'
 export type ReaderTheme = 'warm' | 'clean' | 'dark'
 
@@ -128,6 +128,7 @@ export interface WikiProfile {
   log_page: string
   pinned_pages: string[]
   include_top: string[]
+  linked_wiki_ids?: string[]
   sort_order: number
   exists: boolean
   has_zg_index: boolean
@@ -231,6 +232,15 @@ export interface SearchContentHit {
   engine: string
 }
 
+export interface FederatedSearchGroup {
+  wiki_id: string
+  wiki_name: string
+  engine: string
+  elapsed_ms: number
+  page_hits: SearchPageHit[]
+  content_hits: SearchContentHit[]
+}
+
 export interface WikiSearchResponse {
   query: string
   mode: string
@@ -238,6 +248,7 @@ export interface WikiSearchResponse {
   elapsed_ms: number
   page_hits: SearchPageHit[]
   content_hits: SearchContentHit[]
+  federated_results?: FederatedSearchGroup[]
 }
 
 export interface QACitation {
@@ -247,8 +258,10 @@ export interface QACitation {
   heading: string
   snippet: string
   engine?: string
-  kind?: 'wiki' | 'filing'
+  kind?: 'wiki' | 'filing' | 'cross_wiki'
   tier?: string
+  wiki_id?: string
+  wiki_name?: string
 }
 
 export interface IrDownloadSuggestion {
@@ -329,6 +342,7 @@ export interface QAMessageMeta {
   allow_web?: boolean
   has_gap?: boolean
   ir_codes?: string[]
+  federated_wikis?: { id: string; name: string }[]
   visuals?: QAVisual[]
   gd_job_id?: string
   gd_base_url?: string

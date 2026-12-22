@@ -324,6 +324,7 @@ def default_wiki_profiles() -> list[dict[str, Any]]:
     workspace = Path.home() / "workspace"
 
     yapex_dir = workspace / "yapex_ob"
+    buffett_dir = workspace / "warren_buffett_wiki"
     if yapex_dir.is_dir():
         profiles.append(
             {
@@ -336,11 +337,11 @@ def default_wiki_profiles() -> list[dict[str, Any]]:
                 "log_page": "log.md",
                 "pinned_pages": ["index.md", "追踪台账.md", "定时任务台账.md", "SCHEMA.md", "log.md"],
                 "include_top": [],
+                "linked_wiki_ids": ["warren_buffett_wiki"] if buffett_dir.is_dir() else [],
                 "sort_order": 0,
             }
         )
 
-    buffett_dir = workspace / "warren_buffett_wiki"
     if buffett_dir.is_dir():
         profiles.append(
             {
@@ -353,6 +354,7 @@ def default_wiki_profiles() -> list[dict[str, Any]]:
                 "log_page": "wiki/log.md",
                 "pinned_pages": ["index.md", "SCHEMA.md", "wiki/log.md", "README.md"],
                 "include_top": ["index.md", "SCHEMA.md", "README.md", "log.md", "wiki", "raw", "docs"],
+                "linked_wiki_ids": [],
                 "sort_order": 1,
             }
         )

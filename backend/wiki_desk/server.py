@@ -90,7 +90,7 @@ from .rag_context import (
     detect_overview_gap,
     resolve_question,
 )
-from .search import search_wiki
+from .search import search_wiki, search_wiki_federated
 from .t3_bridge import T3BridgeError, ask_via_t3, fetch_latest_t3_reply
 from .writeback import (
     WritebackConflictError,
@@ -197,6 +197,7 @@ class CreateWikiRequest(BaseModel):
     log_page: str = "log.md"
     pinned_pages: list[str] | None = None
     include_top: list[str] | None = None
+    linked_wiki_ids: list[str] | None = None
 
 
 class UpdateWikiRequest(BaseModel):
@@ -208,6 +209,7 @@ class UpdateWikiRequest(BaseModel):
     log_page: str | None = None
     pinned_pages: list[str] | None = None
     include_top: list[str] | None = None
+    linked_wiki_ids: list[str] | None = None
 
 
 class AskQARequest(BaseModel):
@@ -228,6 +230,7 @@ class AskQARequest(BaseModel):
     page_number: int | None = None
     entity_path: str = ""
     ir_codes: list[str] = Field(default_factory=list)
+    federated: bool = False
 
 
 class IrDownloadRequest(BaseModel):
@@ -500,6 +503,44 @@ def create_app(
             raise WikiPageNotFoundError(f"未找到挂载的 Wiki：{wiki_id}")
         return wiki
 
+    def _sanitize_linked_wiki_ids(
+        primary_id: str | None,
+        raw_ids: list[str] | None,
+    ) -> list[str] | None:
+        if raw_ids is None:
+            return None
+        known_ids = {str(w["id"]) for w in store.list_wikis()}
+        self_id = (primary_id or "").strip()
+        out: list[str] = []
+        for item in raw_ids:
+            wid = str(item or "").strip()
+            if not wid or wid == self_id or wid not in known_ids or wid in out:
+                continue
+            out.append(wid)
+        return out
+
+    def _resolve_linked_wiki_targets(
+        primary_wiki: dict[str, Any],
+    ) -> list[tuple[dict[str, Any], Any]]:
+        primary_id = str(primary_wiki.get("id") or "")
+        raw_ids = primary_wiki.get("linked_wiki_ids") or []
+        targets: list[tuple[dict[str, Any], Any]] = []
+        seen: set[str] = {primary_id}
+        for item in raw_ids:
+            wid = str(item or "").strip()
+            if not wid or wid in seen:
+                continue
+            seen.add(wid)
+            ref_w = store.get_wiki(wid)
+            if not ref_w or not ref_w.get("exists"):
+                continue
+            try:
+                ref_snap = index_mgr.get_snapshot(ref_w)
+                targets.append((ref_w, ref_snap))
+            except (WikiPageNotFoundError, OSError):
+                continue
+        return targets
+
     # ---------- Health & Settings ----------
 
     @app.get("/api/health")
@@ -639,6 +680,7 @@ def create_app(
             log_page=req.log_page,
             pinned_pages=req.pinned_pages,
             include_top=req.include_top,
+            linked_wiki_ids=_sanitize_linked_wiki_ids(req.id, req.linked_wiki_ids),
         )
         index_mgr.invalidate(created["id"])
         snap = index_mgr.get_snapshot(created, force=True)
@@ -648,6 +690,11 @@ def create_app(
     @app.patch("/api/wikis/{wiki_id}")
     async def update_wiki(wiki_id: str, req: UpdateWikiRequest) -> dict[str, Any]:
         existing = _require_wiki(wiki_id)
+        sanitized_links = (
+            _sanitize_linked_wiki_ids(existing["id"], req.linked_wiki_ids)
+            if req.linked_wiki_ids is not None
+            else None
+        )
         updated = store.upsert_wiki(
             wiki_id=existing["id"],
             name=req.name if req.name is not None else existing["name"],
@@ -658,6 +705,7 @@ def create_app(
             log_page=req.log_page if req.log_page is not None else existing["log_page"],
             pinned_pages=req.pinned_pages if req.pinned_pages is not None else existing["pinned_pages"],
             include_top=req.include_top if req.include_top is not None else existing["include_top"],
+            linked_wiki_ids=sanitized_links,
             sort_order=existing["sort_order"],
         )
         index_mgr.invalidate(updated["id"])
@@ -798,10 +846,26 @@ def create_app(
         q: str = Query(default=""),
         mode: str = Query(default="auto"),
         limit: int = Query(default=15, ge=1, le=50),
+        federated: bool = Query(default=False),
+        linked_limit: int = Query(default=6, ge=1, le=20),
     ) -> dict[str, Any]:
         wiki = _require_wiki(wiki_id)
         snap = index_mgr.get_snapshot(wiki)
-        return await search_wiki(cfg, wiki, snap, q, mode=mode, limit=limit)
+        if federated:
+            linked_targets = _resolve_linked_wiki_targets(wiki)
+            return await search_wiki_federated(
+                cfg,
+                wiki,
+                snap,
+                q,
+                linked_targets=linked_targets,
+                mode=mode,
+                limit=limit,
+                linked_limit=linked_limit,
+            )
+        res = await search_wiki(cfg, wiki, snap, q, mode=mode, limit=limit)
+        res["federated_results"] = []
+        return res
 
     # ---------- Q&A Threads & SSE Ask ----------
 
@@ -1045,11 +1109,18 @@ def create_app(
 
         citations: list[dict[str, Any]] = []
         effective_page_path = req.page_path
+        federated_meta: list[dict[str, str]] = []
         if scope_type == "wiki":
             wiki = _require_wiki(req.scope_id)
             snap = index_mgr.get_snapshot(wiki)
             if req.page_path:
                 resolve_safe_relpath(snap.root_path, req.page_path)
+            linked_targets = _resolve_linked_wiki_targets(wiki) if req.federated else []
+            if linked_targets:
+                federated_meta = [
+                    {"id": str(w["id"]), "name": str(w.get("name") or w["id"])}
+                    for w, _ in linked_targets
+                ]
             system_instruction, context_prompt, citations = await build_wiki_qa_context(
                 cfg,
                 wiki,
@@ -1060,6 +1131,7 @@ def create_app(
                 include_current_page=req.include_current_page,
                 mode=eff_mode,
                 ir_codes=req.ir_codes,
+                linked_wikis=linked_targets or None,
             )
             default_title = (
                 f"{snap.pages[req.page_path].title} · {question_text[:28]}"
@@ -1172,6 +1244,8 @@ def create_app(
         }
         if req.ir_codes:
             initial_meta["ir_codes"] = [str(c).strip() for c in req.ir_codes if str(c).strip()][:2]
+        if federated_meta:
+            initial_meta["federated_wikis"] = federated_meta
         pending_msg = store.append_qa_message(
             thread_id=thread["id"],
             role="assistant",

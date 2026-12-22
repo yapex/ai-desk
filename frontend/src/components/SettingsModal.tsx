@@ -183,6 +183,7 @@ export function SettingsModal({
   const [newWikiEntry, setNewWikiEntry] = useState('index.md')
   const [newWikiSchema, setNewWikiSchema] = useState('SCHEMA.md')
   const [wikiSaving, setWikiSaving] = useState(false)
+  const [linkingWikiId, setLinkingWikiId] = useState<string | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   useEffect(() => {
@@ -331,6 +332,29 @@ export function SettingsModal({
       setMessage({ text: '已取消挂载（磁盘原目录未受影响）' })
     } catch (err) {
       setMessage({ text: err instanceof Error ? err.message : '移除失败', isError: true })
+    }
+  }
+
+  const handleToggleLinkedWiki = async (primaryWiki: WikiProfile, refWikiId: string) => {
+    if (linkingWikiId === primaryWiki.id) return
+    const curIds = primaryWiki.linked_wiki_ids || []
+    const exists = curIds.includes(refWikiId)
+    const nextIds = exists ? curIds.filter((id) => id !== refWikiId) : [...curIds, refWikiId]
+    setLinkingWikiId(primaryWiki.id)
+    setMessage(null)
+    try {
+      await api.updateWiki(primaryWiki.id, { linked_wiki_ids: nextIds })
+      await onWikisUpdated()
+      const refName = wikis.find((x) => x.id === refWikiId)?.name || refWikiId
+      setMessage({
+        text: exists
+          ? `已取消「${primaryWiki.name}」对「${refName}」的联邦关联`
+          : `已将「${refName}」挂载为「${primaryWiki.name}」的联邦参考库`,
+      })
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : '更新联邦关联失败', isError: true })
+    } finally {
+      setLinkingWikiId(null)
     }
   }
 
@@ -957,35 +981,70 @@ export function SettingsModal({
             <div className="space-y-5">
               <div className="space-y-2">
                 <div className="text-xs font-semibold opacity-65">已挂载的本地 Wiki（原目录只读保护）</div>
-                {wikis.map((w) => (
-                  <div
-                    key={w.id}
-                    className="flex items-center justify-between gap-3 rounded-xl border p-3.5"
-                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 text-xs font-bold">
-                        <span>{w.name}</span>
-                        {w.has_zg_index && (
-                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-700">
-                            zg 语义索引
-                          </span>
-                        )}
-                      </div>
-                      <div className="truncate font-mono text-[11px] opacity-60 mt-0.5">
-                        {w.root_path} · 入口 {w.entry_page}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveWiki(w.id)}
-                      title="取消挂载（不删硬盘文件）"
-                      className="rounded-lg p-1.5 text-red-500 hover:bg-red-500/10"
+                {wikis.map((w) => {
+                  const otherWikis = wikis.filter((other) => other.id !== w.id)
+                  const linkedIds = w.linked_wiki_ids || []
+                  const isUpdatingLinks = linkingWikiId === w.id
+                  return (
+                    <div
+                      key={w.id}
+                      className="rounded-xl border p-3.5 space-y-2.5"
+                      style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-xs font-bold">
+                            <span>{w.name}</span>
+                            {w.has_zg_index && (
+                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-700">
+                                zg 语义索引
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate font-mono text-[11px] opacity-60 mt-0.5">
+                            {w.root_path} · 入口 {w.entry_page}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveWiki(w.id)}
+                          title="取消挂载（不删硬盘文件）"
+                          className="rounded-lg p-1.5 text-red-500 hover:bg-red-500/10"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      {otherWikis.length > 0 && (
+                        <div
+                          className="flex flex-wrap items-center gap-1.5 border-t pt-2 text-[11px]"
+                          style={{ borderColor: 'var(--wd-border)' }}
+                        >
+                          <span className="opacity-60 mr-0.5">联邦参考库：</span>
+                          {otherWikis.map((other) => {
+                            const checked = linkedIds.includes(other.id)
+                            return (
+                              <button
+                                key={other.id}
+                                type="button"
+                                disabled={isUpdatingLinks}
+                                onClick={() => void handleToggleLinkedWiki(w, other.id)}
+                                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                                  checked
+                                    ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                    : 'border-dashed opacity-70 hover:opacity-100'
+                                }`}
+                                style={!checked ? { borderColor: 'var(--wd-border)' } : undefined}
+                              >
+                                <span>{checked ? '🔗' : '+'}</span>
+                                <span>{other.name}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
 
               <div
