@@ -526,6 +526,13 @@ def _default_vic_dig_dir() -> Path:
     return Path("/Users/Shared/workspace/vic-dig")
 
 
+def _default_sec_tickers_cache_path() -> Path:
+    env_path = _env("AI_DESK_SEC_TICKERS_PATH").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return Path.home() / ".cache" / "invest_data" / "sec_company_tickers.json"
+
+
 def _default_uv_bin() -> str:
     explicit = _env("AI_DESK_UV_BIN", "WIKI_DESK_UV_BIN").strip()
     if explicit:
@@ -628,6 +635,7 @@ class Settings:
     invest_skills_dir: Path = field(default_factory=_default_invest_skills_dir)
     portfolio_tracking_path: Path = field(default_factory=_default_portfolio_tracking_path)
     vic_dig_dir: Path = field(default_factory=_default_vic_dig_dir)
+    sec_tickers_cache_path: Path = field(default_factory=_default_sec_tickers_cache_path)
     uv_bin: str = field(default_factory=_default_uv_bin)
     ob_wiki_scripts_dir: Path = field(default_factory=_default_ob_wiki_scripts_dir)
     gemini_dock_archive_dir: Path = field(default_factory=_default_gemini_dock_archive_dir)
@@ -660,6 +668,7 @@ class Settings:
         self.invest_skills_dir = Path(self.invest_skills_dir).expanduser().resolve()
         self.portfolio_tracking_path = Path(self.portfolio_tracking_path).expanduser()
         self.vic_dig_dir = Path(self.vic_dig_dir).expanduser()
+        self.sec_tickers_cache_path = Path(self.sec_tickers_cache_path).expanduser()
         self.ob_wiki_scripts_dir = Path(self.ob_wiki_scripts_dir).expanduser().resolve()
         self.gemini_dock_archive_dir = Path(self.gemini_dock_archive_dir).expanduser().resolve()
         if not (self.t3_project or "").strip():

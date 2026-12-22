@@ -92,6 +92,8 @@ from .intent_router import classify_desk_intent
 from .nightly_curator import run_nightly_curation
 from .pi_auth import PiAuthExpiredError, PiAuthManager
 from .research_orchestrator import ResearchOrchestrator
+from .vic_catalog import build_vic_catalog, read_vic_item_detail
+from .vic_screener import VicScreenLlmFn, VicScreenManager
 from .qa_visuals import (
     VISUAL_ID_RE,
     capture_t3_visuals,
@@ -455,6 +457,17 @@ class RunCuratorRequest(BaseModel):
     mode: str | None = None
 
 
+class UpdateVicItemRequest(BaseModel):
+    user_priority: str | None = None
+    ignored: bool | None = None
+    note: str | None = None
+
+
+class StartVicScreenRequest(BaseModel):
+    idea_ids: list[str] | None = None
+    limit: int = 3
+
+
 def _sse_event(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -476,6 +489,7 @@ def create_app(
     research_pi_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     research_l0_gate_fn: Callable[[Settings, str, Path], Awaitable[dict[str, Any]]] | None = None,
     qa_deep_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    vic_screen_llm_fn: VicScreenLlmFn | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -506,6 +520,7 @@ def create_app(
         l0_gate_fn=research_l0_gate_fn,
         pi_auth_check_runner=pi_auth_check_runner,
     )
+    vic_screener = VicScreenManager(cfg, store, llm_fn=vic_screen_llm_fn)
     inflight_qa_counts: dict[str, int] = {}
     inflight_qa_tasks: set[asyncio.Task[None]] = set()
     inflight_qa_controls: dict[str, dict[str, Any]] = {}
@@ -535,6 +550,7 @@ def create_app(
     app.state.ir_downloader = ir_downloader
     app.state.pi_auth = pi_auth
     app.state.research_orch = research_orch
+    app.state.vic_screener = vic_screener
 
     app.add_middleware(
         CORSMiddleware,
@@ -692,18 +708,21 @@ def create_app(
 
     # ---------- AI Desk Home Radar (read-only) ----------
 
-    @app.get("/api/desk/radar")
-    async def get_desk_radar() -> dict[str, Any]:
-        recent = load_recent_research(cfg, store)
-        yapex_snap = None
+    def _get_yapex_snapshot() -> Any | None:
         yapex_prof = store.get_wiki("yapex_ob")
         if yapex_prof and yapex_prof.get("exists"):
             try:
-                yapex_snap = index_mgr.get_snapshot(yapex_prof)
+                return index_mgr.get_snapshot(yapex_prof)
             except Exception:
-                yapex_snap = None
+                return None
+        return None
+
+    @app.get("/api/desk/radar")
+    async def get_desk_radar() -> dict[str, Any]:
+        recent = load_recent_research(cfg, store)
+        yapex_snap = _get_yapex_snapshot()
         earnings = load_earnings_reminders(cfg, recent, yapex_snapshot=yapex_snap)
-        vic = load_vic_opportunities(cfg)
+        vic = load_vic_opportunities(cfg, store=store, yapex_snapshot=yapex_snap)
         auth_status = await pi_auth.get_status()
         gd_sched = await get_gemini_dock_scheduler_snapshot(cfg, transport=eff_gd_transport)
         return {
@@ -718,6 +737,72 @@ def create_app(
                 "waiting_count": int((gd_sched or {}).get("waiting_count") or 0),
             },
         }
+
+    @app.get("/api/desk/vic/items")
+    async def list_desk_vic_items(
+        tab: str = "actionable",
+        market: str = "",
+        verdict: str = "",
+        q: str = "",
+    ) -> dict[str, Any]:
+        yapex_snap = _get_yapex_snapshot()
+        catalog = build_vic_catalog(
+            cfg,
+            store,
+            yapex_snapshot=yapex_snap,
+            tab=tab,
+            market=market,
+            verdict=verdict,
+            q=q,
+        )
+        summary = load_vic_opportunities(cfg, store=store, yapex_snapshot=yapex_snap)
+        return {
+            "counts": catalog["counts"],
+            "items": catalog["items"],
+            "active_job": vic_screener.get_active_job(),
+            "latest_run_id": summary["latest_run_id"],
+            "latest_run_date": summary["latest_run_date"],
+            "batches": summary["batches"],
+        }
+
+    @app.get("/api/desk/vic/items/{idea_id}")
+    async def get_desk_vic_item_detail(idea_id: str) -> dict[str, Any]:
+        detail = read_vic_item_detail(cfg, store, idea_id, yapex_snapshot=_get_yapex_snapshot())
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"未找到 VIC 候选标的：{idea_id}")
+        return detail
+
+    @app.patch("/api/desk/vic/items/{idea_id}")
+    async def patch_desk_vic_item_state(idea_id: str, req: UpdateVicItemRequest) -> dict[str, Any]:
+        if not idea_id.isdigit():
+            raise HTTPException(status_code=400, detail=f"非法的 VIC idea_id：{idea_id}")
+        store.upsert_vic_item_state(
+            idea_id,
+            user_priority=req.user_priority,
+            ignored=req.ignored,
+            note=req.note,
+        )
+        catalog = build_vic_catalog(cfg, store, yapex_snapshot=_get_yapex_snapshot(), tab="all")
+        item = next((x for x in catalog["items"] if x["id"] == idea_id), None)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"未找到 VIC 候选标的：{idea_id}")
+        return {"item": item, "counts": catalog["counts"]}
+
+    @app.post("/api/desk/vic/screen")
+    async def start_desk_vic_screen(req: StartVicScreenRequest) -> dict[str, Any]:
+        job = vic_screener.start_job(
+            idea_ids=req.idea_ids,
+            limit=req.limit,
+            yapex_snapshot=_get_yapex_snapshot(),
+        )
+        return {"job": job}
+
+    @app.get("/api/desk/vic/screen/{job_id}")
+    async def get_desk_vic_screen_job(job_id: str) -> dict[str, Any]:
+        job = vic_screener.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"未找到 VIC 快筛任务：{job_id}")
+        return {"job": job}
 
     @app.get("/api/desk/vic/{run_id}")
     async def get_desk_vic_digest(run_id: str) -> dict[str, Any]:

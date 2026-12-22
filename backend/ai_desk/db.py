@@ -261,6 +261,27 @@ CREATE TABLE IF NOT EXISTS curation_runs (
 
 CREATE INDEX IF NOT EXISTS idx_curation_runs_created
 ON curation_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS vic_item_states (
+    idea_id TEXT PRIMARY KEY,
+    user_priority TEXT NOT NULL DEFAULT '',
+    ignored INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    ai_verdict TEXT NOT NULL DEFAULT '',
+    ai_priority TEXT NOT NULL DEFAULT '',
+    ai_company_cn TEXT NOT NULL DEFAULT '',
+    ai_one_liner TEXT NOT NULL DEFAULT '',
+    ai_reason TEXT NOT NULL DEFAULT '',
+    ai_why_author TEXT NOT NULL DEFAULT '',
+    ai_top_l1_to_verify TEXT NOT NULL DEFAULT '',
+    ai_market TEXT NOT NULL DEFAULT '',
+    ai_exchange TEXT NOT NULL DEFAULT '',
+    ai_workup_symbol TEXT NOT NULL DEFAULT '',
+    ai_five_q_json TEXT NOT NULL DEFAULT '{}',
+    ai_screened_at TEXT NOT NULL DEFAULT '',
+    ai_model TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -2056,3 +2077,202 @@ class DeskStore:
                 }
             )
         return out
+
+    # ---------- VIC Workbench Item States ----------
+
+    @staticmethod
+    def _serialize_vic_state(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            five_q = json.loads(row["ai_five_q_json"] or "{}")
+            if not isinstance(five_q, dict):
+                five_q = {}
+        except (TypeError, json.JSONDecodeError):
+            five_q = {}
+        return {
+            "idea_id": str(row["idea_id"]),
+            "user_priority": str(row["user_priority"] or ""),
+            "ignored": bool(row["ignored"]),
+            "note": str(row["note"] or ""),
+            "ai_verdict": str(row["ai_verdict"] or ""),
+            "ai_priority": str(row["ai_priority"] or ""),
+            "ai_company_cn": str(row["ai_company_cn"] or ""),
+            "ai_one_liner": str(row["ai_one_liner"] or ""),
+            "ai_reason": str(row["ai_reason"] or ""),
+            "ai_why_author": str(row["ai_why_author"] or ""),
+            "ai_top_l1_to_verify": str(row["ai_top_l1_to_verify"] or ""),
+            "ai_market": str(row["ai_market"] or ""),
+            "ai_exchange": str(row["ai_exchange"] or ""),
+            "ai_workup_symbol": str(row["ai_workup_symbol"] or ""),
+            "ai_five_q": {str(k): str(v) for k, v in five_q.items()},
+            "ai_screened_at": str(row["ai_screened_at"] or ""),
+            "ai_model": str(row["ai_model"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def list_vic_item_states(self) -> dict[str, dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute("SELECT * FROM vic_item_states").fetchall()
+        return {str(r["idea_id"]): self._serialize_vic_state(r) for r in rows}
+
+    def get_vic_item_state(self, idea_id: str) -> dict[str, Any] | None:
+        iid = str(idea_id or "").strip()
+        if not iid:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM vic_item_states WHERE idea_id = ?",
+                (iid,),
+            ).fetchone()
+        return self._serialize_vic_state(row) if row else None
+
+    def upsert_vic_item_state(
+        self,
+        idea_id: str,
+        *,
+        user_priority: str | None = None,
+        ignored: bool | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        iid = str(idea_id or "").strip()
+        if not iid or not iid.isdigit():
+            raise ValueError(f"非法的 VIC idea_id：{idea_id}")
+        if user_priority is not None and user_priority not in ("", "pinned", "P1", "P2", "P3"):
+            raise ValueError(f"非法的优先级：{user_priority}")
+
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            existing = conn.execute(
+                "SELECT user_priority, ignored, note FROM vic_item_states WHERE idea_id = ?",
+                (iid,),
+            ).fetchone()
+            cur_prio = str(existing["user_priority"] or "") if existing else ""
+            cur_ignored = int(existing["ignored"] or 0) if existing else 0
+            cur_note = str(existing["note"] or "") if existing else ""
+
+            new_prio = cur_prio if user_priority is None else user_priority
+            new_ignored = cur_ignored if ignored is None else (1 if ignored else 0)
+            new_note = cur_note if note is None else str(note)[:2000]
+
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE vic_item_states
+                    SET user_priority = ?, ignored = ?, note = ?, updated_at = ?
+                    WHERE idea_id = ?
+                    """,
+                    (new_prio, new_ignored, new_note, now, iid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO vic_item_states (
+                        idea_id, user_priority, ignored, note, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (iid, new_prio, new_ignored, new_note, now),
+                )
+            row = conn.execute(
+                "SELECT * FROM vic_item_states WHERE idea_id = ?",
+                (iid,),
+            ).fetchone()
+        return self._serialize_vic_state(row)
+
+    def save_vic_ai_screen(
+        self,
+        idea_id: str,
+        result: dict[str, Any],
+        *,
+        model_label: str = "",
+    ) -> dict[str, Any]:
+        iid = str(idea_id or "").strip()
+        if not iid or not iid.isdigit():
+            raise ValueError(f"非法的 VIC idea_id：{idea_id}")
+
+        now = utc_now_iso()
+        ai_verdict = str(result.get("verdict") or "").strip()
+        ai_priority = str(result.get("suggested_priority") or result.get("ai_priority") or "").strip()
+        if ai_priority not in ("", "P1", "P2", "P3"):
+            ai_priority = ""
+        ai_company_cn = str(result.get("company_cn") or "").strip()[:120]
+        ai_one_liner = str(result.get("one_liner") or "").strip()[:600]
+        ai_reason = str(result.get("reason") or "").strip()[:1200]
+        ai_why_author = str(result.get("why_author") or "").strip()[:1000]
+        ai_top_l1 = str(result.get("top_l1_to_verify") or "").strip()[:800]
+        ai_market = str(result.get("market") or "").strip().upper()
+        if ai_market not in ("", "US", "HK", "CN", "OTHER"):
+            ai_market = ""
+        ai_exchange = str(result.get("exchange") or "").strip()[:40]
+        ai_workup_symbol = str(result.get("workup_symbol") or "").strip()[:32]
+        raw_five_q = result.get("five_q") if isinstance(result.get("five_q"), dict) else {}
+        five_q_clean = {str(k): str(v)[:600] for k, v in raw_five_q.items()}
+        ai_model = str(model_label or "").strip()[:120]
+
+        with self._lock, self._conn() as conn:
+            existing = conn.execute(
+                "SELECT idea_id FROM vic_item_states WHERE idea_id = ?",
+                (iid,),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE vic_item_states
+                    SET ai_verdict = ?, ai_priority = ?, ai_company_cn = ?,
+                        ai_one_liner = ?, ai_reason = ?, ai_why_author = ?,
+                        ai_top_l1_to_verify = ?, ai_market = ?, ai_exchange = ?,
+                        ai_workup_symbol = ?, ai_five_q_json = ?,
+                        ai_screened_at = ?, ai_model = ?, updated_at = ?
+                    WHERE idea_id = ?
+                    """,
+                    (
+                        ai_verdict,
+                        ai_priority,
+                        ai_company_cn,
+                        ai_one_liner,
+                        ai_reason,
+                        ai_why_author,
+                        ai_top_l1,
+                        ai_market,
+                        ai_exchange,
+                        ai_workup_symbol,
+                        json.dumps(five_q_clean, ensure_ascii=False),
+                        now,
+                        ai_model,
+                        now,
+                        iid,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO vic_item_states (
+                        idea_id, user_priority, ignored, note,
+                        ai_verdict, ai_priority, ai_company_cn,
+                        ai_one_liner, ai_reason, ai_why_author,
+                        ai_top_l1_to_verify, ai_market, ai_exchange,
+                        ai_workup_symbol, ai_five_q_json,
+                        ai_screened_at, ai_model, updated_at
+                    ) VALUES (?, '', 0, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        iid,
+                        ai_verdict,
+                        ai_priority,
+                        ai_company_cn,
+                        ai_one_liner,
+                        ai_reason,
+                        ai_why_author,
+                        ai_top_l1,
+                        ai_market,
+                        ai_exchange,
+                        ai_workup_symbol,
+                        json.dumps(five_q_clean, ensure_ascii=False),
+                        now,
+                        ai_model,
+                        now,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM vic_item_states WHERE idea_id = ?",
+                (iid,),
+            ).fetchone()
+        return self._serialize_vic_state(row)

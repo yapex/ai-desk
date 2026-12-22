@@ -10,7 +10,7 @@ import { PageView } from './components/PageView'
 import { ResearchFlowCard } from './components/ResearchFlowCard'
 import { ResearchReportView } from './components/ResearchReportView'
 import { UnifiedDeskModal } from './components/UnifiedDeskModal'
-import { VicDigestView } from './components/VicDigestView'
+import { VicWorkbenchView } from './components/VicWorkbenchView'
 import { WikiSidebar } from './components/WikiSidebar'
 import type { WritebackInboxDocInfo } from './components/WritebackModal'
 import { initPwaAutoUpdate } from './utils/pwaUpdate'
@@ -57,7 +57,7 @@ import type {
   ResearchDraftPlan,
   ResearchRunRecord,
   UnifiedModalMode,
-  VicDigestDetail,
+  VicCatalogItem,
   VicOpportunityItem,
   WikiPageData,
   WikiPinnedItem,
@@ -101,9 +101,7 @@ export default function App() {
     error: string | null
   } | null>(null)
   const pendingFallbackRetryRef = useRef<{ steps: string[]; engine: 'hybrid' | 'geminidock' | 'pi' } | null>(null)
-  const [vicDetail, setVicDetail] = useState<VicDigestDetail | null>(null)
-  const [vicLoading, setVicLoading] = useState(false)
-  const [vicError, setVicError] = useState<string | null>(null)
+  const [vicInitialIdeaId, setVicInitialIdeaId] = useState<string | null>(null)
   const [archiveReports, setArchiveReports] = useState<ArchiveRunReports | null>(null)
   const [archiveLoading, setArchiveLoading] = useState(false)
   const [archiveError, setArchiveError] = useState<string | null>(null)
@@ -530,22 +528,6 @@ export default function App() {
     }
   }, [])
 
-  const openVicDigest = useCallback(async (runId: string) => {
-    setActiveTab('vic')
-    setSidebarOpen(false)
-    setVicLoading(true)
-    setVicError(null)
-    try {
-      const detail = await api.getVicDigest(runId)
-      setVicDetail(detail)
-    } catch (err) {
-      setVicDetail(null)
-      setVicError(err instanceof Error ? err.message : '加载 VIC 日报失败')
-    } finally {
-      setVicLoading(false)
-    }
-  }, [])
-
   const openRecentResearch = useCallback(async (item: RecentResearchItem) => {
     setSidebarOpen(false)
     if (item.source === 'local' && item.status === 'running') {
@@ -678,7 +660,7 @@ export default function App() {
   )
 
   const handleConvertVicItem = useCallback(
-    (item: VicOpportunityItem) => {
+    (item: VicCatalogItem | VicOpportunityItem) => {
       const label = item.company_cn || item.name || item.ticker
       void submitNaturalLanguage(`将 VIC 挖宝选出的 ${label} 转入正式投研`, {
         symbol: item.workup_symbol || item.ticker,
@@ -1649,7 +1631,11 @@ export default function App() {
             submittingIntent={submittingIntent}
             onSubmitNaturalLanguage={handleHomeSubmit}
             onOpenRecentResearch={(item) => void openRecentResearch(item)}
-            onOpenVicDigest={(rid) => void openVicDigest(rid)}
+            onOpenVicWorkbench={(ideaId) => {
+              setVicInitialIdeaId(ideaId || null)
+              setSidebarOpen(false)
+              setActiveTab('vic')
+            }}
             onConvertVicItem={handleConvertVicItem}
             onLaunchEarningsUpdate={handleLaunchEarningsUpdate}
           />
@@ -1713,10 +1699,9 @@ export default function App() {
             }}
           />
         ) : activeTab === 'vic' ? (
-          <VicDigestView
-            detail={vicDetail}
-            loading={vicLoading}
-            error={vicError}
+          <VicWorkbenchView
+            initialIdeaId={vicInitialIdeaId}
+            onClearInitialIdeaId={() => setVicInitialIdeaId(null)}
             prefs={
               config?.reader_prefs || {
                 theme: 'warm',
@@ -1735,6 +1720,7 @@ export default function App() {
               setPendingQuestion(q || '')
               setModalMode('maximized')
             }}
+            onDataChanged={() => void loadRadar()}
           />
         ) : activeTab === 'research' ? (
           <ResearchReportView

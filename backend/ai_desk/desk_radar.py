@@ -10,6 +10,7 @@ from typing import Any
 
 from .config import Settings
 from .ir_materials_qa import normalize_symbol_to_canonical
+from .vic_catalog import build_vic_catalog
 
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FRONTMATTER_VERSION_RE = re.compile(r"^version:\s*[\"']?([^\"'\s]+)[\"']?\s*$", re.MULTILINE)
@@ -469,8 +470,12 @@ def _normalize_vic_entry(entry: dict[str, Any], *, run_id: str, run_date: str) -
     }
 
 
-def load_vic_opportunities(settings: Settings) -> dict[str, Any]:
-    """Read latest VIC_SCREEN__*/vic_manifest.json and vic-dig quick notes (read-only)."""
+def load_vic_opportunities(
+    settings: Settings,
+    store: Any | None = None,
+    yapex_snapshot: Any | None = None,
+) -> dict[str, Any]:
+    """Read latest VIC_SCREEN__*/vic_manifest.json, quick notes, and full catalog summary (read-only)."""
     archive_root = settings.gemini_dock_archive_dir
     manifests: list[tuple[str, str, dict[str, Any], Path]] = []
 
@@ -535,6 +540,10 @@ def load_vic_opportunities(settings: Settings) -> dict[str, Any]:
             if len(quick_files) >= 5:
                 break
 
+    catalog = build_vic_catalog(settings, store, yapex_snapshot=yapex_snapshot, tab="all")
+    counts = catalog["counts"]
+    top_items = [x for x in catalog["items"] if x["bucket"] == "actionable"][:6]
+
     return {
         "latest_run_id": latest_run_id,
         "latest_run_date": latest_run_date,
@@ -544,6 +553,10 @@ def load_vic_opportunities(settings: Settings) -> dict[str, Any]:
         "non_3market_yes": non_3market_yes,
         "batches": batches,
         "quick_files": quick_files,
+        "counts": counts,
+        "top_items": top_items,
+        "library_total": int(counts.get("total") or 0),
+        "catalog_available": int(counts.get("total") or 0) > 0,
     }
 
 

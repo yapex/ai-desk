@@ -33,7 +33,12 @@ import type {
   QAThread,
   ReaderPrefs,
   ResearchRunRecord,
+  VicCatalogCounts,
+  VicCatalogItem,
+  VicCatalogResponse,
   VicDigestDetail,
+  VicItemDetail,
+  VicScreenJob,
   WikiPageData,
   WikiProfile,
   WikiSearchResponse,
@@ -673,6 +678,42 @@ export const api = {
 
   getVicDigest: (runId: string) =>
     reqJson<VicDigestDetail>(`/api/desk/vic/${encodeURIComponent(runId)}`),
+
+  listVicItems: (params?: { tab?: string; market?: string; verdict?: string; q?: string }) => {
+    const sp = new URLSearchParams()
+    if (params?.tab) sp.set('tab', params.tab)
+    if (params?.market) sp.set('market', params.market)
+    if (params?.verdict) sp.set('verdict', params.verdict)
+    if (params?.q) sp.set('q', params.q)
+    const qs = sp.toString()
+    return reqJson<VicCatalogResponse>(`/api/desk/vic/items${qs ? `?${qs}` : ''}`)
+  },
+
+  getVicItemDetail: (ideaId: string) =>
+    reqJson<VicItemDetail>(`/api/desk/vic/items/${encodeURIComponent(ideaId)}`),
+
+  updateVicItemState: (
+    ideaId: string,
+    payload: { user_priority?: '' | 'pinned' | 'P1' | 'P2' | 'P3'; ignored?: boolean; note?: string }
+  ) =>
+    reqJson<{ item: VicCatalogItem; counts: VicCatalogCounts }>(
+      `/api/desk/vic/items/${encodeURIComponent(ideaId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  startVicScreen: (payload?: { idea_ids?: string[]; limit?: number }) =>
+    reqJson<{ job: VicScreenJob }>('/api/desk/vic/screen', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    }),
+
+  getVicScreenJob: (jobId: string) =>
+    reqJson<{ job: VicScreenJob }>(`/api/desk/vic/screen/${encodeURIComponent(jobId)}`),
 
   getArchiveReports: (runId: string) =>
     reqJson<ArchiveRunReports>(`/api/desk/archive/${encodeURIComponent(runId)}`),

@@ -854,6 +854,89 @@ export interface VicOpportunityItem {
   five_q: Record<string, string>
 }
 
+export type VicPriority = 'pinned' | 'P1' | 'P2' | 'P3'
+export type VicBucket = 'actionable' | 'filtered' | 'short_vault' | 'ignored'
+
+export interface VicCatalogCounts {
+  total: number
+  actionable: number
+  yes_3market: number
+  pending_actionable: number
+  filtered: number
+  short_vault: number
+  ignored: number
+}
+
+export interface VicCatalogItem {
+  id: string
+  run_id: string
+  ticker: string
+  canonical_symbol: string
+  workup_symbol: string
+  name: string
+  company_cn: string
+  idea_date: string
+  fetched_day: string
+  author: string
+  side: string
+  link: string
+  chars: number
+  market: string
+  exchange: string
+  workup_eligible: boolean
+  ineligible_reason: string
+  in_vault: boolean
+  deep_file: string
+  verdict: string
+  verdict_date: string
+  one_liner: string
+  why_author: string
+  reason: string
+  excerpt: string
+  top_l1_to_verify: string
+  five_q: Record<string, string>
+  bucket: VicBucket
+  effective_priority: VicPriority
+  priority_source: 'user' | 'ai' | 'auto'
+  user_priority: '' | VicPriority
+  ignored: boolean
+  note: string
+  ai_screened_at: string
+  ai_model: string
+}
+
+export interface VicScreenJob {
+  job_id: string
+  status: 'running' | 'done' | 'error'
+  total: number
+  completed: number
+  failed: number
+  current_id: string
+  current_ticker: string
+  idea_ids: string[]
+  results: { idea_id: string; ticker: string; verdict: string; suggested_priority: string; company_cn: string }[]
+  errors: { idea_id: string; ticker: string; error: string }[]
+  message: string
+  created_at: string
+  finished_at: string
+}
+
+export interface VicCatalogResponse {
+  counts: VicCatalogCounts
+  items: VicCatalogItem[]
+  active_job: VicScreenJob | null
+  latest_run_id: string
+  latest_run_date: string
+  batches: { run_id: string; run_date: string; verdict_counts: Record<string, number>; digest_available: boolean }[]
+}
+
+export interface VicItemDetail {
+  item: VicCatalogItem
+  original_markdown: string
+  truncated: boolean
+  deep_markdown: string
+}
+
 export interface DeskRadarResponse {
   recent_research: RecentResearchItem[]
   earnings: {
@@ -871,6 +954,10 @@ export interface DeskRadarResponse {
     non_3market_yes: VicOpportunityItem[]
     batches: { run_id: string; run_date: string; verdict_counts: Record<string, number>; digest_available: boolean }[]
     quick_files: { name: string; date: string }[]
+    counts?: VicCatalogCounts
+    top_items?: VicCatalogItem[]
+    library_total?: number
+    catalog_available?: boolean
   }
   auth_status: AgentAuthStatus
   geminidock_health: {

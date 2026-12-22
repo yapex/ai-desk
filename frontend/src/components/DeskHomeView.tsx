@@ -12,6 +12,7 @@ import type {
   DeskRadarResponse,
   EarningsReminderItem,
   RecentResearchItem,
+  VicCatalogItem,
   VicOpportunityItem,
 } from '../types'
 import { computeAutoGrowHeight } from '../utils/aiDeskLayout'
@@ -22,8 +23,8 @@ interface DeskHomeViewProps {
   submittingIntent: boolean
   onSubmitNaturalLanguage: (text: string) => void
   onOpenRecentResearch: (item: RecentResearchItem) => void
-  onOpenVicDigest: (runId: string) => void
-  onConvertVicItem: (item: VicOpportunityItem) => void
+  onOpenVicWorkbench: (initialIdeaId?: string) => void
+  onConvertVicItem: (item: VicCatalogItem | VicOpportunityItem) => void
   onLaunchEarningsUpdate: (item: EarningsReminderItem) => void
 }
 
@@ -33,7 +34,7 @@ export function DeskHomeView({
   submittingIntent,
   onSubmitNaturalLanguage,
   onOpenRecentResearch,
-  onOpenVicDigest,
+  onOpenVicWorkbench,
   onConvertVicItem,
   onLaunchEarningsUpdate,
 }: DeskHomeViewProps) {
@@ -69,6 +70,9 @@ export function DeskHomeView({
   )
   const topAlert = visibleAlerts[0] || null
   const vicYesItems = radar?.vic.yes_items || []
+  const vicCounts = radar?.vic.counts
+  const vicTopItems = radar?.vic.top_items || []
+  const vicBadgeCount = vicCounts ? vicCounts.actionable : vicYesItems.length
   const recentItems = (radar?.recent_research || []).slice(0, 6)
   const calendarItems = (radar?.earnings.calendar_items || []).slice(0, 9)
 
@@ -216,7 +220,7 @@ export function DeskHomeView({
                 style={dockTab === 'vic' ? { backgroundColor: 'var(--wd-sidebar)' } : undefined}
               >
                 <Gem className="h-3 w-3" />
-                VIC 挖宝{vicYesItems.length > 0 ? ` (${vicYesItems.length})` : ''}
+                VIC 挖宝{vicBadgeCount > 0 ? ` (${vicBadgeCount})` : ''}
               </button>
               <button
                 type="button"
@@ -304,20 +308,28 @@ export function DeskHomeView({
               )}
             </div>
           ) : dockTab === 'vic' ? (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              {vicYesItems.length === 0 ? (
-                <div
-                  className="col-span-full rounded-xl border px-4 py-6 text-center text-xs opacity-60"
-                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="opacity-65">
+                  {vicCounts
+                    ? `共抓 ${vicCounts.total} 篇 · 三市场可挖 ${vicCounts.actionable}（Yes ${vicCounts.yes_3market} · 待筛 ${vicCounts.pending_actionable}）· 已过滤 ${vicCounts.filtered}`
+                    : `共 ${vicYesItems.length} 个精选 Yes 标的`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onOpenVicWorkbench()}
+                  className="inline-flex items-center gap-1 font-semibold hover:underline"
+                  style={{ color: 'var(--wd-accent)' }}
                 >
-                  暂无可挖的 VIC Yes 标的
-                </div>
-              ) : (
-                <>
-                  {vicYesItems.slice(0, 2).map((item) => (
+                  查看全部清单 →
+                </button>
+              </div>
+              {vicTopItems.length > 0 ? (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {vicTopItems.slice(0, 6).map((item) => (
                     <div
-                      key={`${item.id}-${item.ticker}`}
-                      className="rounded-xl border p-3 space-y-1.5 flex flex-col justify-between"
+                      key={item.id}
+                      className="flex flex-col justify-between gap-2 rounded-xl border p-3"
                       style={{
                         backgroundColor: 'var(--wd-surface-soft)',
                         borderColor: 'var(--wd-border)',
@@ -325,49 +337,62 @@ export function DeskHomeView({
                     >
                       <button
                         type="button"
-                        onClick={() => onOpenVicDigest(item.run_id)}
-                        className="text-left space-y-1"
+                        onClick={() => onOpenVicWorkbench(item.id)}
+                        className="space-y-1 text-left"
                       >
-                        <div className="flex items-center justify-between gap-1">
+                        <div className="flex items-center justify-between gap-1.5">
                           <span className="truncate text-xs font-bold">
-                            ${item.ticker} {item.company_cn}
+                            ${item.ticker}{' '}
+                            {item.company_cn && item.company_cn !== item.ticker ? item.company_cn : item.name}
                           </span>
-                          <span className="shrink-0 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
-                            Yes
-                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <span className="rounded bg-black/5 px-1 py-0 text-[9px] font-bold opacity-75">
+                              {item.effective_priority === 'pinned' ? '置顶' : item.effective_priority}
+                            </span>
+                            {item.verdict === 'Yes' && (
+                              <span className="rounded-full bg-emerald-100 px-1.5 py-0 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
+                                Yes
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <div className="line-clamp-2 text-[11px] opacity-70">
-                          {item.one_liner || item.reason}
+                          {item.one_liner || item.excerpt || item.reason || '待 AI 快筛生成摘要'}
                         </div>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onConvertVicItem(item)}
-                        className="self-start rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
-                        style={{ backgroundColor: 'var(--wd-accent)' }}
-                      >
-                        转入投研 →
-                      </button>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[10px] opacity-55">
+                          {item.market === 'US' ? '美股' : item.market === 'HK' ? '港股' : 'A股'}
+                          {item.idea_date ? ` · ${item.idea_date.slice(5)}` : ''}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onOpenVicWorkbench(item.id)}
+                            className="text-[10px] font-medium opacity-65 hover:opacity-100"
+                          >
+                            详情
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onConvertVicItem(item)}
+                            className="rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
+                            style={{ backgroundColor: 'var(--wd-accent)' }}
+                          >
+                            转入投研 →
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   ))}
-                  {radar?.vic.latest_run_id && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenVicDigest(radar.vic.latest_run_id)}
-                      className="rounded-xl border p-3 text-left transition-colors hover:border-[var(--wd-accent)] space-y-1"
-                      style={{
-                        backgroundColor: 'var(--wd-surface-soft)',
-                        borderColor: 'var(--wd-border)',
-                      }}
-                    >
-                      <div className="text-xs font-bold">查看完整 VIC 快筛日报</div>
-                      <div className="text-[11px] opacity-65">
-                        {radar.vic.latest_run_date} · Yes {radar.vic.verdict_counts.Yes || 0} / No{' '}
-                        {radar.vic.verdict_counts.No || 0}
-                      </div>
-                    </button>
-                  )}
-                </>
+                </div>
+              ) : (
+                <div
+                  className="rounded-xl border px-4 py-6 text-center text-xs opacity-60"
+                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                >
+                  暂无可挖的 VIC 三市场标的
+                </div>
               )}
             </div>
           ) : (
