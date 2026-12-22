@@ -209,8 +209,6 @@ export function WikiSidebar({
     })
   }
 
-  const activeWiki = wikis.find((w) => w.id === activeWikiId)
-
   return (
     <aside
       className="flex h-full flex-col border-r select-none"
@@ -380,7 +378,7 @@ export function WikiSidebar({
             >
               <span className="flex items-center gap-1.5">
                 <Search className="h-3.5 w-3.5" />
-                {activeWiki?.has_zg_index ? '问知识库 / 检索...' : '问知识库 / 全文...'}
+                问 AI...
               </span>
               <kbd className="rounded px-1.5 py-0.5 text-[10px] font-mono opacity-65 bg-black/5">
                 ⌘K

@@ -12,6 +12,7 @@ import {
   resolveCmdJAction,
   resolveDeskAutoScrollTarget,
   resolveMobileFabState,
+  resolveModalViewportBox,
   resolveSearchHitsExpanded,
   resolveUnifiedModalLayout,
 } from '../src/utils/aiDeskLayout.ts'
@@ -181,7 +182,7 @@ test('resolveAiDeskPresentation uses unified modal instead of docked-desktop sid
 })
 
 test('formatCoarseSelectionFabLabel includes page number only for filing PDF pages', () => {
-  assert.equal(formatCoarseSelectionFabLabel('', 'wiki'), '问库 / 检索')
+  assert.equal(formatCoarseSelectionFabLabel('', 'wiki'), '问 AI')
   assert.equal(formatCoarseSelectionFabLabel('营收增长', 'wiki'), '引用选中提问 (4字)')
   assert.equal(formatCoarseSelectionFabLabel('营收增长', 'inbox'), '引用选中提问 (4字)')
   assert.equal(formatCoarseSelectionFabLabel('营收增长', 'filing', 12), '引用选中提问 (4字 · p.12)')
@@ -315,54 +316,45 @@ test('sanitizeTaskRoutes preserves valid 5-slot routes and clears unknown ids', 
   )
 })
 
-test('resolveUnifiedModalLayout differentiates phone, iPad landscape, and desktop', () => {
+test('resolveUnifiedModalLayout differentiates phone, iPad landscape, and desktop fullscreen', () => {
   assert.deepEqual(
     resolveUnifiedModalLayout({
       viewportWidth: 390,
       isCoarsePointer: true,
-      modalMode: 'compact',
-      hasActiveThread: false,
+      modalMode: 'maximized',
     }),
     {
       isMobileSheet: true,
       useTouchFab: true,
       showKeyboardHints: false,
-      collapseTopOmnibox: false,
       showDesktopHistorySidebar: false,
     }
   )
 
-  assert.equal(
+  assert.deepEqual(
     resolveUnifiedModalLayout({
       viewportWidth: 390,
       isCoarsePointer: true,
-      modalMode: 'compact',
-      hasActiveThread: true,
-    }).collapseTopOmnibox,
-    true
+      modalMode: 'closed',
+    }),
+    {
+      isMobileSheet: true,
+      useTouchFab: true,
+      showKeyboardHints: false,
+      showDesktopHistorySidebar: false,
+    }
   )
-
-  const phoneMax = resolveUnifiedModalLayout({
-    viewportWidth: 390,
-    isCoarsePointer: true,
-    modalMode: 'maximized',
-    hasActiveThread: true,
-  })
-  assert.equal(phoneMax.isMobileSheet, true)
-  assert.equal(phoneMax.showDesktopHistorySidebar, false)
 
   assert.deepEqual(
     resolveUnifiedModalLayout({
       viewportWidth: 1133,
       isCoarsePointer: true,
       modalMode: 'maximized',
-      hasActiveThread: true,
     }),
     {
       isMobileSheet: false,
       useTouchFab: true,
       showKeyboardHints: false,
-      collapseTopOmnibox: false,
       showDesktopHistorySidebar: true,
     }
   )
@@ -372,15 +364,22 @@ test('resolveUnifiedModalLayout differentiates phone, iPad landscape, and deskto
       viewportWidth: 1440,
       isCoarsePointer: false,
       modalMode: 'maximized',
-      hasActiveThread: true,
     }),
     {
       isMobileSheet: false,
       useTouchFab: false,
       showKeyboardHints: true,
-      collapseTopOmnibox: false,
       showDesktopHistorySidebar: true,
     }
+  )
+
+  assert.equal(
+    resolveUnifiedModalLayout({
+      viewportWidth: 1440,
+      isCoarsePointer: false,
+      modalMode: 'minimized',
+    }).showDesktopHistorySidebar,
+    false
   )
 })
 
@@ -500,7 +499,7 @@ test('resolveMobileFabState prioritizes selection, running, done, minimized, and
     runningCount: 0,
   })
   assert.equal(def.tone, 'default')
-  assert.equal(def.label, '问库 / 检索')
+  assert.equal(def.label, '问 AI')
 })
 
 test('resolveDeskAutoScrollTarget keeps first-turn overview at top and scrolls follow-ups to chat end', () => {
@@ -608,16 +607,7 @@ test('resolveSearchHitsExpanded allows manual expand during multi-turn research'
   )
 })
 
-test('resolveCmdJAction resumes latest thread on empty open modal and toggles otherwise', () => {
-  assert.deepEqual(
-    resolveCmdJAction({
-      modalMode: 'compact',
-      hasActiveThread: false,
-      latestThreadId: 't1',
-    }),
-    { nextModalMode: 'compact', resumeThreadId: 't1' }
-  )
-
+test('resolveCmdJAction always reopens fullscreen and toggles cleanly between maximized and minimized/closed', () => {
   assert.deepEqual(
     resolveCmdJAction({
       modalMode: 'maximized',
@@ -629,7 +619,7 @@ test('resolveCmdJAction resumes latest thread on empty open modal and toggles ot
 
   assert.deepEqual(
     resolveCmdJAction({
-      modalMode: 'compact',
+      modalMode: 'maximized',
       hasActiveThread: true,
       latestThreadId: 't1',
     }),
@@ -638,7 +628,7 @@ test('resolveCmdJAction resumes latest thread on empty open modal and toggles ot
 
   assert.deepEqual(
     resolveCmdJAction({
-      modalMode: 'compact',
+      modalMode: 'maximized',
       hasActiveThread: false,
       latestThreadId: null,
     }),
@@ -651,7 +641,7 @@ test('resolveCmdJAction resumes latest thread on empty open modal and toggles ot
       hasActiveThread: false,
       latestThreadId: 't1',
     }),
-    { nextModalMode: 'compact', resumeThreadId: 't1' }
+    { nextModalMode: 'maximized', resumeThreadId: 't1' }
   )
 
   assert.deepEqual(
@@ -660,7 +650,7 @@ test('resolveCmdJAction resumes latest thread on empty open modal and toggles ot
       hasActiveThread: true,
       latestThreadId: 't1',
     }),
-    { nextModalMode: 'compact', resumeThreadId: null }
+    { nextModalMode: 'maximized', resumeThreadId: null }
   )
 
   assert.deepEqual(
@@ -668,7 +658,6 @@ test('resolveCmdJAction resumes latest thread on empty open modal and toggles ot
       modalMode: 'minimized',
       hasActiveThread: false,
       latestThreadId: 't1',
-      restoreModalMode: 'maximized',
       returnAnchorThreadId: 't-anchor',
     }),
     { nextModalMode: 'maximized', resumeThreadId: 't-anchor' }
@@ -742,5 +731,65 @@ test('computeAutoGrowHeight grows within bounds, caps with scroll, and resets wh
   assert.deepEqual(
     computeAutoGrowHeight({ scrollHeight: 30, minHeight: 44, maxHeight: 28 }),
     { height: 44, overflowY: 'hidden' }
+  )
+})
+
+test('resolveModalViewportBox anchors fullscreen touch modal to visual viewport', () => {
+  const sheetMax = resolveModalViewportBox({
+    isMobileSheet: true,
+    useTouchFab: true,
+    visualViewportHeight: 700,
+    visualViewportOffsetTop: 10,
+  })
+  assert.deepEqual(sheetMax, {
+    backdropTopPx: 10,
+    backdropHeightPx: 700,
+    backdropPaddingTopPx: 0,
+    backdropPaddingBottomPx: 0,
+    cardHeightPx: 700,
+    cardMaxHeightPx: 700,
+  })
+
+  // Wide iPad fullscreen with software keyboard open and Safari offsetTop
+  const wideKeyboard = resolveModalViewportBox({
+    isMobileSheet: false,
+    useTouchFab: true,
+    visualViewportHeight: 354,
+    visualViewportOffsetTop: 18,
+  })
+  assert.deepEqual(wideKeyboard, {
+    backdropTopPx: 18,
+    backdropHeightPx: 354,
+    backdropPaddingTopPx: 8,
+    backdropPaddingBottomPx: 8,
+    cardHeightPx: 338,
+    cardMaxHeightPx: 338,
+  })
+
+  const wideFull = resolveModalViewportBox({
+    isMobileSheet: false,
+    useTouchFab: true,
+    visualViewportHeight: 700,
+    visualViewportOffsetTop: 0,
+  })
+  assert.equal(wideFull.cardHeightPx, 684)
+  assert.equal(wideFull.cardMaxHeightPx, 684)
+
+  // Desktop non-touch leaves all inline px overrides null
+  assert.deepEqual(
+    resolveModalViewportBox({
+      isMobileSheet: false,
+      useTouchFab: false,
+      visualViewportHeight: null,
+      visualViewportOffsetTop: 0,
+    }),
+    {
+      backdropTopPx: null,
+      backdropHeightPx: null,
+      backdropPaddingTopPx: null,
+      backdropPaddingBottomPx: null,
+      cardHeightPx: null,
+      cardMaxHeightPx: null,
+    }
   )
 })

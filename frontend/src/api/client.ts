@@ -140,9 +140,28 @@ export const api = {
     schema_page?: string
     agents_page?: string
     log_page?: string
+    linked_wiki_ids?: string[]
   }) =>
     reqJson<WikiProfile>('/api/wikis', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  updateWiki: (
+    wikiId: string,
+    payload: Partial<{
+      name: string
+      root_path: string
+      entry_page: string
+      schema_page: string
+      agents_page: string
+      log_page: string
+      linked_wiki_ids: string[]
+    }>
+  ) =>
+    reqJson<WikiProfile>(`/api/wikis/${encodeURIComponent(wikiId)}`, {
+      method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
@@ -169,11 +188,11 @@ export const api = {
       )}&from_path=${encodeURIComponent(fromPath)}`
     ),
 
-  searchWiki: (wikiId: string, q: string, mode = 'auto', limit = 15) =>
+  searchWiki: (wikiId: string, q: string, mode = 'auto', limit = 15, federated = false) =>
     reqJson<WikiSearchResponse>(
       `/api/wikis/${encodeURIComponent(wikiId)}/search?q=${encodeURIComponent(
         q
-      )}&mode=${encodeURIComponent(mode)}&limit=${limit}`
+      )}&mode=${encodeURIComponent(mode)}&limit=${limit}&federated=${federated ? 'true' : 'false'}`
     ),
 
   listQAThreads: (scopeType: 'wiki' | 'inbox' | 'filing' | 'research', scopeId: string, pagePath?: string) => {
@@ -219,6 +238,7 @@ export const api = {
       page_number?: number
       entity_path?: string
       ir_codes?: string[]
+      federated?: boolean
     },
     handlers: AskStreamHandlers,
     signal?: AbortSignal

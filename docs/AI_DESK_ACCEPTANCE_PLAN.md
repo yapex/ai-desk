@@ -103,3 +103,13 @@
 | T4-03 `curate-sessions` `inbox_review` 幂等 | ✅ PASS | 第 1 次真实调用 `magpie`：`scanned=1, extracted=1, queued_inbox`；第 2 次：`scanned=0, extracted=0` | 2026-12-22 |
 | T4-04 `curate-sessions` `auto_apply` + 回滚 | ✅ PASS | 写入影子库 `concepts/...` + `index.md` + `log.md`（`7922f0bc361445a3`）并完整 `reverted` | 2026-12-22 |
 | T5 人工 UI / 移动端 / 生产切换 | ⏳ 待人工确认 | 端口 `8795` 已释放，真实 `yapex_ob` 改动行数 `0 -> 0` | - |
+
+### 追加：合入 `main`（`0df9754` Phase F1 + F2）与生产库副本迁移冒烟（2026-12-22）
+
+| 验证项 | 状态 | 实测摘要 / 证据 |
+| --- | --- | --- |
+| 冲突合并与迁移重排 | ✅ PASS | 仅 4 处文件冲突全部无损解决；保留 `v6=wiki_profiles_linked_wikis_col`，顺延 `v7=research_runs_and_steps_tables`、`v8=nightly_curator_tables_and_watermarks` |
+| 合并后全量单测与构建 | ✅ PASS | 后端 `131 passed, 6 warnings in 21.35s`（含 `test_federated_wikis.py`、`test_federated_phase_f2.py` 与 `v6→v8` 升级回归）；前端 `tsc --noEmit && vite build` 零错（`1.43s`）、`31/31 pass` |
+| 生产库副本兼容升级（`wiki_desk.sqlite` 直读） | ✅ PASS | 自动升级 `[1..6] → [1..8]` |
+| 生产库副本迁移与 4 库全链路（`127.0.0.1:8795`） | ✅ PASS | `service="ai-desk"`, `wiki_count=4`（`yapex_ob`, `warren_buffett_wiki`, `sam_wiki`, `sara_wiki`），`yapex_ob.linked_wiki_ids=['warren_buffett_wiki']`；联邦检索 `primary=27, warren_buffett_wiki=12`；`cross_wiki_links` 字段正常；雷达 `recent=8, calendar=11, gd_online=True`；`auth=ok (167.8h)`；`intent=research_precise/pi`；`curator pending=3`；真实联邦问答 + `/answer-now` 热切（`cfb8731915654b16`）全通 |
+| 生产资产零污染校验 | ✅ PASS | 原库 SHA-256 前后一致（`b3cc2c466e04d71ce1e12ca044883046ebce805d1644824e604125cfc03abe7f`），`yapex_ob` 改动行数 `0 -> 0`，端口 `8795` 已释放 |

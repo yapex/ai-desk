@@ -472,7 +472,7 @@ def test_schema_migrations_upgrade_legacy_db_and_stay_idempotent(tmp_path: Path)
         }.issubset(inbox_cols)
 
         rows_before = con.execute("SELECT version, applied_at FROM schema_migrations ORDER BY version").fetchall()
-        assert [r[0] for r in rows_before] == [1, 2, 3, 4, 5, 6, 7]
+        assert [r[0] for r in rows_before] == [1, 2, 3, 4, 5, 6, 7, 8]
     finally:
         con.close()
 
@@ -500,6 +500,68 @@ def test_schema_migrations_standalone_inbox_then_desk_store(tmp_path: Path) -> N
     con = sqlite3.connect(str(cfg.db_path))
     try:
         versions_second = [r[0] for r in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions_second == [1, 2, 3, 4, 5, 6, 7]
+        assert versions_second == [1, 2, 3, 4, 5, 6, 7, 8]
     finally:
         con.close()
+
+
+def test_schema_migrations_upgrade_from_prod_v6_preserves_wikis(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    # Seed a DB that already applied Phase F1 v6 (wiki_profiles_linked_wikis_col)
+    from ai_desk.db import SCHEMA_SQL
+
+    con = sqlite3.connect(str(cfg.db_path))
+    try:
+        con.executescript(SCHEMA_SQL)
+        con.execute(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        for ver, name in (
+            (1, "writeback_runs_audit_cols"),
+            (2, "filing_page_scans_status_cols"),
+            (3, "inbox_documents_review_and_ingest_cols"),
+            (4, "qa_messages_mode_and_meta_cols"),
+            (5, "qa_threads_gd_conv_col"),
+            (6, "wiki_profiles_linked_wikis_col"),
+        ):
+            con.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, '2026-12-22T02:00:54Z')",
+                (ver, name),
+            )
+        con.execute(
+            """
+            INSERT INTO wiki_profiles (
+                id, name, root_path, entry_page, schema_page, agents_page, log_page,
+                pinned_pages_json, include_top_json, linked_wiki_ids_json,
+                sort_order, created_at, updated_at
+            ) VALUES (
+                'yapex_ob', 'yapex_ob', ?, 'index.md', 'SCHEMA.md', '', 'log.md',
+                '[]', '[]', '["warren_buffett_wiki"]', 0, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z'
+            )
+            """,
+            (str(tmp_path / "yapex_ob"),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    store = DeskStore(cfg)
+    con = sqlite3.connect(str(cfg.db_path))
+    try:
+        vers = [(r[0], r[1]) for r in con.execute("SELECT version, name FROM schema_migrations ORDER BY version").fetchall()]
+        assert [v for v, _ in vers] == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert dict(vers)[6] == "wiki_profiles_linked_wikis_col"
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert {"research_runs", "research_steps", "curation_runs"}.issubset(tables)
+        qa_cols = {r[1] for r in con.execute("PRAGMA table_info(qa_threads)").fetchall()}
+        assert {"curated_message_count", "curated_at"}.issubset(qa_cols)
+    finally:
+        con.close()
+    w = store.get_wiki("yapex_ob")
+    assert w is not None and w["linked_wiki_ids"] == ["warren_buffett_wiki"]

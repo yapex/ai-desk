@@ -12,9 +12,6 @@ import {
   Globe,
   History,
   Loader2,
-  Maximize2,
-  Minimize2,
-  Minus,
   Plus,
   RotateCcw,
   Search,
@@ -49,6 +46,7 @@ import {
   resolveActiveBackgroundSummary,
   resolveDeskAutoScrollTarget,
   resolveMobileFabState,
+  resolveModalViewportBox,
   resolveSearchHitsExpanded,
   resolveUnifiedModalLayout,
   type BackgroundTaskItem,
@@ -74,7 +72,6 @@ const DEFAULT_INBOX_PROMPTS = [
 interface UnifiedDeskModalProps {
   modalMode: UnifiedModalMode
   onChangeModalMode: (next: UnifiedModalMode) => void
-  restoreModalMode?: 'compact' | 'maximized'
   hasReturnAnchor?: boolean
   onReturnToQaAnchor?: () => void
   config: AppConfig | null
@@ -83,6 +80,7 @@ interface UnifiedDeskModalProps {
   wikiId: string
   wikiName: string
   hasZgIndex: boolean
+  linkedWikis?: { id: string; name: string }[]
   scopeLabel: string
   currentPagePath: string
   currentPageTitle: string
@@ -170,7 +168,6 @@ function syncTextareaHeight(
 export function UnifiedDeskModal({
   modalMode,
   onChangeModalMode,
-  restoreModalMode = 'compact',
   hasReturnAnchor = false,
   onReturnToQaAnchor,
   config,
@@ -179,6 +176,7 @@ export function UnifiedDeskModal({
   wikiId,
   wikiName,
   hasZgIndex,
+  linkedWikis = [],
   scopeLabel,
   currentPagePath,
   currentPageTitle,
@@ -212,18 +210,20 @@ export function UnifiedDeskModal({
   onNotifyToast,
   onAskSelectionFromFab,
 }: UnifiedDeskModalProps) {
-  const [query, setQuery] = useState('')
+  const [composerInput, setComposerInput] = useState('')
   const [searchMode, setSearchMode] = useState<'auto' | 'zg' | 'lexical'>('auto')
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchResult, setSearchResult] = useState<WikiSearchResponse | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [hitsExpandedOverride, setHitsExpandedOverride] = useState<boolean | null>(null)
-  const [overviewExpanded, setOverviewExpanded] = useState(false)
 
   const [includeCurrentPage, setIncludeCurrentPage] = useState(true)
+  const [federatedOverrideByWiki, setFederatedOverrideByWiki] = useState<Record<string, boolean>>({})
+  const hasLinkedWikis = Boolean(wikiId) && linkedWikis.length > 0
+  const effectiveFederated = hasLinkedWikis && (federatedOverrideByWiki[wikiId] ?? true)
+  const linkedWikiIdsKey = linkedWikis.map((w) => w.id).join(',')
   const [composerMode, setComposerMode] = useState<QAMode>('qa')
   const [modePickerOpen, setModePickerOpen] = useState(false)
-  const [followupInput, setFollowupInput] = useState('')
   const [expandedCits, setExpandedCits] = useState<Record<string, boolean>>({})
   const [quickSavingThread, setQuickSavingThread] = useState(false)
   const [quickSavedBanner, setQuickSavedBanner] = useState<{
@@ -276,19 +276,21 @@ export function UnifiedDeskModal({
       ? window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
       : false
   )
-  const [visualViewportHeight, setVisualViewportHeight] = useState<number | null>(null)
+  const [visualViewportRect, setVisualViewportRect] = useState<{
+    height: number
+    offsetTop: number
+  } | null>(null)
+  const visualViewportHeight = visualViewportRect?.height ?? null
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
   )
 
-  const omniInputRef = useRef<HTMLTextAreaElement>(null)
-  const followupRef = useRef<HTMLTextAreaElement>(null)
+  const composerInputRef = useRef<HTMLTextAreaElement>(null)
   const scrollBodyRef = useRef<HTMLDivElement>(null)
   const hitsSectionRef = useRef<HTMLElement>(null)
   const streamEndRef = useRef<HTMLDivElement>(null)
   const backdropPointerDownRef = useRef(false)
-  const handleTouchStartYRef = useRef<number | null>(null)
   const abortMapRef = useRef<Record<string, AbortController>>({})
   const modalModeRef = useRef(modalMode)
   modalModeRef.current = modalMode
@@ -296,8 +298,7 @@ export function UnifiedDeskModal({
   activeThreadRef.current = activeThread
   const prevRunningIdsRef = useRef<Set<string>>(new Set())
 
-  const isOpen = modalMode === 'compact' || modalMode === 'maximized'
-  const isMax = modalMode === 'maximized'
+  const isOpen = modalMode === 'maximized'
 
   // Keep a 1s clock while any message/task is running
   const hasAnyRunning = useMemo(() => {
@@ -317,14 +318,14 @@ export function UnifiedDeskModal({
   // Sync external initialQuery triggers (e.g. tag search / missing wikilink)
   useEffect(() => {
     if (initialQueryCounter > 0) {
-      setQuery(initialQuery)
+      setComposerInput(initialQuery)
       setHitsExpandedOverride(null)
       if (initialQuery.trim()) {
         onSelectThread(null)
       }
       window.setTimeout(() => {
-        omniInputRef.current?.focus()
-        omniInputRef.current?.select()
+        composerInputRef.current?.focus()
+        composerInputRef.current?.select()
       }, 60)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -341,11 +342,7 @@ export function UnifiedDeskModal({
       setUnreadDone((prev) => prev.filter((item) => item.threadId !== activeThread.id))
     }
     window.setTimeout(() => {
-      if (activeThread && (activeThread.messages?.length || 0) > 0) {
-        followupRef.current?.focus({ preventScroll: true })
-      } else {
-        omniInputRef.current?.focus({ preventScroll: true })
-      }
+      composerInputRef.current?.focus({ preventScroll: true })
     }, 60)
   }, [isOpen, activeThread?.id])
 
@@ -390,7 +387,7 @@ export function UnifiedDeskModal({
     setUnreadDone((prev) => prev.filter((item) => item.threadId !== activeThread.id))
   }, [activeThread?.id, isOpen])
 
-  // Keyboard shortcuts: Escape minimizes, Cmd/Ctrl+Shift+F toggles maximize
+  // Keyboard shortcut: Escape minimizes while keeping active streams alive
   useEffect(() => {
     if (!isOpen) return
     const onKey = (e: KeyboardEvent) => {
@@ -398,19 +395,16 @@ export function UnifiedDeskModal({
         e.preventDefault()
         const hasSession = Boolean(activeThreadRef.current || Object.keys(liveStreams).length > 0 || activeTasks.length > 0)
         onChangeModalMode(hasSession ? 'minimized' : 'closed')
-      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
-        e.preventDefault()
-        onChangeModalMode(modalModeRef.current === 'maximized' ? 'compact' : 'maximized')
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [isOpen, onChangeModalMode, liveStreams, activeTasks.length])
 
-  // Live debounced local wiki search (zero LLM cost while typing)
+  // Live debounced local wiki search (only before starting/entering a session)
   useEffect(() => {
-    if (!isOpen || !wikiId) return
-    const q = query.trim()
+    if (!isOpen || !wikiId || Boolean(activeThread) || Object.keys(liveStreams).length > 0) return
+    const q = composerInput.trim()
     if (!q) {
       setSearchResult(null)
       setSearchError(null)
@@ -421,7 +415,7 @@ export function UnifiedDeskModal({
       setSearchLoading(true)
       setSearchError(null)
       try {
-        const res = await api.searchWiki(wikiId, q, searchMode, 12)
+        const res = await api.searchWiki(wikiId, q, searchMode, 12, effectiveFederated)
         if (!cancelled) setSearchResult(res)
       } catch (err) {
         if (!cancelled) setSearchError(err instanceof Error ? err.message : '检索失败')
@@ -433,7 +427,7 @@ export function UnifiedDeskModal({
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [isOpen, wikiId, query, searchMode])
+  }, [isOpen, wikiId, composerInput, searchMode, effectiveFederated, linkedWikiIdsKey, activeThread, liveStreams])
 
   // Track active background polling for recovered GD/T3 tasks without an active local SSE
   useEffect(() => {
@@ -458,13 +452,13 @@ export function UnifiedDeskModal({
             await onThreadUpdated(oldTid).catch(() => {})
             const prevTask = activeTasks.find((t) => t.thread_id === oldTid)
             const labelTitle = prevTask?.thread_title || '外网深挖研究'
-            if (modalModeRef.current !== 'compact' && modalModeRef.current !== 'maximized') {
+            if (modalModeRef.current !== 'maximized') {
               setUnreadDone((prev) =>
                 prev.some((x) => x.threadId === oldTid) ? prev : [{ threadId: oldTid, title: labelTitle }, ...prev]
               )
               onNotifyToast(`已完成：${labelTitle}`, '立即查看', () => {
                 onSelectThread(oldTid)
-                onChangeModalMode('compact')
+                onChangeModalMode('maximized')
               })
               if (
                 typeof document !== 'undefined' &&
@@ -478,7 +472,7 @@ export function UnifiedDeskModal({
                 n.onclick = () => {
                   window.focus()
                   onSelectThread(oldTid)
-                  onChangeModalMode('compact')
+                  onChangeModalMode('maximized')
                   n.close()
                 }
               }
@@ -569,7 +563,7 @@ export function UnifiedDeskModal({
 
   const notifyCompletionIfHidden = useCallback(
     (tid: string, title: string) => {
-      if (modalModeRef.current === 'compact' || modalModeRef.current === 'maximized') {
+      if (modalModeRef.current === 'maximized') {
         if (activeThreadRef.current?.id === tid) return
       }
       setUnreadDone((prev) =>
@@ -577,7 +571,7 @@ export function UnifiedDeskModal({
       )
       onNotifyToast(`研究已完成：${title}`, '立即查看', () => {
         onSelectThread(tid)
-        onChangeModalMode('compact')
+        onChangeModalMode('maximized')
       })
       if (
         typeof document !== 'undefined' &&
@@ -589,7 +583,7 @@ export function UnifiedDeskModal({
         n.onclick = () => {
           window.focus()
           onSelectThread(tid)
-          onChangeModalMode('compact')
+          onChangeModalMode('maximized')
           n.close()
         }
       }
@@ -620,12 +614,11 @@ export function UnifiedDeskModal({
         scopeType === 'wiki' ? (opts.irCodesOverride ?? attachedIrCodes) : []
 
       if (opts.mode === 'overview') {
-        setOverviewExpanded(false)
         setHitsExpandedOverride(null)
       } else {
         setHitsExpandedOverride(false)
-        setFollowupInput('')
       }
+      setComposerInput('')
       onClearQuote()
 
       const tempKey = targetThreadId || `pending:${Date.now()}`
@@ -672,6 +665,7 @@ export function UnifiedDeskModal({
                 : undefined,
             entity_path: scopeType === 'filing' ? filingContext?.entityPath || undefined : undefined,
             ir_codes: effectiveIrCodes.length > 0 ? effectiveIrCodes : undefined,
+            federated: effectiveFederated,
           },
           {
             onMeta: (meta) => {
@@ -792,6 +786,7 @@ export function UnifiedDeskModal({
       presets,
       includeCurrentPage,
       attachedIrCodes,
+      effectiveFederated,
       filingContext,
       onClearQuote,
       onSelectThread,
@@ -808,8 +803,7 @@ export function UnifiedDeskModal({
     if (!trimmed) return
     if (autoSubmitPendingQuestion && scopeId) {
       setComposerMode('qa')
-      setQuery('')
-      setFollowupInput('')
+      setComposerInput('')
       onClearPendingQuestion?.()
       void sendTurn({
         question: trimmed,
@@ -818,18 +812,18 @@ export function UnifiedDeskModal({
       })
       return
     }
-    setFollowupInput(pendingQuestion || '')
+    setComposerInput(pendingQuestion || '')
     onClearPendingQuestion?.()
-    window.setTimeout(() => followupRef.current?.focus(), 80)
+    window.setTimeout(() => composerInputRef.current?.focus(), 80)
   }, [pendingQuestion, autoSubmitPendingQuestion, scopeId, onClearPendingQuestion, sendTurn])
 
   // Proactive local ir-materials / invest-db detection (never auto-attaches without user consent)
   const effectiveIrProbeQuery = useMemo(() => {
-    const typed = query.trim()
+    const typed = composerInput.trim()
     if (typed) return typed
     const firstUserMsg = activeThread?.messages?.find((m) => m.role === 'user')?.content || ''
     return firstUserMsg || activeThread?.title || ''
-  }, [query, activeThread?.messages, activeThread?.title])
+  }, [composerInput, activeThread?.messages, activeThread?.title])
 
   useEffect(() => {
     if (!isOpen || scopeType !== 'wiki' || !wikiId) {
@@ -891,16 +885,16 @@ export function UnifiedDeskModal({
           if (nextJob.inventory && nextJob.inventory.detected) {
             setIrSuggestion(nextJob.inventory)
           }
-          if (modalModeRef.current !== 'compact' && modalModeRef.current !== 'maximized') {
+          if (modalModeRef.current !== 'maximized') {
             onNotifyToast(`已拉取 ${nextJob.code} 一手材料`, '立即查看', () => {
-              onChangeModalMode(restoreModalMode)
+              onChangeModalMode('maximized')
             })
           } else {
             onNotifyToast(`已拉取 ${nextJob.code} 一手材料并挂载`)
           }
           if (irDownloadAutoContinue) {
             const baseQ =
-              query.trim() ||
+              composerInput.trim() ||
               activeThreadRef.current?.messages?.find((m) => m.role === 'user')?.content ||
               activeThreadRef.current?.title ||
               ''
@@ -930,11 +924,10 @@ export function UnifiedDeskModal({
     activeIrJob,
     attachedIrCodes,
     irDownloadAutoContinue,
-    query,
+    composerInput,
     sendTurn,
     onNotifyToast,
     onChangeModalMode,
-    restoreModalMode,
   ])
 
   const handleAttachIrAndQuery = (code: string) => {
@@ -947,10 +940,10 @@ export function UnifiedDeskModal({
         mode: 'qa',
         irCodesOverride: nextCodes,
       })
-    } else if (query.trim()) {
+    } else if (composerInput.trim()) {
       scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
       void sendTurn({
-        question: query.trim(),
+        question: composerInput.trim(),
         mode: composerMode === 'research' ? 'research' : 'overview',
         newThread: true,
         irCodesOverride: nextCodes,
@@ -991,31 +984,29 @@ export function UnifiedDeskModal({
     }
   }
 
-  const handleOmniSubmit = () => {
-    const q = query.trim()
+  const handleComposerSubmit = () => {
+    const q = composerInput.trim()
     if (!q) return
-    if (scopeType === 'wiki') {
-      const nextMode = composerMode === 'research' ? 'research' : 'overview'
-      if (nextMode === 'overview') {
-        scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+    if (!activeThread && !currentLive) {
+      if (scopeType === 'wiki') {
+        const nextMode = composerMode === 'research' ? 'research' : 'overview'
+        if (nextMode === 'overview') {
+          scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+        }
+        void sendTurn({
+          question: q,
+          mode: nextMode,
+          newThread: true,
+        })
+      } else {
+        void sendTurn({
+          question: q,
+          mode: composerMode === 'research' ? 'research' : 'qa',
+          newThread: true,
+        })
       }
-      void sendTurn({
-        question: q,
-        mode: nextMode,
-        newThread: true,
-      })
-    } else {
-      void sendTurn({
-        question: q,
-        mode: composerMode === 'research' ? 'research' : 'qa',
-        newThread: !activeThread,
-      })
+      return
     }
-  }
-
-  const handleFollowupSubmit = () => {
-    const q = followupInput.trim()
-    if (!q) return
     void sendTurn({
       question: q,
       mode: composerMode === 'overview' ? 'qa' : composerMode,
@@ -1025,7 +1016,7 @@ export function UnifiedDeskModal({
   const handleStartWebResearch = (topicOverride?: string) => {
     const baseQ =
       topicOverride ||
-      query.trim() ||
+      composerInput.trim() ||
       activeThread?.messages?.find((m) => m.role === 'user')?.content ||
       activeThread?.title ||
       ''
@@ -1141,7 +1132,6 @@ export function UnifiedDeskModal({
     viewportWidth,
     isCoarsePointer,
     modalMode,
-    hasActiveThread: hasSessionView,
   })
   const isMobileSheet = modalLayout.isMobileSheet
   const canWritebackThread = Boolean(
@@ -1149,58 +1139,54 @@ export function UnifiedDeskModal({
   )
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !isOpen || !isMobileSheet || !window.visualViewport) {
-      setVisualViewportHeight(null)
+    if (
+      typeof window === 'undefined' ||
+      !isOpen ||
+      !(isMobileSheet || modalLayout.useTouchFab) ||
+      !window.visualViewport
+    ) {
+      setVisualViewportRect(null)
       return
     }
     const vv = window.visualViewport
     const syncVv = () => {
-      setVisualViewportHeight(Math.round(vv.height))
+      setVisualViewportRect({
+        height: Math.round(vv.height),
+        offsetTop: Math.max(0, Math.round(vv.offsetTop || 0)),
+      })
     }
     syncVv()
     vv.addEventListener('resize', syncVv)
+    vv.addEventListener('scroll', syncVv)
     return () => {
       vv.removeEventListener('resize', syncVv)
+      vv.removeEventListener('scroll', syncVv)
     }
-  }, [isOpen, isMobileSheet])
+  }, [isOpen, isMobileSheet, modalLayout.useTouchFab])
 
-  const omniMinHeight = 28
-  const omniMaxHeight = isMobileSheet
-    ? Math.min(112, Math.max(76, Math.round((visualViewportHeight ?? 640) * 0.24)))
-    : 96
-  const followupMinHeight = isMax && !isMobileSheet ? 44 : 26
-  const followupMaxHeight = isMobileSheet
+  const composerMinHeight = !isMobileSheet ? 40 : 28
+  const composerMaxHeight = isMobileSheet
     ? Math.min(144, Math.max(88, Math.round((visualViewportHeight ?? 640) * 0.3)))
     : 168
-  const hasCurrentLive = Boolean(currentLive)
   const hasPendingQuote = Boolean(pendingQuote)
-
-  useLayoutEffect(() => {
-    syncTextareaHeight(omniInputRef.current, omniMinHeight, omniMaxHeight)
-  }, [
-    query,
-    isOpen,
-    isMax,
-    viewportWidth,
+  const viewportBox = resolveModalViewportBox({
+    isMobileSheet,
+    useTouchFab: modalLayout.useTouchFab,
     visualViewportHeight,
-    modalLayout.collapseTopOmnibox,
-    omniMinHeight,
-    omniMaxHeight,
-  ])
+    visualViewportOffsetTop: visualViewportRect?.offsetTop ?? 0,
+  })
 
   useLayoutEffect(() => {
-    syncTextareaHeight(followupRef.current, followupMinHeight, followupMaxHeight)
+    syncTextareaHeight(composerInputRef.current, composerMinHeight, composerMaxHeight)
   }, [
-    followupInput,
+    composerInput,
     isOpen,
-    isMax,
     viewportWidth,
     visualViewportHeight,
     activeThread?.id,
-    hasCurrentLive,
     hasPendingQuote,
-    followupMinHeight,
-    followupMaxHeight,
+    composerMinHeight,
+    composerMaxHeight,
   ])
 
   const fabState = useMemo(
@@ -1219,14 +1205,15 @@ export function UnifiedDeskModal({
 
   const handleStartNewSession = () => {
     onSelectThread(null)
-    setQuery('')
+    setComposerInput('')
+    setSearchResult(null)
+    setSearchError(null)
     setHitsExpandedOverride(null)
-    setOverviewExpanded(false)
     setAttachedIrCodes([])
     setDismissedIrKey('')
     setQuickSavedBanner(null)
     setMobileHistoryOpen(false)
-    window.setTimeout(() => omniInputRef.current?.focus(), 60)
+    window.setTimeout(() => composerInputRef.current?.focus(), 60)
   }
 
   useEffect(() => {
@@ -1248,28 +1235,6 @@ export function UnifiedDeskModal({
       }
     } finally {
       setQuickSavingThread(false)
-    }
-  }
-
-  const handleMobileHandleTouchStart = (e: React.TouchEvent<HTMLButtonElement>) => {
-    handleTouchStartYRef.current = e.touches[0]?.clientY ?? null
-  }
-
-  const handleMobileHandleTouchEnd = (e: React.TouchEvent<HTMLButtonElement>) => {
-    const startY = handleTouchStartYRef.current
-    handleTouchStartYRef.current = null
-    const endY = e.changedTouches[0]?.clientY
-    if (startY === null || endY === undefined) return
-    const deltaY = endY - startY
-    if (deltaY < -36) {
-      onChangeModalMode('maximized')
-    } else if (deltaY > 44) {
-      if (isMax) {
-        onChangeModalMode('compact')
-      } else {
-        const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
-        onChangeModalMode(hasSession ? 'minimized' : 'closed')
-      }
     }
   }
 
@@ -1377,19 +1342,33 @@ export function UnifiedDeskModal({
 
   return (
     <>
-      {/* Persistent Modal Layer (Hidden instead of unmounted when minimized/closed to keep streams alive) */}
+      {/* Persistent Fullscreen Modal Layer (Hidden instead of unmounted when minimized/closed to keep streams alive) */}
       {isOpen && (
         <div
           data-wd-modal="true"
-          className={`fixed inset-0 z-50 flex justify-center bg-black/40 backdrop-blur-[2px] ${
+          className={`fixed z-50 flex items-stretch justify-center bg-black/40 backdrop-blur-[2px] ${
+            viewportBox.backdropHeightPx !== null ? 'inset-x-0' : 'inset-0'
+          } ${
             isMobileSheet
-              ? isMax
-                ? 'items-end p-0 pt-7'
-                : 'items-end p-0'
-              : isMax
-                ? 'items-end p-0 pt-8 sm:px-3'
-                : 'items-start p-3 pt-[5vh] sm:p-4 sm:pt-[6vh]'
+              ? 'p-0'
+              : viewportBox.backdropHeightPx !== null
+                ? 'px-2 sm:px-3'
+                : 'p-2 sm:p-3'
           }`}
+          style={
+            viewportBox.backdropHeightPx !== null
+              ? {
+                  top: `${viewportBox.backdropTopPx ?? 0}px`,
+                  height: `${viewportBox.backdropHeightPx}px`,
+                  ...(viewportBox.backdropPaddingTopPx !== null
+                    ? { paddingTop: `${viewportBox.backdropPaddingTopPx}px` }
+                    : {}),
+                  ...(viewportBox.backdropPaddingBottomPx !== null
+                    ? { paddingBottom: `${viewportBox.backdropPaddingBottomPx}px` }
+                    : {}),
+                }
+              : undefined
+          }
           onPointerDown={(e) => {
             backdropPointerDownRef.current = e.target === e.currentTarget
           }}
@@ -1402,135 +1381,33 @@ export function UnifiedDeskModal({
           }}
         >
           <div
-            className={`flex w-full flex-col overflow-hidden transition-all ${
+            className={`flex w-full flex-col overflow-hidden transition-[border-radius,box-shadow] ${
               isMobileSheet
-                ? isMax
-                  ? 'wd-sheet-slide-up rounded-t-3xl border-t shadow-2xl h-full'
-                  : 'wd-sheet-slide-up rounded-t-3xl border-t shadow-2xl h-[86dvh] max-h-[92dvh]'
-                : isMax
-                  ? 'h-full max-w-5xl rounded-t-2xl border-x border-t shadow-2xl'
-                  : 'max-h-[86vh] max-w-3xl rounded-2xl border shadow-2xl'
+                ? 'rounded-none border-0 shadow-none h-[100dvh]'
+                : 'h-full max-w-none rounded-2xl border shadow-2xl'
             }`}
             style={{
               backgroundColor: 'var(--wd-surface)',
               borderColor: 'var(--wd-border)',
               color: 'var(--wd-ink)',
-              ...(isMobileSheet && isMax
-                ? {
-                    height: visualViewportHeight ? `${Math.max(320, visualViewportHeight - 28)}px` : 'calc(100dvh - 28px)',
-                  }
-                : isMobileSheet && !isMax && visualViewportHeight
-                  ? {
-                      maxHeight: `${Math.max(320, Math.round(visualViewportHeight - 24))}px`,
-                      height: `${Math.min(Math.round(visualViewportHeight * 0.9), Math.round(visualViewportHeight - 24))}px`,
-                    }
-                  : {}),
+              ...(viewportBox.cardHeightPx !== null
+                ? { height: `${viewportBox.cardHeightPx}px` }
+                : {}),
+              ...(viewportBox.cardMaxHeightPx !== null
+                ? { maxHeight: `${viewportBox.cardMaxHeightPx}px` }
+                : {}),
+              ...(isMobileSheet
+                ? { paddingTop: 'env(safe-area-inset-top, 0px)' }
+                : {}),
             }}
           >
-            {/* Sheet Drag / Expand Handle (keeps modal feel with top sliver peek) */}
-            {(isMobileSheet || isMax) && (
-              <button
-                type="button"
-                onClick={() => onChangeModalMode(isMax ? 'compact' : 'maximized')}
-                onTouchStart={isMobileSheet ? handleMobileHandleTouchStart : undefined}
-                onTouchEnd={isMobileSheet ? handleMobileHandleTouchEnd : undefined}
-                aria-label={isMax ? '收小弹窗' : '展开为近全屏弹窗'}
-                className="flex w-full shrink-0 items-center justify-center py-2 touch-none"
-              >
-                <span className="h-1 w-10 rounded-full bg-current opacity-25" />
-              </button>
-            )}
-
-            {/* Unified Omnibox Header (or WeChat single-input thread header on mobile) */}
-            {modalLayout.collapseTopOmnibox ? (
-              <div
-                className="flex shrink-0 items-center gap-1.5 border-b px-3 pb-2.5 pt-1"
-                style={{ borderColor: 'var(--wd-border)' }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setMobileHistoryOpen((v) => !v)}
-                  aria-label="打开历史会话"
-                  className="relative inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium hover:bg-black/5"
-                  style={{ borderColor: 'var(--wd-border)' }}
-                >
-                  <History className="h-3.5 w-3.5" />
-                  <span className="font-mono text-[10px]">{threads.length}</span>
-                  {runningBadgeItems.length > 0 && (
-                    <span className="h-1.5 w-1.5 rounded-full animate-pulse bg-amber-500" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setMobileHistoryOpen(true)}
-                  className="min-w-0 flex-1 truncate px-1 text-left text-sm font-semibold"
-                >
-                  {activeThread?.title || currentLive?.question || '研究中…'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleStartNewSession}
-                  aria-label="新研究提问或检索"
-                  title="新研究提问 / 检索"
-                  className="shrink-0 rounded-lg border p-1.5 opacity-80 hover:bg-black/5"
-                  style={{ borderColor: 'var(--wd-border)' }}
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                </button>
-
-                {canWritebackThread && activeThread && (
-                  <button
-                    type="button"
-                    disabled={quickSavingThread}
-                    onClick={() => void handleQuickSaveWholeThread()}
-                    title="一键总结整理整场对话并合规保存到 Wiki"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold disabled:opacity-60"
-                    style={{
-                      borderColor: 'var(--wd-accent)',
-                      backgroundColor: 'var(--wd-accent-soft)',
-                      color: 'var(--wd-accent)',
-                    }}
-                  >
-                    {quickSavingThread ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
-                    )}
-                    <span>{quickSavingThread ? '保存中' : '保存整场'}</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => onChangeModalMode(isMax ? 'compact' : 'maximized')}
-                  aria-label={isMax ? '还原小窗' : '全屏深聊'}
-                  className="shrink-0 rounded-lg border p-1.5 opacity-75 hover:bg-black/5"
-                  style={{ borderColor: 'var(--wd-border)' }}
-                >
-                  {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
-                    onChangeModalMode(hasSession ? 'minimized' : 'closed')
-                  }}
-                  aria-label="收起到后台保活"
-                  className="shrink-0 rounded-lg border p-1.5 opacity-75 hover:bg-black/5"
-                  style={{ borderColor: 'var(--wd-border)' }}
-                >
-                  <Minus className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ) : (
-              <div
-                className="flex shrink-0 items-start gap-2 border-b px-3.5 py-2.5"
-                style={{ borderColor: 'var(--wd-border)' }}
-              >
-                {isMobileSheet && threads.length > 0 && (
+            {/* Pure Header Bar (zero input; single unified composer sits at bottom) */}
+            <div
+              className="flex shrink-0 items-center justify-between gap-2 border-b px-3.5 py-2.5"
+              style={{ borderColor: 'var(--wd-border)' }}
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {isMobileSheet && (
                   <button
                     type="button"
                     onClick={() => setMobileHistoryOpen((v) => !v)}
@@ -1545,52 +1422,41 @@ export function UnifiedDeskModal({
                     )}
                   </button>
                 )}
-
                 {composerMode === 'research' ? (
-                  <Globe className="mt-1.5 h-4 w-4 shrink-0 text-sky-500" />
+                  <Globe className="h-4 w-4 shrink-0 text-sky-500" />
                 ) : (
-                  <Sparkles className="mt-1.5 h-4 w-4 shrink-0 text-amber-500" />
+                  <Sparkles className="h-4 w-4 shrink-0 text-amber-500" />
                 )}
-                <textarea
-                  ref={omniInputRef}
-                  rows={1}
-                  enterKeyHint="search"
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value)
-                    setHitsExpandedOverride(null)
-                    syncTextareaHeight(e.currentTarget, omniMinHeight, omniMaxHeight)
-                  }}
-                  onCompositionEnd={(e) => {
-                    syncTextareaHeight(e.currentTarget, omniMinHeight, omniMaxHeight)
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault()
-                      handleOmniSubmit()
-                    }
-                  }}
-                  placeholder={
-                    scopeType === 'wiki'
-                      ? modalLayout.showKeyboardHints
-                        ? `在「${wikiName}」用自然语言提问或检索…（打字直跳 · 回车先快整合）`
-                        : `在「${wikiName}」提问或检索…`
-                      : scopeType === 'filing'
-                        ? `围绕当前财报${filingContext?.pageNumber ? ` p.${filingContext.pageNumber}` : ''}提问或查全库…`
-                        : `围绕当前稿件提问或查「${wikiName}」…`
-                  }
-                  className="min-w-0 flex-1 resize-none overflow-hidden bg-transparent py-0.5 text-[16px] leading-6 md:text-sm md:leading-6 outline-none"
-                />
-                {searchLoading && <Loader2 className="mt-1.5 h-4 w-4 shrink-0 animate-spin opacity-60" />}
-
-                {query.trim() && (
+                {isMobileSheet ? (
                   <button
                     type="button"
-                    onClick={handleOmniSubmit}
-                    className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
-                    style={{ backgroundColor: composerMode === 'research' ? '#0284c7' : 'var(--wd-accent)' }}
+                    onClick={() => setMobileHistoryOpen(true)}
+                    className="min-w-0 flex-1 truncate text-left text-sm font-semibold"
                   >
-                    {composerMode === 'research' ? '深挖' : '整合'}
+                    {activeThread?.title ||
+                      currentLive?.question ||
+                      (scopeType === 'wiki' ? `问 AI · ${wikiName}` : `问 AI · ${scopeLabel}`)}
+                  </button>
+                ) : (
+                  <div className="min-w-0 flex-1 truncate text-sm font-semibold">
+                    {activeThread?.title ||
+                      currentLive?.question ||
+                      (scopeType === 'wiki' ? `问 AI · ${wikiName}` : `问 AI · ${scopeLabel}`)}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {isMobileSheet && (
+                  <button
+                    type="button"
+                    onClick={handleStartNewSession}
+                    aria-label="新对话"
+                    title="新对话"
+                    className="shrink-0 rounded-lg border p-1.5 opacity-80 hover:bg-black/5"
+                    style={{ borderColor: 'var(--wd-border)' }}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
                   </button>
                 )}
 
@@ -1600,7 +1466,7 @@ export function UnifiedDeskModal({
                     disabled={quickSavingThread}
                     onClick={() => void handleQuickSaveWholeThread()}
                     title="一键总结整理整场对话并合规保存到 Wiki"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-xs font-semibold hover:bg-black/5 disabled:opacity-60"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold hover:bg-black/5 disabled:opacity-60"
                     style={{
                       borderColor: 'var(--wd-accent)',
                       backgroundColor: 'var(--wd-accent-soft)',
@@ -1619,27 +1485,19 @@ export function UnifiedDeskModal({
 
                 <button
                   type="button"
-                  onClick={() => onChangeModalMode(isMax ? 'compact' : 'maximized')}
-                  title={isMax ? '还原小窗 (⌘⇧F)' : '最大化深聊 (⌘⇧F)'}
-                  className="shrink-0 rounded-lg border p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
-                  style={{ borderColor: 'var(--wd-border)' }}
-                >
-                  {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                </button>
-                <button
-                  type="button"
                   onClick={() => {
                     const hasSession = Boolean(activeThread || runningBadgeItems.length > 0 || Object.keys(liveStreams).length > 0)
                     onChangeModalMode(hasSession ? 'minimized' : 'closed')
                   }}
-                  title="收起到后台保活（不断流 · Esc）"
+                  aria-label="收起并保活对话"
+                  title="收起并保活对话 (Esc)"
                   className="shrink-0 rounded-lg border p-1.5 opacity-75 hover:bg-black/5 hover:opacity-100"
                   style={{ borderColor: 'var(--wd-border)' }}
                 >
-                  <Minus className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
-            )}
+            </div>
 
             {/* Mode + Context Subbar */}
             <div
@@ -1732,6 +1590,34 @@ export function UnifiedDeskModal({
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                {hasLinkedWikis && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFederatedOverrideByWiki((prev) => ({
+                        ...prev,
+                        [wikiId]: !effectiveFederated,
+                      }))
+                    }
+                    title={
+                      effectiveFederated
+                        ? `当前联合参考库：${linkedWikis.map((w) => w.name).join('、')}（点击切换仅查当前库）`
+                        : `点击同时联查参考库：${linkedWikis.map((w) => w.name).join('、')}`
+                    }
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition-colors ${
+                      effectiveFederated
+                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        : 'border-dashed opacity-75 hover:opacity-100'
+                    }`}
+                    style={!effectiveFederated ? { borderColor: 'var(--wd-border)' } : undefined}
+                  >
+                    <span className="truncate max-w-[160px]">
+                      {effectiveFederated
+                        ? `🔗 + ${linkedWikis.length === 1 ? linkedWikis[0].name : `${linkedWikis.length} 个参考库`}`
+                        : '+ 联查参考库'}
+                    </span>
+                  </button>
+                )}
                 {scopeType === 'wiki' &&
                   attachedIrCodes.map((code) => (
                     <button
@@ -1939,11 +1825,6 @@ export function UnifiedDeskModal({
                 <div
                   ref={scrollBodyRef}
                   className="min-h-0 flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5"
-                  style={
-                    isMobileSheet && !(activeThread || currentLive || pendingQuote || isMax)
-                      ? { paddingBottom: 'max(24px, calc(env(safe-area-inset-bottom, 12px) + 12px))' }
-                      : undefined
-                  }
                 >
                   {webRouteError && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50/90 px-3 py-2 text-xs text-amber-800">
@@ -2178,7 +2059,7 @@ export function UnifiedDeskModal({
                     })()}
 
                   {/* Empty state: Resume last thread + Quick presets */}
-                  {!query.trim() && !activeThread && !currentLive && (
+                  {!composerInput.trim() && !activeThread && !currentLive && (
                     <div className="space-y-3">
                       {threads.length > 0 && (
                         <div className="space-y-1.5">
@@ -2273,10 +2154,10 @@ export function UnifiedDeskModal({
                   )}
 
                   {/* Typing banner (zero LLM cost until Enter) */}
-                  {query.trim() && !isOverviewActive && !activeThread && !currentLive && (
+                  {composerInput.trim() && !isOverviewActive && !activeThread && !currentLive && (
                     <button
                       type="button"
-                      onClick={handleOmniSubmit}
+                      onClick={handleComposerSubmit}
                       className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed px-3.5 py-2.5 text-left transition-colors hover:border-solid"
                       style={{
                         borderColor: 'var(--wd-accent)',
@@ -2285,7 +2166,7 @@ export function UnifiedDeskModal({
                     >
                       <div>
                         <div className="text-xs font-bold" style={{ color: 'var(--wd-accent)' }}>
-                          ✦ {modalLayout.showKeyboardHints ? '按 Enter 触发快模型整合' : '点此触发快模型整合'}：「{query.trim()}」
+                          ✦ {modalLayout.showKeyboardHints ? '按 Enter 触发快模型整合' : '点此触发快模型整合'}：「{composerInput.trim()}」
                         </div>
                         <div className="text-[11px] opacity-70">
                           {modalLayout.showKeyboardHints
@@ -2323,25 +2204,22 @@ export function UnifiedDeskModal({
                         }}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold" style={{ color: 'var(--wd-accent)' }}>
-                          <span className="flex items-center gap-1.5">
+                          <span className="flex flex-wrap items-center gap-1.5">
                             <Zap className="h-3.5 w-3.5" />
                             快模型预整合（{cits.length} 篇命中笔记）
+                            {Array.isArray(overviewMsg?.meta?.federated_wikis) &&
+                              overviewMsg.meta.federated_wikis.length > 0 && (
+                                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                  🔗 参照 {overviewMsg.meta.federated_wikis.map((w) => w.name).join('、')}
+                                </span>
+                              )}
                           </span>
                           <div className="flex items-center gap-2 text-[11px] font-normal">
-                            {isRunning ? (
+                            {isRunning && (
                               <span className="flex items-center gap-1">
                                 <Loader2 className="h-3 w-3 animate-spin" />
                                 生成中…
                               </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setOverviewExpanded((v) => !v)}
-                                className="rounded border px-2 py-0.5 hover:bg-black/5"
-                                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
-                              >
-                                {overviewExpanded ? '收折' : '展开全文'}
-                              </button>
                             )}
                           </div>
                         </div>
@@ -2359,25 +2237,14 @@ export function UnifiedDeskModal({
                                 ))}
                               </div>
                             )}
-                            <div className={`relative ${!overviewExpanded && !isMax ? 'max-h-[220px] overflow-hidden' : ''}`}>
-                              <div className="ai-reply-prose text-xs">
-                                <MarkdownArticle
-                                  markdown={linkifyAiWikilinks(text)}
-                                  onNavigateWikilink={handleJumpAndMinimize}
-                                  onResolveWikilink={(raw) => onResolveWikilink(raw)}
-                                  onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
-                                  onOpenCrossWikiLink={(wid, rel, anc) => onOpenCrossWikiLink?.(wid, rel, anc)}
-                                />
-                              </div>
-                              {!overviewExpanded && !isMax && text.length > 260 && (
-                                <div
-                                  className="pointer-events-none absolute inset-x-0 bottom-0 h-10"
-                                  style={{
-                                    background:
-                                      'linear-gradient(transparent, var(--wd-accent-soft))',
-                                  }}
-                                />
-                              )}
+                            <div className="ai-reply-prose text-xs">
+                              <MarkdownArticle
+                                markdown={linkifyAiWikilinks(text)}
+                                onNavigateWikilink={handleJumpAndMinimize}
+                                onResolveWikilink={(raw) => onResolveWikilink(raw)}
+                                onOpenFilingLink={(rel) => onOpenFilingLink?.(rel)}
+                                onOpenCrossWikiLink={(wid, rel, anc) => onOpenCrossWikiLink?.(wid, rel, anc)}
+                              />
                             </div>
                           </>
                         ) : (
@@ -2403,16 +2270,6 @@ export function UnifiedDeskModal({
                                 <Globe className="h-3.5 w-3.5" />
                                 开启外网深挖研究
                               </button>
-                              {!isMax && (
-                                <button
-                                  type="button"
-                                  onClick={() => onChangeModalMode('maximized')}
-                                  className="rounded-lg border px-2.5 py-1 text-[11px] hover:bg-black/5"
-                                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
-                                >
-                                  最大化继续追问
-                                </button>
-                              )}
                             </div>
                           </div>
                         )}
@@ -2524,6 +2381,11 @@ export function UnifiedDeskModal({
                                 📄 已关联 {msg.meta.ir_codes.join(', ')}
                               </span>
                             )}
+                            {Array.isArray(msg.meta?.federated_wikis) && msg.meta.federated_wikis.length > 0 && (
+                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                🔗 参照 {msg.meta.federated_wikis.map((w) => w.name).join('、')}
+                              </span>
+                            )}
                           </div>
                           {msg.citations && msg.citations.length > 0 && (
                             <button
@@ -2542,15 +2404,18 @@ export function UnifiedDeskModal({
                             {msg.citations.map((c) => {
                               const isFilingCit = c.kind === 'filing'
                               const isReportCit = c.kind === 'research_report'
+                              const isCrossWikiCit = c.kind === 'cross_wiki' && Boolean(c.wiki_id)
                               return (
                                 <button
-                                  key={`${c.kind || 'wiki'}:${c.rel_path}`}
+                                  key={`${c.kind || 'wiki'}:${c.wiki_id || ''}:${c.rel_path}`}
                                   type="button"
                                   onClick={() => {
                                     if (isReportCit) {
                                       onChangeModalMode('minimized')
                                     } else if (isFilingCit) {
                                       onOpenFilingLink?.(c.rel_path)
+                                    } else if (isCrossWikiCit && c.wiki_id) {
+                                      onOpenCrossWikiLink?.(c.wiki_id, c.rel_path)
                                     } else {
                                       handleJumpAndMinimize(c.rel_path)
                                     }
@@ -2561,14 +2426,18 @@ export function UnifiedDeskModal({
                                       ? { backgroundColor: 'rgba(99, 102, 241, 0.14)', color: '#4338ca' }
                                       : isFilingCit
                                         ? { backgroundColor: 'rgba(16, 185, 129, 0.14)', color: '#047857' }
-                                        : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
+                                        : isCrossWikiCit
+                                          ? { backgroundColor: 'rgba(245, 158, 11, 0.16)', color: '#b45309' }
+                                          : { backgroundColor: 'var(--wd-accent-soft)', color: 'var(--wd-accent)' }
                                   }
                                 >
                                   {isReportCit
                                     ? `📑 ${c.title}`
                                     : isFilingCit
                                       ? `📄 ${c.tier ? `[${c.tier}] ` : ''}${c.title}`
-                                      : c.title}
+                                      : isCrossWikiCit
+                                        ? `🔗 [${c.wiki_name || c.wiki_id}] ${c.title}`
+                                        : c.title}
                                 </button>
                               )
                             })}
@@ -2713,7 +2582,17 @@ export function UnifiedDeskModal({
 
                   {/* Lower Half: Native Hybrid Search Results */}
                   {searchError && <div className="text-xs text-rose-500">{searchError}</div>}
-                  {searchResult && (searchResult.page_hits.length > 0 || searchResult.content_hits.length > 0) && (
+                  {searchResult && (() => {
+                    const primaryTotal = searchResult.page_hits.length + searchResult.content_hits.length
+                    const federatedGroupsWithHits = (searchResult.federated_results || []).filter(
+                      (g) => g.page_hits.length > 0 || g.content_hits.length > 0
+                    )
+                    const federatedTotal = federatedGroupsWithHits.reduce(
+                      (sum, g) => sum + g.page_hits.length + g.content_hits.length,
+                      0
+                    )
+                    if (primaryTotal === 0 && federatedTotal === 0) return null
+                    return (
                     <section ref={hitsSectionRef} className="space-y-2 pt-1">
                       <div className="flex items-center justify-between text-[11px] font-semibold opacity-65">
                         <button
@@ -2737,7 +2616,8 @@ export function UnifiedDeskModal({
                           )}
                           <Search className="h-3 w-3" />
                           <span>
-                            库内搜索结果（{searchResult.page_hits.length + searchResult.content_hits.length} 条 · {searchResult.engine} · {searchResult.elapsed_ms}ms）
+                            库内搜索结果（{primaryTotal} 条 · {searchResult.engine} · {searchResult.elapsed_ms}ms
+                            {federatedTotal > 0 ? ` · 另含参考库 ${federatedTotal} 条` : ''}）
                           </span>
                         </button>
                         <div className="flex items-center gap-1">
@@ -2828,92 +2708,191 @@ export function UnifiedDeskModal({
                               ))}
                             </div>
                           )}
+
+                          {federatedGroupsWithHits.map((grp) => (
+                            <div
+                              key={grp.wiki_id}
+                              className="space-y-1.5 rounded-xl border border-amber-500/35 bg-amber-500/5 p-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                                <span>
+                                  🔗 参考库对照 · {grp.wiki_name}（{grp.page_hits.length + grp.content_hits.length} 条）
+                                </span>
+                                <span className="font-mono text-[10px] opacity-70">
+                                  {grp.engine} · {grp.elapsed_ms}ms
+                                </span>
+                              </div>
+                              {grp.page_hits.length > 0 && (
+                                <div className="space-y-1">
+                                  {grp.page_hits.map((hit) => (
+                                    <button
+                                      key={`${grp.wiki_id}:page:${hit.rel_path}`}
+                                      type="button"
+                                      onClick={() => onOpenCrossWikiLink?.(grp.wiki_id, hit.rel_path)}
+                                      className="flex w-full items-center justify-between gap-3 rounded-lg border px-2.5 py-1.5 text-left transition-colors hover:border-amber-500/60"
+                                      style={{
+                                        backgroundColor: 'var(--wd-surface)',
+                                        borderColor: 'var(--wd-border)',
+                                      }}
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 text-xs font-semibold">
+                                          <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                                            {grp.wiki_name}
+                                          </span>
+                                          <span className="truncate">{hit.title}</span>
+                                        </div>
+                                        <div className="truncate text-[10px] opacity-55">{hit.rel_path}</div>
+                                      </div>
+                                      <ExternalLink className="h-3 w-3 shrink-0 opacity-45" />
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              {grp.content_hits.length > 0 && (
+                                <div className="space-y-1">
+                                  {grp.content_hits.map((hit, idx) => (
+                                    <button
+                                      key={`${grp.wiki_id}:hit:${hit.rel_path}-${hit.line_start}-${idx}`}
+                                      type="button"
+                                      onClick={() => onOpenCrossWikiLink?.(grp.wiki_id, hit.rel_path)}
+                                      className="block w-full rounded-lg border p-2 text-left transition-colors hover:border-amber-500/60"
+                                      style={{
+                                        backgroundColor: 'var(--wd-surface)',
+                                        borderColor: 'var(--wd-border)',
+                                      }}
+                                    >
+                                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px]">
+                                        <span className="flex min-w-0 items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300">
+                                          <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px]">
+                                            {grp.wiki_name}
+                                          </span>
+                                          <span className="truncate">
+                                            {hit.title}
+                                            {hit.heading ? ` · ${hit.heading}` : ''}
+                                          </span>
+                                        </span>
+                                        <span className="shrink-0 font-mono text-[10px] opacity-50">
+                                          {hit.rel_path}:{hit.line_start}
+                                        </span>
+                                      </div>
+                                      <div className="line-clamp-2 text-[11px] opacity-80 leading-relaxed">
+                                        {hit.snippet}
+                                      </div>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       )}
                     </section>
-                  )}
+                    )
+                  })()}
                 </div>
 
-                {/* Follow-up Composer Dock */}
-                {(activeThread || currentLive || pendingQuote || isMax) && (
-                  <div
-                    className="shrink-0 border-t p-2.5 space-y-1.5"
-                    style={{
-                      backgroundColor: 'var(--wd-surface-soft)',
-                      borderColor: 'var(--wd-border)',
-                      paddingBottom: isMobileSheet ? 'max(10px, env(safe-area-inset-bottom, 10px))' : undefined,
-                    }}
-                  >
-                    {pendingQuote && (
-                      <div
-                        className="flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1 text-[11px]"
-                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-                      >
-                        <span className="line-clamp-2 opacity-80">引用：{pendingQuote}</span>
-                        <button type="button" onClick={onClearQuote} className="opacity-60 hover:opacity-100">
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    )}
+                {/* Single Unified Bottom Composer Dock */}
+                <div
+                  className="shrink-0 border-t p-2.5 space-y-1.5"
+                  style={{
+                    backgroundColor: 'var(--wd-surface-soft)',
+                    borderColor: 'var(--wd-border)',
+                    paddingBottom: isMobileSheet ? 'max(10px, env(safe-area-inset-bottom, 10px))' : undefined,
+                  }}
+                >
+                  {pendingQuote && (
                     <div
-                      className="flex items-end gap-2 rounded-xl border p-2"
+                      className="flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1 text-[11px]"
                       style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
                     >
-                      <textarea
-                        ref={followupRef}
-                        rows={isMax && !isMobileSheet ? 2 : 1}
-                        enterKeyHint="send"
-                        value={followupInput}
-                        onChange={(e) => {
-                          setFollowupInput(e.target.value)
-                          syncTextareaHeight(e.currentTarget, followupMinHeight, followupMaxHeight)
-                        }}
-                        onCompositionEnd={(e) => {
-                          syncTextareaHeight(e.currentTarget, followupMinHeight, followupMaxHeight)
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                            e.preventDefault()
-                            handleFollowupSubmit()
-                          }
-                        }}
-                        placeholder={
-                          composerMode === 'research'
+                      <span className="line-clamp-2 opacity-80">引用：{pendingQuote}</span>
+                      <button type="button" onClick={onClearQuote} className="opacity-60 hover:opacity-100">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  <div
+                    className="flex items-end gap-2 rounded-xl border p-2"
+                    style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                  >
+                    <textarea
+                      ref={composerInputRef}
+                      rows={!isMobileSheet ? 2 : 1}
+                      enterKeyHint="send"
+                      value={composerInput}
+                      onChange={(e) => {
+                        setComposerInput(e.target.value)
+                        if (!hasSessionView) {
+                          setHitsExpandedOverride(null)
+                        }
+                        syncTextareaHeight(e.currentTarget, composerMinHeight, composerMaxHeight)
+                      }}
+                      onCompositionEnd={(e) => {
+                        syncTextareaHeight(e.currentTarget, composerMinHeight, composerMaxHeight)
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault()
+                          handleComposerSubmit()
+                        }
+                      }}
+                      placeholder={
+                        hasSessionView
+                          ? composerMode === 'research'
                             ? modalLayout.showKeyboardHints
                               ? '继续外网深挖追问（异步执行，可按 Esc 回正文阅读）…'
                               : '继续外网深挖追问（后台执行，可先回正文阅读）…'
                             : modalLayout.showKeyboardHints
                               ? '顺着结论继续追问…（Enter 发送 · Esc 收起保活）'
                               : '顺着结论继续追问…'
-                        }
-                        className="flex-1 resize-none overflow-hidden bg-transparent text-[16px] md:text-xs outline-none leading-relaxed"
-                      />
+                          : scopeType === 'wiki'
+                            ? modalLayout.showKeyboardHints
+                              ? `问 AI 或检索「${wikiName}」…（打字直跳 · Enter 快整合）`
+                              : `问 AI 或检索「${wikiName}」…`
+                            : scopeType === 'filing'
+                              ? `围绕当前财报${filingContext?.pageNumber ? ` p.${filingContext.pageNumber}` : ''}向 AI 提问…`
+                              : scopeType === 'research'
+                                ? '围绕当前投研报告与双库/一手原件深度追问…'
+                                : `围绕当前稿件向 AI 提问或对照「${wikiName}」…`
+                      }
+                      className="min-h-[28px] flex-1 resize-none overflow-hidden bg-transparent text-[16px] md:text-xs outline-none leading-relaxed"
+                    />
+                    {searchLoading && !hasSessionView && (
+                      <Loader2 className="mb-2 h-4 w-4 shrink-0 animate-spin opacity-60" />
+                    )}
+                    <button
+                      type="button"
+                      disabled={!composerInput.trim()}
+                      onClick={handleComposerSubmit}
+                      aria-label={
+                        composerMode === 'research'
+                          ? '深挖'
+                          : !hasSessionView && scopeType === 'wiki'
+                            ? '整合'
+                            : '发送'
+                      }
+                      className="shrink-0 rounded-lg p-2 text-white disabled:opacity-40"
+                      style={{ backgroundColor: composerMode === 'research' ? '#0284c7' : 'var(--wd-accent)' }}
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 px-1 text-[10px] opacity-55">
+                    <span className="truncate">
+                      夜间定时任务将自动提炼有价值洞见（无需每次手动归档）
+                    </span>
+                    {activeThread && completedTurnCount > 0 && (
                       <button
                         type="button"
-                        disabled={!followupInput.trim()}
-                        onClick={handleFollowupSubmit}
-                        className="shrink-0 rounded-lg p-2 text-white disabled:opacity-40"
-                        style={{ backgroundColor: composerMode === 'research' ? '#0284c7' : 'var(--wd-accent)' }}
+                        onClick={() => onOpenWritebackThread(activeThread)}
+                        className="shrink-0 hover:opacity-100 underline"
                       >
-                        <Send className="h-3.5 w-3.5" />
+                        立即存一条
                       </button>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 px-1 text-[10px] opacity-55">
-                      <span className="truncate">
-                        夜间定时任务将自动提炼有价值洞见（无需每次手动归档）
-                      </span>
-                      {activeThread && completedTurnCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenWritebackThread(activeThread)}
-                          className="shrink-0 hover:opacity-100 underline"
-                        >
-                          立即存一条
-                        </button>
-                      )}
-                    </div>
+                    )}
                   </div>
-                )}
+                </div>
               </div>
             </div>
           </div>
@@ -2938,7 +2917,7 @@ export function UnifiedDeskModal({
                   onClick={() => {
                     onSelectThread(item.threadId)
                     setMultiListOpen(false)
-                    onChangeModalMode(restoreModalMode)
+                    onChangeModalMode('maximized')
                   }}
                   className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-black/5"
                 >
@@ -2965,7 +2944,7 @@ export function UnifiedDeskModal({
               if (bgSummary.targetThreadId) {
                 onSelectThread(bgSummary.targetThreadId)
               }
-              onChangeModalMode(restoreModalMode)
+              onChangeModalMode('maximized')
             }}
             className="flex items-center gap-2 rounded-full border px-3.5 py-2 text-xs font-semibold shadow-xl backdrop-blur-md transition-transform hover:-translate-y-0.5"
             style={{
@@ -3013,7 +2992,7 @@ export function UnifiedDeskModal({
                   onClick={() => {
                     onSelectThread(item.threadId)
                     setMultiListOpen(false)
-                    onChangeModalMode(restoreModalMode)
+                    onChangeModalMode('maximized')
                   }}
                   className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left hover:bg-black/5"
                 >
@@ -3038,9 +3017,9 @@ export function UnifiedDeskModal({
                 onReturnToQaAnchor()
               } else if (bgSummary.visible && bgSummary.targetThreadId) {
                 onSelectThread(bgSummary.targetThreadId)
-                onChangeModalMode(restoreModalMode)
+                onChangeModalMode('maximized')
               } else {
-                onChangeModalMode(restoreModalMode)
+                onChangeModalMode('maximized')
               }
             }}
             className="flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold text-white shadow-xl transition-transform active:scale-95"

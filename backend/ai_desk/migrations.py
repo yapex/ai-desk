@@ -40,6 +40,26 @@ def _ensure_columns(
             conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}")
 
 
+def _migrate_v6_linked_wikis(conn: sqlite3.Connection) -> None:
+    _ensure_columns(
+        conn,
+        "wiki_profiles",
+        (("linked_wiki_ids_json", "TEXT NOT NULL DEFAULT '[]'"),),
+    )
+    rows = {
+        str(r[0]): r[1]
+        for r in conn.execute(
+            "SELECT id, linked_wiki_ids_json FROM wiki_profiles WHERE id IN ('yapex_ob', 'warren_buffett_wiki')"
+        ).fetchall()
+    }
+    if "yapex_ob" in rows and "warren_buffett_wiki" in rows:
+        cur_val = rows["yapex_ob"]
+        if cur_val is None or str(cur_val).strip() in ("", "[]"):
+            conn.execute(
+                "UPDATE wiki_profiles SET linked_wiki_ids_json = '[\"warren_buffett_wiki\"]' WHERE id = 'yapex_ob'"
+            )
+
+
 MigrationFn = Callable[[sqlite3.Connection], None]
 
 MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
@@ -115,6 +135,12 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
     ),
     (
         6,
+        "wiki_profiles_linked_wikis_col",
+        "wiki_profiles",
+        _migrate_v6_linked_wikis,
+    ),
+    (
+        7,
         "research_runs_and_steps_tables",
         "qa_threads",
         lambda c: c.executescript(
@@ -164,7 +190,7 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
         ),
     ),
     (
-        7,
+        8,
         "nightly_curator_tables_and_watermarks",
         "qa_threads",
         lambda c: (

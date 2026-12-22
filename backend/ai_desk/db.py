@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS wiki_profiles (
     log_page TEXT NOT NULL DEFAULT 'log.md',
     pinned_pages_json TEXT NOT NULL DEFAULT '[]',
     include_top_json TEXT NOT NULL DEFAULT '[]',
+    linked_wiki_ids_json TEXT NOT NULL DEFAULT '[]',
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -300,12 +301,16 @@ class DeskStore:
                     if not WIKI_ID_RE.match(wid):
                         continue
                     root_path = str(Path(str(item.get("root_path") or "")).expanduser().resolve())
+                    linked_init = [
+                        x for x in _clean_str_list(item.get("linked_wiki_ids")) if x != wid
+                    ]
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO wiki_profiles (
                             id, name, root_path, entry_page, schema_page, agents_page, log_page,
-                            pinned_pages_json, include_top_json, sort_order, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            pinned_pages_json, include_top_json, linked_wiki_ids_json,
+                            sort_order, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             wid,
@@ -317,6 +322,7 @@ class DeskStore:
                             str(item.get("log_page") or "log.md").strip(),
                             json.dumps(_clean_str_list(item.get("pinned_pages")), ensure_ascii=False),
                             json.dumps(_clean_str_list(item.get("include_top")), ensure_ascii=False),
+                            json.dumps(linked_init, ensure_ascii=False),
                             int(item.get("sort_order", idx)),
                             now,
                             now,
@@ -336,6 +342,8 @@ class DeskStore:
         root_p = Path(root_str)
         exists = root_p.is_dir()
         has_zg = exists and (root_p / ".zvec-grep").is_dir()
+        raw_linked = _clean_str_list(json.loads(r.get("linked_wiki_ids_json") or "[]"))
+        linked_ids = [x for x in raw_linked if x != r["id"]]
         return {
             "id": r["id"],
             "name": r["name"],
@@ -346,6 +354,7 @@ class DeskStore:
             "log_page": r["log_page"],
             "pinned_pages": json.loads(r["pinned_pages_json"] or "[]"),
             "include_top": json.loads(r["include_top_json"] or "[]"),
+            "linked_wiki_ids": linked_ids,
             "sort_order": int(r["sort_order"] or 0),
             "exists": exists,
             "has_zg_index": has_zg,
@@ -380,6 +389,7 @@ class DeskStore:
         log_page: str = "log.md",
         pinned_pages: list[str] | None = None,
         include_top: list[str] | None = None,
+        linked_wiki_ids: list[str] | None = None,
         sort_order: int | None = None,
     ) -> dict[str, Any]:
         clean_name = (name or "").strip()
@@ -424,13 +434,23 @@ class DeskStore:
                     else int(conn.execute("SELECT COUNT(*) FROM wiki_profiles").fetchone()[0])
                 )
             )
+            if linked_wiki_ids is not None:
+                linked_json = json.dumps(
+                    [x for x in _clean_str_list(linked_wiki_ids) if x != wid],
+                    ensure_ascii=False,
+                )
+            elif existing is not None:
+                linked_json = str(existing["linked_wiki_ids_json"] or "[]")
+            else:
+                linked_json = "[]"
             if existing:
                 conn.execute(
                     """
                     UPDATE wiki_profiles
                     SET name = ?, root_path = ?, entry_page = ?, schema_page = ?,
                         agents_page = ?, log_page = ?, pinned_pages_json = ?,
-                        include_top_json = ?, sort_order = ?, updated_at = ?
+                        include_top_json = ?, linked_wiki_ids_json = ?,
+                        sort_order = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -442,6 +462,7 @@ class DeskStore:
                         (log_page or "").strip(),
                         json.dumps(pins, ensure_ascii=False),
                         json.dumps(tops, ensure_ascii=False),
+                        linked_json,
                         eff_order,
                         now,
                         wid,
@@ -452,8 +473,9 @@ class DeskStore:
                     """
                     INSERT INTO wiki_profiles (
                         id, name, root_path, entry_page, schema_page, agents_page, log_page,
-                        pinned_pages_json, include_top_json, sort_order, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        pinned_pages_json, include_top_json, linked_wiki_ids_json,
+                        sort_order, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         wid,
@@ -465,6 +487,7 @@ class DeskStore:
                         (log_page or "").strip(),
                         json.dumps(pins, ensure_ascii=False),
                         json.dumps(tops, ensure_ascii=False),
+                        linked_json,
                         eff_order,
                         now,
                         now,
@@ -476,9 +499,23 @@ class DeskStore:
     def delete_wiki(self, wiki_id: str) -> bool:
         """Unregister a Wiki profile without touching any file on disk."""
         wid = (wiki_id or "").strip()
+        now = utc_now_iso()
         with self._lock, self._conn() as conn:
             cur = conn.execute("DELETE FROM wiki_profiles WHERE id = ?", (wid,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                rows = conn.execute(
+                    "SELECT id, linked_wiki_ids_json FROM wiki_profiles"
+                ).fetchall()
+                for row in rows:
+                    cur_links = _clean_str_list(json.loads(row["linked_wiki_ids_json"] or "[]"))
+                    if wid in cur_links:
+                        cleaned = [x for x in cur_links if x != wid and x != row["id"]]
+                        conn.execute(
+                            "UPDATE wiki_profiles SET linked_wiki_ids_json = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(cleaned, ensure_ascii=False), now, row["id"]),
+                        )
+            return deleted
 
     # ---------- Settings & LLM Config ----------
 

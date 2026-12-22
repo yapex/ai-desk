@@ -433,3 +433,68 @@ async def search_wiki(
         "page_hits": page_hits,
         "content_hits": content_hits,
     }
+
+
+async def search_wiki_federated(
+    settings: Settings,
+    primary_profile: dict[str, Any],
+    primary_snapshot: WikiIndexSnapshot,
+    query: str,
+    *,
+    linked_targets: list[tuple[dict[str, Any], WikiIndexSnapshot]],
+    mode: str = "auto",
+    limit: int = 15,
+    linked_limit: int = 6,
+) -> dict[str, Any]:
+    """Run primary Wiki search concurrently with read-only federated reference Wiki searches."""
+    async def _search_one_ref(
+        ref_prof: dict[str, Any],
+        ref_snap: WikiIndexSnapshot,
+    ) -> dict[str, Any] | None:
+        try:
+            res = await search_wiki(
+                settings,
+                ref_prof,
+                ref_snap,
+                query,
+                mode=mode,
+                limit=linked_limit,
+            )
+            return {
+                "wiki_id": str(ref_prof["id"]),
+                "wiki_name": str(ref_prof.get("name") or ref_prof["id"]),
+                "engine": res["engine"],
+                "elapsed_ms": res["elapsed_ms"],
+                "page_hits": res["page_hits"][:linked_limit],
+                "content_hits": res["content_hits"][:linked_limit],
+            }
+        except Exception:
+            return None
+
+    if not linked_targets:
+        primary_res = await search_wiki(
+            settings,
+            primary_profile,
+            primary_snapshot,
+            query,
+            mode=mode,
+            limit=limit,
+        )
+        primary_res["federated_results"] = []
+        return primary_res
+
+    results = await asyncio.gather(
+        search_wiki(
+            settings,
+            primary_profile,
+            primary_snapshot,
+            query,
+            mode=mode,
+            limit=limit,
+        ),
+        *(_search_one_ref(rp, rs) for rp, rs in linked_targets),
+    )
+    primary_res = results[0]
+    federated_groups = [grp for grp in results[1:] if grp is not None]
+    primary_res["federated_results"] = federated_groups
+    return primary_res

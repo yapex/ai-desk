@@ -150,6 +150,10 @@ export default function App() {
     entries: [],
     index: -1,
   })
+  const navStateRef = useRef<{ entries: NavEntry[]; index: number }>({ entries: [], index: -1 })
+  navStateRef.current = navState
+  const activeWikiIdRef = useRef<string>('')
+  activeWikiIdRef.current = activeWikiId
   const mainRef = useRef<HTMLElement>(null)
   const pageReqSeqRef = useRef(0)
   const filingReqSeqRef = useRef(0)
@@ -171,16 +175,15 @@ export default function App() {
 
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [modalMode, setModalMode] = useState<UnifiedModalMode>('closed')
-  const aiOpen = modalMode === 'compact' || modalMode === 'maximized'
+  const aiOpen = modalMode === 'maximized'
   const [qaReturnAnchor, setQaReturnAnchor] = useState<{
     threadId: string
     threadTitle: string
     wikiId: string
-    priorModalMode: 'compact' | 'maximized'
+    pagePath: string
     jumpedTarget: string
     hops: number
   } | null>(null)
-  const lastOpenModalModeRef = useRef<'compact' | 'maximized'>('compact')
   const [pendingQuote, setPendingQuote] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState('')
   const [pendingAutoSubmit, setPendingAutoSubmit] = useState(false)
@@ -205,7 +208,6 @@ export default function App() {
     modalMode: UnifiedModalMode
     hasActiveThread: boolean
     latestThreadId: string | null
-    restoreModalMode: 'compact' | 'maximized'
     returnAnchorThreadId: string | null
     selectThread: (threadId: string | null) => Promise<void>
     returnToAnchor: () => Promise<void>
@@ -213,17 +215,10 @@ export default function App() {
     modalMode: 'closed',
     hasActiveThread: false,
     latestThreadId: null,
-    restoreModalMode: 'compact',
     returnAnchorThreadId: null,
     selectThread: async () => {},
     returnToAnchor: async () => {},
   })
-
-  useEffect(() => {
-    if (modalMode === 'compact' || modalMode === 'maximized') {
-      lastOpenModalModeRef.current = modalMode
-    }
-  }, [modalMode])
 
   useEffect(() => {
     if (aiOpen && activeThread && qaReturnAnchor?.threadId === activeThread.id) {
@@ -234,7 +229,7 @@ export default function App() {
   const openUnifiedModalWithQuery = useCallback((q = '') => {
     setSearchInitialQ(q)
     setSearchTriggerCounter((c) => c + 1)
-    setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
+    setModalMode('maximized')
   }, [])
 
   const notifyToast = useCallback((text: string, actionLabel?: string, onAction?: () => void) => {
@@ -297,12 +292,11 @@ export default function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault()
         const cur = cmdJStateRef.current
-        const isCurrentlyOpen = cur.modalMode === 'compact' || cur.modalMode === 'maximized'
+        const isCurrentlyOpen = cur.modalMode === 'maximized'
         const action = resolveCmdJAction({
           modalMode: cur.modalMode,
           hasActiveThread: cur.hasActiveThread,
           latestThreadId: cur.latestThreadId,
-          restoreModalMode: cur.restoreModalMode,
           returnAnchorThreadId: cur.returnAnchorThreadId,
         })
         if (!isCurrentlyOpen && cur.returnAnchorThreadId && action.resumeThreadId === cur.returnAnchorThreadId) {
@@ -467,7 +461,8 @@ export default function App() {
       wikiId: string,
       explicitPath?: string,
       forceRefresh = false,
-      pushHistory = true
+      pushHistory = true,
+      anchor?: string
     ) => {
       setLoadingTree(true)
       try {
@@ -476,7 +471,7 @@ export default function App() {
         setPinnedPages(res.pinned_pages || [])
         setTotalPages(res.total_pages || 0)
         const targetPath = explicitPath || res.wiki.entry_page || 'index.md'
-        await openWikiPage(wikiId, targetPath, { pushHistory })
+        await openWikiPage(wikiId, targetPath, { pushHistory, anchor })
         await loadThreads('wiki', wikiId)
       } catch (err) {
         setPageError(err instanceof Error ? err.message : '加载知识库目录失败')
@@ -854,14 +849,18 @@ export default function App() {
   }
 
   const handleGoBack = () => {
-    if (navState.index <= 0) return
-    const nextIndex = navState.index - 1
-    const target = navState.entries[nextIndex]
-    setNavState((prev) => ({ ...prev, index: nextIndex }))
+    const curNav = navStateRef.current
+    if (curNav.index <= 0) return
+    const nextIndex = curNav.index - 1
+    const target = curNav.entries[nextIndex]
+    const nextState = { ...curNav, index: nextIndex }
+    navStateRef.current = nextState
+    setNavState(nextState)
     if (!aiOpen) {
       setQaReturnAnchor((prev) => (prev ? { ...prev, hops: prev.hops + 1 } : null))
     }
-    if (target.wikiId !== activeWikiId) {
+    if (target.wikiId !== activeWikiIdRef.current) {
+      activeWikiIdRef.current = target.wikiId
       setActiveWikiId(target.wikiId)
       void loadWikiTreeAndEntry(target.wikiId, target.path, false, false)
     } else {
@@ -870,14 +869,18 @@ export default function App() {
   }
 
   const handleGoForward = () => {
-    if (navState.index >= navState.entries.length - 1) return
-    const nextIndex = navState.index + 1
-    const target = navState.entries[nextIndex]
-    setNavState((prev) => ({ ...prev, index: nextIndex }))
+    const curNav = navStateRef.current
+    if (curNav.index >= curNav.entries.length - 1) return
+    const nextIndex = curNav.index + 1
+    const target = curNav.entries[nextIndex]
+    const nextState = { ...curNav, index: nextIndex }
+    navStateRef.current = nextState
+    setNavState(nextState)
     if (!aiOpen) {
       setQaReturnAnchor((prev) => (prev ? { ...prev, hops: prev.hops + 1 } : null))
     }
-    if (target.wikiId !== activeWikiId) {
+    if (target.wikiId !== activeWikiIdRef.current) {
+      activeWikiIdRef.current = target.wikiId
       setActiveWikiId(target.wikiId)
       void loadWikiTreeAndEntry(target.wikiId, target.path, false, false)
     } else {
@@ -914,7 +917,7 @@ export default function App() {
       threadId: activeThread.id,
       threadTitle: activeThread.title || '当前问答',
       wikiId: activeWikiId,
-      priorModalMode: modalMode === 'maximized' ? 'maximized' : 'compact',
+      pagePath: currentPath,
       jumpedTarget: targetLabel,
       hops: 1,
     })
@@ -931,15 +934,15 @@ export default function App() {
     }
     if (anchor.wikiId && activeWikiId !== anchor.wikiId) {
       setActiveWikiId(anchor.wikiId)
-      await loadWikiTreeAndEntry(anchor.wikiId)
+      await loadWikiTreeAndEntry(anchor.wikiId, anchor.pagePath || undefined, false, false)
     }
     try {
       const full = await api.getQAThread(anchor.threadId)
       setActiveThread(full)
-      setModalMode(anchor.priorModalMode)
+      setModalMode('maximized')
     } catch (err) {
       setActiveThread(null)
-      setModalMode(anchor.priorModalMode)
+      setModalMode('maximized')
       reportError('恢复问答会话失败', err)
     }
   }
@@ -1052,8 +1055,8 @@ export default function App() {
     setActiveInboxDoc(null)
     setActiveFiling(null)
     setActiveWikiId(cleanWid)
-    await loadWikiTreeAndEntry(cleanWid, cleanRel)
-    notifyToast(`已切换到「${targetWiki.name}」`)
+    await loadWikiTreeAndEntry(cleanWid, cleanRel, false, true, anchor)
+    notifyToast(`已切换到「${targetWiki.name}」`, '返回原页', handleGoBack)
   }
 
   const handleChangeTheme = async (nextTheme: ReaderTheme) => {
@@ -1071,7 +1074,7 @@ export default function App() {
   const handleAskSelection = (quote: string) => {
     setPendingQuote(quote)
     setCoarseSelection('')
-    setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
+    setModalMode('maximized')
   }
 
   const handleSelectThread = async (threadId: string | null) => {
@@ -1082,7 +1085,7 @@ export default function App() {
     try {
       const full = await api.getQAThread(threadId)
       setActiveThread(full)
-      setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
+      setModalMode('maximized')
     } catch (err) {
       setActiveThread(null)
       reportError('加载对话详情失败', err)
@@ -1093,13 +1096,16 @@ export default function App() {
     modalMode,
     hasActiveThread: Boolean(activeThread),
     latestThreadId: threads[0]?.id ?? null,
-    restoreModalMode: qaReturnAnchor?.priorModalMode ?? lastOpenModalModeRef.current,
     returnAnchorThreadId: qaReturnAnchor?.threadId ?? null,
     selectThread: handleSelectThread,
     returnToAnchor: handleReturnToQaAnchor,
   }
 
   const activeWiki = wikis.find((w) => w.id === activeWikiId)
+  const activeLinkedWikis = (activeWiki?.linked_wiki_ids || [])
+    .map((id) => wikis.find((w) => w.id === id))
+    .filter((w): w is WikiProfile => Boolean(w && w.id !== activeWikiId))
+    .map((w) => ({ id: w.id, name: w.name }))
 
   const pageThreads = threads.filter((t) => t.page_path === currentPath)
 
@@ -1758,9 +1764,7 @@ export default function App() {
             onGoForward={handleGoForward}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
             onToggleAi={() =>
-              setModalMode((prev) =>
-                prev === 'compact' || prev === 'maximized' ? 'minimized' : 'compact'
-              )
+              setModalMode((prev) => (prev === 'maximized' ? 'minimized' : 'maximized'))
             }
             onChangeTheme={(t) => void handleChangeTheme(t)}
             onNavigatePage={(p, anc) => void handleSelectPage(p, anc)}
@@ -1804,9 +1808,7 @@ export default function App() {
                 onBackToEntity={handleBackFromFiling}
                 onToggleSidebar={() => setSidebarOpen((v) => !v)}
                 onToggleAi={() =>
-                  setModalMode((prev) =>
-                    prev === 'compact' || prev === 'maximized' ? 'minimized' : 'compact'
-                  )
+                  setModalMode((prev) => (prev === 'maximized' ? 'minimized' : 'maximized'))
                 }
                 onJumpToWikiPage={(relPath) => void handleSelectPage(relPath)}
                 onAskSelection={(quote, pg) => {
@@ -1820,7 +1822,7 @@ export default function App() {
                     `结合 AI 划线判断（「${ann.reason}」），进一步核实这条披露对投资判断的影响。`
                   )
                   setCoarseSelection('')
-                  setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
+                  setModalMode('maximized')
                 }}
                 onPageChange={setFilingPageNumber}
                 onSelectionChangeCoarse={(quote, pg) => {
@@ -1877,12 +1879,10 @@ export default function App() {
             onCloseDoc={handleCloseInboxDoc}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
             onToggleAi={() =>
-              setModalMode((prev) =>
-                prev === 'compact' || prev === 'maximized' ? 'minimized' : 'compact'
-              )
+              setModalMode((prev) => (prev === 'maximized' ? 'minimized' : 'maximized'))
             }
             onOpenAi={() => {
-              setModalMode((prev) => (prev === 'maximized' ? 'maximized' : 'compact'))
+              setModalMode('maximized')
             }}
             onAskSelection={handleAskSelection}
             onSelectionChangeCoarse={setCoarseSelection}
@@ -1899,7 +1899,6 @@ export default function App() {
       <UnifiedDeskModal
         modalMode={modalMode}
         onChangeModalMode={setModalMode}
-        restoreModalMode={qaReturnAnchor?.priorModalMode ?? lastOpenModalModeRef.current}
         hasReturnAnchor={Boolean(qaReturnAnchor)}
         onReturnToQaAnchor={() => void handleReturnToQaAnchor()}
         config={config}
@@ -1908,6 +1907,7 @@ export default function App() {
         wikiId={activeWikiId}
         wikiName={activeWiki?.name || activeWikiId}
         hasZgIndex={Boolean(activeWiki?.has_zg_index)}
+        linkedWikis={activeLinkedWikis}
         scopeLabel={aiDeskCtx.scopeLabel}
         currentPagePath={aiDeskCtx.currentPagePath}
         currentPageTitle={aiDeskCtx.currentPageTitle}
