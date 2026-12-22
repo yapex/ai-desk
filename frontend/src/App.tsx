@@ -6,6 +6,7 @@ import { DeskHomeView } from './components/DeskHomeView'
 import { EdgeSwipeBackIndicator } from './components/EdgeSwipeBackIndicator'
 import { InboxView } from './components/InboxView'
 import { PageView } from './components/PageView'
+import { ResearchFlowCard } from './components/ResearchFlowCard'
 import { ResearchReportView } from './components/ResearchReportView'
 import { UnifiedDeskModal } from './components/UnifiedDeskModal'
 import { VicDigestView } from './components/VicDigestView'
@@ -52,6 +53,8 @@ import type {
   QAThread,
   ReaderTheme,
   RecentResearchItem,
+  ResearchDraftPlan,
+  ResearchRunRecord,
   UnifiedModalMode,
   VicDigestDetail,
   VicOpportunityItem,
@@ -82,11 +85,21 @@ export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null)
   const [wikis, setWikis] = useState<WikiProfile[]>([])
   const [activeWikiId, setActiveWikiId] = useState<string>('')
-  const [activeTab, setActiveTab] = useState<'home' | 'wiki' | 'inbox' | 'filings' | 'research' | 'vic'>('home')
+  const [activeTab, setActiveTab] = useState<'home' | 'wiki' | 'inbox' | 'filings' | 'research' | 'vic' | 'flow'>('home')
   const [radar, setRadar] = useState<DeskRadarResponse | null>(null)
   const [radarLoading, setRadarLoading] = useState(false)
   const [authStatus, setAuthStatus] = useState<AgentAuthStatus | null>(null)
   const [authModalOpen, setAuthModalOpen] = useState(false)
+  const [submittingIntent, setSubmittingIntent] = useState(false)
+  const [flowState, setFlowState] = useState<{
+    query: string
+    reason: string
+    plan: ResearchDraftPlan
+    activeRun: ResearchRunRecord | null
+    starting: boolean
+    error: string | null
+  } | null>(null)
+  const pendingFallbackRetryRef = useRef<{ steps: string[]; engine: 'geminidock' | 'pi' } | null>(null)
   const [vicDetail, setVicDetail] = useState<VicDigestDetail | null>(null)
   const [vicLoading, setVicLoading] = useState(false)
   const [vicError, setVicError] = useState<string | null>(null)
@@ -533,8 +546,36 @@ export default function App() {
   }, [])
 
   const openRecentResearch = useCallback(async (item: RecentResearchItem) => {
-    setActiveTab('research')
     setSidebarOpen(false)
+    if (item.source === 'local' && item.status === 'running') {
+      try {
+        const res = await api.getResearchRun(item.run_id)
+        const r = res.run
+        setFlowState({
+          query: r.user_prompt || `研究 ${r.company_name}`,
+          reason: '任务正在后台执行中，可实时查看进度或停止。',
+          plan: {
+            symbol: r.symbol,
+            canonical_code: r.canonical_code,
+            company_name: r.company_name,
+            period: r.period,
+            intent_kind: (r.intent_kind === 'precise' || r.intent_kind === 'vic' ? r.intent_kind : 'broad'),
+            selected_steps: r.steps,
+            available_steps: [],
+            recommended_engine: r.engine,
+            engine_note: '',
+          },
+          activeRun: r,
+          starting: false,
+          error: null,
+        })
+        setActiveTab('flow')
+        return
+      } catch (err) {
+        reportError('加载进行中任务失败', err)
+      }
+    }
+    setActiveTab('research')
     setArchiveLoading(true)
     setArchiveError(null)
     try {
@@ -549,25 +590,106 @@ export default function App() {
     } finally {
       setArchiveLoading(false)
     }
-  }, [])
+  }, [reportError])
+
+  const submitNaturalLanguage = useCallback(
+    async (
+      text: string,
+      extraCompany?: { symbol?: string; name?: string; period?: string; from_vic?: boolean }
+    ) => {
+      const q = text.trim()
+      if (!q && !extraCompany) return
+      setSubmittingIntent(true)
+      try {
+        const res = await api.classifyDeskIntent({
+          text: q,
+          wiki_id: activeWikiId,
+          extra_company: extraCompany,
+        })
+        if (res.kind !== 'general_qa' && res.draft_plan) {
+          setFlowState({
+            query: q || `分析 ${res.draft_plan.company_name}`,
+            reason: res.reason,
+            plan: res.draft_plan,
+            activeRun: null,
+            starting: false,
+            error: null,
+          })
+          setActiveTab('flow')
+          setSidebarOpen(false)
+          return
+        }
+      } catch {
+        // Fallback to direct Q&A overlay if intent service errors
+      } finally {
+        setSubmittingIntent(false)
+      }
+      setPendingQuote('')
+      setPendingQuestion(q)
+      setModalMode('maximized')
+    },
+    [activeWikiId]
+  )
+
+  const handleConfirmStartResearch = useCallback(
+    async (steps: string[], engine: 'geminidock' | 'pi', allowFallback = false) => {
+      if (!flowState) return
+      setFlowState((prev) => (prev ? { ...prev, starting: true, error: null } : prev))
+      try {
+        const res = await api.startResearchRun({
+          symbol: flowState.plan.symbol,
+          company_name: flowState.plan.company_name,
+          period: flowState.plan.period,
+          user_prompt: flowState.query,
+          intent_kind: flowState.plan.intent_kind,
+          steps,
+          engine,
+          allow_fallback: allowFallback,
+        })
+        setFlowState((prev) => (prev ? { ...prev, starting: false, activeRun: res.run } : prev))
+        void loadRadar()
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '启动投研任务失败'
+        if (msg.includes('授权') || msg.includes('过期') || msg.includes('失效')) {
+          pendingFallbackRetryRef.current = { steps, engine }
+          setAuthModalOpen(true)
+          void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
+        }
+        setFlowState((prev) => (prev ? { ...prev, starting: false, error: msg } : prev))
+      }
+    },
+    [flowState, loadRadar]
+  )
 
   const handleHomeSubmit = useCallback(
     (text: string) => {
-      setPendingQuote('')
-      setPendingQuestion(text)
-      setModalMode('maximized')
+      void submitNaturalLanguage(text)
     },
-    []
+    [submitNaturalLanguage]
   )
 
-  const handleConvertVicItem = useCallback((item: VicOpportunityItem) => {
-    const label = item.company_cn || item.name || item.ticker
-    handleHomeSubmit(`分析 ${label}（${item.workup_symbol || item.ticker}）`)
-  }, [handleHomeSubmit])
+  const handleConvertVicItem = useCallback(
+    (item: VicOpportunityItem) => {
+      const label = item.company_cn || item.name || item.ticker
+      void submitNaturalLanguage(`将 VIC 挖宝选出的 ${label} 转入正式投研`, {
+        symbol: item.workup_symbol || item.ticker,
+        name: label,
+        from_vic: true,
+      })
+    },
+    [submitNaturalLanguage]
+  )
 
-  const handleLaunchEarningsUpdate = useCallback((item: EarningsReminderItem) => {
-    handleHomeSubmit(`拆解 ${item.name} ${item.period} 财报`)
-  }, [handleHomeSubmit])
+  const handleLaunchEarningsUpdate = useCallback(
+    (item: EarningsReminderItem) => {
+      void submitNaturalLanguage(`拆解 ${item.name} ${item.period} 财报`, {
+        symbol: item.ticker,
+        name: item.name,
+        period: item.period,
+      })
+    },
+    [submitNaturalLanguage]
+  )
 
   // Initial Bootstrap
   useEffect(() => {
@@ -1355,7 +1477,7 @@ export default function App() {
         </div>
       )}
       {/* Desktop Collapsible Sidebar / Mobile Overlay Drawer */}
-      {sidebarOpen && activeTab !== 'home' && activeTab !== 'vic' && activeTab !== 'research' && (
+      {sidebarOpen && activeTab !== 'home' && activeTab !== 'vic' && activeTab !== 'research' && activeTab !== 'flow' && (
         <>
           <div
             className="fixed inset-0 z-30 bg-black/35 lg:hidden"
@@ -1469,7 +1591,7 @@ export default function App() {
             radarLoading={radarLoading}
             inboxPendingCount={inboxCounts.pending}
             authStatus={authStatus}
-            submittingIntent={false}
+            submittingIntent={submittingIntent}
             onSelectWiki={(id) => {
               setActiveWikiId(id)
               void loadWikiTreeAndEntry(id, undefined, false, false)
@@ -1496,6 +1618,46 @@ export default function App() {
             onOpenSettings={() => {
               setSettingsTab('backends')
               setSettingsOpen(true)
+            }}
+          />
+        ) : activeTab === 'flow' && flowState ? (
+          <ResearchFlowCard
+            query={flowState.query}
+            reason={flowState.reason}
+            plan={flowState.plan}
+            activeRun={flowState.activeRun}
+            starting={flowState.starting}
+            error={flowState.error}
+            onCancelCard={() => {
+              setFlowState(null)
+              setActiveTab('home')
+              void loadRadar()
+            }}
+            onConfirmStart={(steps, engine) => void handleConfirmStartResearch(steps, engine, false)}
+            onRunUpdated={(run) => {
+              setFlowState((prev) => (prev ? { ...prev, activeRun: run } : prev))
+              if (run.status === 'done' || run.status === 'error' || run.status === 'cancelled') {
+                void loadRadar()
+              }
+            }}
+            onOpenReports={(run) => {
+              void openRecentResearch({
+                id: run.id,
+                source: 'local',
+                run_id: run.id,
+                symbol: run.symbol,
+                company_dir: run.canonical_code,
+                company_name: run.company_name,
+                period: run.period,
+                as_of: (run.updated_at || '').slice(0, 10),
+                engine: run.engine,
+                model: run.engine,
+                status: run.status,
+                l0_passed: typeof run.l0_summary?.all_passed === 'boolean' ? run.l0_summary.all_passed : null,
+                created_at: run.created_at,
+                updated_at: run.updated_at,
+                archive_dir: run.archive_dir,
+              })
             }}
           />
         ) : activeTab === 'vic' ? (
@@ -1649,6 +1811,13 @@ export default function App() {
           status={authStatus}
           onClose={() => setAuthModalOpen(false)}
           onStatusUpdated={(next) => setAuthStatus(next)}
+          onUseFallbackOnce={() => {
+            const retry = pendingFallbackRetryRef.current
+            pendingFallbackRetryRef.current = null
+            if (retry) {
+              void handleConfirmStartResearch(retry.steps, retry.engine, true)
+            }
+          }}
         />
       </Suspense>
           ) : (
@@ -1838,6 +2007,13 @@ export default function App() {
           status={authStatus}
           onClose={() => setAuthModalOpen(false)}
           onStatusUpdated={(next) => setAuthStatus(next)}
+          onUseFallbackOnce={() => {
+            const retry = pendingFallbackRetryRef.current
+            pendingFallbackRetryRef.current = null
+            if (retry) {
+              void handleConfirmStartResearch(retry.steps, retry.engine, true)
+            }
+          }}
         />
       </Suspense>
     </div>

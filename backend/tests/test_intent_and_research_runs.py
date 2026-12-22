@@ -1,0 +1,208 @@
+"""Tests for M2: natural-language intent routing, unconfirmed zero-execution, and dual-engine orchestration."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from ai_desk.config import Settings
+from ai_desk.intent_router import classify_desk_intent
+from ai_desk.server import create_app
+
+
+def test_intent_router_separates_general_precise_and_broad(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=tmp_path / "state")
+
+    # 1) Pure general Q&A
+    g1 = classify_desk_intent(cfg, text="我库里最近记了哪些关于定价权的笔记？")
+    assert g1["kind"] == "general_qa"
+    assert g1["draft_plan"] is None
+
+    g2 = classify_desk_intent(cfg, text="巴菲特怎么看苹果的资本配置与回购？")
+    assert g2["kind"] == "general_qa"
+
+    # 2) Precise single-step research -> only prep + teardown + auto_notify -> Pi engine
+    p = classify_desk_intent(cfg, text="帮我拆解腾讯最新一期财报")
+    assert p["kind"] == "research_precise"
+    assert p["draft_plan"]["canonical_code"] == "hk00700"
+    assert p["draft_plan"]["selected_steps"] == ["prep", "teardown", "auto_notify"]
+    assert p["draft_plan"]["recommended_engine"] == "pi"
+
+    # 3) Broad company research -> full 3-piece default -> GeminiDock engine
+    b = classify_desk_intent(cfg, text="我要分析腾讯这家公司")
+    assert b["kind"] == "research_broad"
+    assert set(["prep", "3r", "risk", "teardown"]).issubset(set(b["draft_plan"]["selected_steps"]))
+    assert b["draft_plan"]["recommended_engine"] == "geminidock"
+
+    # 4) VIC handoff -> configurable full 3-piece
+    v = classify_desk_intent(
+        cfg,
+        text="转入投研",
+        extra_company={"symbol": "usFICO", "name": "费埃哲", "from_vic": True},
+    )
+    assert v["kind"] == "research_broad"
+    assert v["draft_plan"]["intent_kind"] == "vic"
+    assert v["draft_plan"]["symbol"] == "FICO"
+
+
+def test_research_run_requires_explicit_confirm_and_runs_pi_with_l0_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    cfg = Settings(data_dir=tmp_path / "state")
+    calls: list[str] = []
+
+    async def auth_ok(_b: str, _p: str):
+        return 0, json.dumps({"status": "ready"}), ""
+
+    async def prep_fn(spec: dict):
+        calls.append(f"prep:{spec['symbol']}")
+        b = Path(spec["work_dir"]) / "bundle.json"
+        b.write_text("{}", encoding="utf-8")
+        return {"ok": True, "bundle_path": str(b), "log_tail": "bundle ok"}
+
+    async def pi_fn(**kwargs):
+        calls.append(f"pi:{kwargs['step_key']}")
+        Path(kwargs["report_file"]).write_text("# 2026Q3 财报拆解\n营收增长扎实。", encoding="utf-8")
+        return {"ok": True, "session_id": "sess-1", "reply": "done", "tool_traces": ["bash: calc_verify.py"]}
+
+    async def gate_fn(_s: Settings, step_key: str, _rp: Path):
+        calls.append(f"l0:{step_key}")
+        return {"passed": True, "exit_code": 0, "engine": "mock_l0", "output": "PASS"}
+
+    app = create_app(
+        cfg,
+        pi_auth_check_runner=auth_ok,
+        research_prep_runner=prep_fn,
+        research_pi_runner=pi_fn,
+        research_l0_gate_fn=gate_fn,
+    )
+    client = TestClient(app)
+
+    # Calling /api/desk/intent MUST NOT start any execution
+    ri = client.post("/api/desk/intent", json={"text": "帮我拆一下腾讯 2026Q3 财报"})
+    assert ri.status_code == 200
+    assert ri.json()["kind"] == "research_precise"
+    assert calls == []
+
+    # Explicit confirmation starts the run
+    rs = client.post(
+        "/api/research/runs",
+        json={
+            "symbol": "00700.HK",
+            "company_name": "腾讯控股",
+            "period": "2026Q3",
+            "intent_kind": "precise",
+            "steps": ["prep", "teardown", "auto_notify"],
+        },
+    )
+    assert rs.status_code == 200
+    run_id = rs.json()["run"]["id"]
+
+    # Poll briefly until done
+    for _ in range(40):
+        rr = client.get(f"/api/research/runs/{run_id}")
+        if rr.json()["run"]["status"] == "done":
+            break
+        asyncio.run(asyncio.sleep(0.05))
+    final = client.get(f"/api/research/runs/{run_id}").json()["run"]
+    assert final["status"] == "done"
+    assert final["engine"] == "pi"
+    assert final["l0_passed"] is True
+    assert calls == ["prep:00700.HK", "pi:teardown", "l0:teardown"]
+
+    rep = client.get(f"/api/research/runs/{run_id}/reports")
+    assert rep.status_code == 200
+    assert rep.json()["reports"][0]["key"] == "teardown"
+
+
+def test_research_run_routes_full_3piece_to_geminidock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    arch_dir = tmp_path / "archive"
+    arch_dir.mkdir()
+    run_arch = arch_dir / "SPGI_2026Q3__test"
+    (run_arch / "reports").mkdir(parents=True)
+    (run_arch / "reports" / "01_3r_SPGI.md").write_text("# 3R SPGI", encoding="utf-8")
+
+    gd_calls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/jobs":
+            body = json.loads(req.content.decode("utf-8"))
+            assert body["task_type"] == "invest.workup"
+            gd_calls.append("submit")
+            return httpx.Response(202, json={"ok": True, "job": {"job_id": "gd-999", "status": "queued"}})
+        if req.method == "GET" and req.url.path == "/v1/jobs/gd-999":
+            gd_calls.append("poll")
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "job": {
+                        "job_id": "gd-999",
+                        "status": "done",
+                        "result": {"archive_dir": str(run_arch), "l0_passed": True},
+                    },
+                },
+            )
+        return httpx.Response(404, json={"ok": False})
+
+    cfg = Settings(data_dir=tmp_path / "state", gemini_dock_archive_dir=arch_dir)
+    app = create_app(cfg, gemini_dock_transport=httpx.MockTransport(handler), gd_poll_interval_sec=0.01)
+    client = TestClient(app)
+
+    rs = client.post(
+        "/api/research/runs",
+        json={
+            "symbol": "SPGI",
+            "company_name": "标普全球",
+            "period": "2026Q3",
+            "steps": ["prep", "3r", "risk", "teardown", "auto_notify"],
+        },
+    )
+    assert rs.status_code == 200
+    run_id = rs.json()["run"]["id"]
+    assert rs.json()["run"]["engine"] == "geminidock"
+
+    for _ in range(40):
+        st = client.get(f"/api/research/runs/{run_id}").json()["run"]["status"]
+        if st == "done":
+            break
+        asyncio.run(asyncio.sleep(0.03))
+    final = client.get(f"/api/research/runs/{run_id}").json()["run"]
+    assert final["status"] == "done"
+    assert final["archive_dir"] == str(run_arch)
+    assert "submit" in gd_calls and "poll" in gd_calls
+    assert client.get(f"/api/research/runs/{run_id}/reports").json()["reports"][0]["key"] == "3r"
+
+
+def test_pi_run_returns_409_when_google_auth_expired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    cfg = Settings(data_dir=tmp_path / "state")
+
+    async def auth_fail(_b: str, _p: str):
+        return 1, json.dumps({"status": "not_ready"}), "expired"
+
+    client = TestClient(create_app(cfg, pi_auth_check_runner=auth_fail))
+    r = client.post(
+        "/api/research/runs",
+        json={
+            "symbol": "00700.HK",
+            "steps": ["prep", "teardown"],
+        },
+    )
+    assert r.status_code == 409
+    assert r.json()["error"] == "pi_auth_expired"
+    assert r.json()["reauth_available"] is True

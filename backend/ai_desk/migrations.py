@@ -113,6 +113,56 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
             ),
         ),
     ),
+    (
+        6,
+        "research_runs_and_steps_tables",
+        "qa_threads",
+        lambda c: c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS research_runs (
+                id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                canonical_code TEXT NOT NULL DEFAULT '',
+                company_name TEXT NOT NULL DEFAULT '',
+                period TEXT NOT NULL DEFAULT '',
+                user_prompt TEXT NOT NULL DEFAULT '',
+                intent_kind TEXT NOT NULL DEFAULT 'broad',
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                engine TEXT NOT NULL DEFAULT 'pi',
+                status TEXT NOT NULL DEFAULT 'running',
+                current_step TEXT NOT NULL DEFAULT '',
+                gd_job_id TEXT NOT NULL DEFAULT '',
+                pi_session_id TEXT NOT NULL DEFAULT '',
+                work_dir TEXT NOT NULL DEFAULT '',
+                archive_dir TEXT NOT NULL DEFAULT '',
+                l0_summary_json TEXT NOT NULL DEFAULT '{}',
+                error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_research_runs_updated
+            ON research_runs(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS research_steps (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+                step_key TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                report_path TEXT NOT NULL DEFAULT '',
+                l0_passed INTEGER,
+                l0_report_json TEXT NOT NULL DEFAULT '{}',
+                log_tail TEXT NOT NULL DEFAULT '',
+                started_at TEXT,
+                finished_at TEXT,
+                UNIQUE(run_id, step_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_research_steps_run
+            ON research_steps(run_id);
+            """
+        ),
+    ),
 )
 
 

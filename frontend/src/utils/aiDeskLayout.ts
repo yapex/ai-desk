@@ -6,7 +6,7 @@ export const DESKTOP_AI_AUTO_OPEN_MIN_WIDTH = 1280
 export const SLOW_RESEARCH_WARN_SEC = 150
 
 export interface AiDeskContextInput {
-  activeTab: 'home' | 'wiki' | 'inbox' | 'filings' | 'research' | 'vic'
+  activeTab: 'home' | 'wiki' | 'inbox' | 'filings' | 'research' | 'vic' | 'flow'
   activeWikiId: string
   activeWikiName?: string
   currentPath: string

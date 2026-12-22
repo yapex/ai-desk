@@ -439,3 +439,87 @@ async def get_gemini_dock_scheduler_snapshot(
         return sched if isinstance(sched, dict) else None
     except Exception:
         return None
+
+
+async def enqueue_invest_workup_job(
+    settings: Settings,
+    *,
+    symbol: str,
+    company_name: str = "",
+    period: str = "",
+    focus: str = "",
+    fast: bool = True,
+    submit_companion: bool = True,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Submit a 3-ring `invest.workup` job to GeminiDock daemon (P1 standard lane)."""
+    sym = (symbol or "").strip()
+    if not sym:
+        raise GeminiDockError("缺少标的 symbol")
+    url = resolve_gemini_dock_url(settings, base_url)
+    label = f"{company_name or sym} {period or '最新'} 三件套".strip()[:80]
+    payload: dict[str, Any] = {
+        "symbol": sym,
+        "company_name": (company_name or "").strip(),
+        "period": (period or "").strip(),
+        "focus": (focus or "").strip(),
+        "fast": bool(fast),
+        "auto_archive": True,
+        "render_html": True,
+        "submit_companion": bool(submit_companion),
+    }
+    body = {
+        "task_type": "invest.workup",
+        "priority": 1,
+        "label": label,
+        "payload": payload,
+    }
+    timeout = httpx.Timeout(25.0, connect=8.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.post("/v1/jobs", json=body)
+    except httpx.ConnectError as exc:
+        raise GeminiDockError(f"无法连接本机 geminidockd 控制面（{url}）：{exc}") from exc
+    except httpx.TimeoutException as exc:
+        raise GeminiDockError(f"向 GeminiDock 提交三件套任务超时（{url}）") from exc
+
+    data = _safe_parse_json(resp)
+    if resp.status_code not in (200, 202) or not data or data.get("ok") is False:
+        raise GeminiDockError(_format_dock_error(resp.status_code, data, resp.text))
+    job = data.get("job") if isinstance(data.get("job"), dict) else {}
+    job_id = str(job.get("job_id") or data.get("job_id") or "").strip()
+    if not job_id:
+        raise GeminiDockError("GeminiDock 未返回 invest.workup job_id")
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "status": str(job.get("status") or "queued").strip().lower(),
+        "job": job,
+    }
+
+
+async def retry_gemini_dock_job(
+    settings: Settings,
+    job_id: str,
+    *,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    jid = (job_id or "").strip()
+    if not jid:
+        raise GeminiDockError("缺少 job_id")
+    url = resolve_gemini_dock_url(settings, base_url)
+    timeout = httpx.Timeout(15.0, connect=5.0)
+    try:
+        async with _build_dock_client(url, timeout, transport) as client:
+            resp = await client.post(f"/v1/jobs/{jid}/retry", json={})
+    except httpx.ConnectError as exc:
+        raise GeminiDockError(f"无法连接 geminidockd 控制面（{url}）") from exc
+    except httpx.TimeoutException as exc:
+        raise GeminiDockError(f"重试 geminidockd 任务超时（{jid}）") from exc
+
+    data = _safe_parse_json(resp)
+    if resp.status_code not in (200, 202) or not data or data.get("ok") is False:
+        raise GeminiDockError(_format_dock_error(resp.status_code, data, resp.text))
+    return data

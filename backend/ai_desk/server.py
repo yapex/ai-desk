@@ -81,7 +81,9 @@ from .inbox_store import (
 from .llm import LLMAPIError, close_pooled_clients, list_remote_models, stream_llm_reply, test_llm_profile
 from .ir_downloader import IrDownloadManager, IrDownloadValidationError
 from .ir_materials_qa import detect_ir_suggestion
+from .intent_router import classify_desk_intent
 from .pi_auth import PiAuthExpiredError, PiAuthManager
+from .research_orchestrator import ResearchOrchestrator
 from .qa_visuals import (
     VISUAL_ID_RE,
     capture_t3_visuals,
@@ -404,6 +406,23 @@ class FilingScanCancelRequest(BaseModel):
     filing_path: str
 
 
+class DeskIntentRequest(BaseModel):
+    text: str = ""
+    wiki_id: str = ""
+    extra_company: dict[str, Any] | None = None
+
+
+class StartResearchRunRequest(BaseModel):
+    symbol: str
+    company_name: str = ""
+    period: str = ""
+    user_prompt: str = ""
+    intent_kind: str = "broad"
+    steps: list[str] = Field(default_factory=list)
+    engine: str | None = None
+    allow_fallback: bool = False
+
+
 def _sse_event(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -421,6 +440,9 @@ def create_app(
     ir_download_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     pi_auth_check_runner: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
     pi_auth_login_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    research_prep_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    research_pi_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    research_l0_gate_fn: Callable[[Settings, str, Path], Awaitable[dict[str, Any]]] | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -441,6 +463,16 @@ def create_app(
         login_launcher_fn=pi_auth_login_launcher,
         check_runner_fn=pi_auth_check_runner,
     )
+    research_orch = ResearchOrchestrator(
+        cfg,
+        store,
+        gd_transport=eff_gd_transport,
+        gd_poll_interval_sec=min(gd_poll_interval_sec, 1.5),
+        prep_runner_fn=research_prep_runner,
+        pi_runner_fn=research_pi_runner,
+        l0_gate_fn=research_l0_gate_fn,
+        pi_auth_check_runner=pi_auth_check_runner,
+    )
     inflight_qa_counts: dict[str, int] = {}
     inflight_qa_tasks: set[asyncio.Task[None]] = set()
 
@@ -453,6 +485,7 @@ def create_app(
                 t.cancel()
             if inflight_qa_tasks:
                 await asyncio.gather(*inflight_qa_tasks, return_exceptions=True)
+            await research_orch.shutdown()
             await pi_auth.shutdown()
             await ir_downloader.shutdown()
             await annotator.shutdown()
@@ -466,6 +499,7 @@ def create_app(
     app.state.annotator = annotator
     app.state.ir_downloader = ir_downloader
     app.state.pi_auth = pi_auth
+    app.state.research_orch = research_orch
 
     app.add_middleware(
         CORSMiddleware,
@@ -616,6 +650,51 @@ def create_app(
         data = read_archive_reports(cfg, run_id)
         if data is None:
             raise HTTPException(status_code=404, detail=f"未找到归档投研包：{run_id}")
+        return data
+
+    # ---------- Intent Router & Research Runs (M2) ----------
+
+    @app.post("/api/desk/intent")
+    async def route_desk_intent(req: DeskIntentRequest) -> dict[str, Any]:
+        return classify_desk_intent(cfg, text=req.text, extra_company=req.extra_company)
+
+    @app.post("/api/research/runs")
+    async def start_research_run(req: StartResearchRunRequest) -> dict[str, Any]:
+        run = await research_orch.start_run(
+            symbol=req.symbol,
+            company_name=req.company_name,
+            period=req.period,
+            user_prompt=req.user_prompt,
+            intent_kind=req.intent_kind,
+            steps=req.steps,
+            engine_override=req.engine,
+            allow_fallback=req.allow_fallback,
+        )
+        return {"run": run}
+
+    @app.get("/api/research/runs")
+    async def list_research_runs() -> dict[str, Any]:
+        return {"runs": store.list_research_runs(limit=30)}
+
+    @app.get("/api/research/runs/{run_id}")
+    async def get_research_run(run_id: str) -> dict[str, Any]:
+        run = store.get_research_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
+        return {"run": run}
+
+    @app.post("/api/research/runs/{run_id}/cancel")
+    async def cancel_research_run(run_id: str) -> dict[str, Any]:
+        run = await research_orch.cancel_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
+        return {"run": run}
+
+    @app.get("/api/research/runs/{run_id}/reports")
+    async def get_research_run_reports(run_id: str) -> dict[str, Any]:
+        data = research_orch.read_run_reports(run_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
         return data
 
     @app.get("/api/config")

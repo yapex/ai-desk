@@ -197,6 +197,50 @@ CREATE TABLE IF NOT EXISTS filing_page_scans (
     scanned_at TEXT NOT NULL,
     PRIMARY KEY (wiki_id, entity_path, filing_path, page_number)
 );
+
+CREATE TABLE IF NOT EXISTS research_runs (
+    id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    canonical_code TEXT NOT NULL DEFAULT '',
+    company_name TEXT NOT NULL DEFAULT '',
+    period TEXT NOT NULL DEFAULT '',
+    user_prompt TEXT NOT NULL DEFAULT '',
+    intent_kind TEXT NOT NULL DEFAULT 'broad',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    engine TEXT NOT NULL DEFAULT 'pi',
+    status TEXT NOT NULL DEFAULT 'running',
+    current_step TEXT NOT NULL DEFAULT '',
+    gd_job_id TEXT NOT NULL DEFAULT '',
+    pi_session_id TEXT NOT NULL DEFAULT '',
+    work_dir TEXT NOT NULL DEFAULT '',
+    archive_dir TEXT NOT NULL DEFAULT '',
+    l0_summary_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_research_runs_updated
+ON research_runs(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS research_steps (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+    step_key TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    report_path TEXT NOT NULL DEFAULT '',
+    l0_passed INTEGER,
+    l0_report_json TEXT NOT NULL DEFAULT '{}',
+    log_tail TEXT NOT NULL DEFAULT '',
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE(run_id, step_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_research_steps_run
+ON research_steps(run_id);
 """
 
 
@@ -1550,3 +1594,259 @@ class DeskStore:
                     now,
                 ),
             )
+
+    # ---------- Research Runs & Steps (M2) ----------
+
+    @staticmethod
+    def _serialize_research_step(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        raw_l0 = row["l0_passed"]
+        l0_val: bool | None = None if raw_l0 is None else bool(int(raw_l0))
+        try:
+            l0_report = json.loads(row["l0_report_json"] or "{}")
+            if not isinstance(l0_report, dict):
+                l0_report = {}
+        except (TypeError, json.JSONDecodeError):
+            l0_report = {}
+        return {
+            "id": row["id"],
+            "run_id": row["run_id"],
+            "step_key": row["step_key"],
+            "label": row["label"] or row["step_key"],
+            "status": row["status"] or "pending",
+            "report_path": row["report_path"] or "",
+            "l0_passed": l0_val,
+            "l0_report": l0_report,
+            "log_tail": row["log_tail"] or "",
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+        }
+
+    @staticmethod
+    def _serialize_research_run(
+        row: sqlite3.Row | dict[str, Any],
+        step_records: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            steps = json.loads(row["steps_json"] or "[]")
+            if not isinstance(steps, list):
+                steps = []
+        except (TypeError, json.JSONDecodeError):
+            steps = []
+        try:
+            l0_summary = json.loads(row["l0_summary_json"] or "{}")
+            if not isinstance(l0_summary, dict):
+                l0_summary = {}
+        except (TypeError, json.JSONDecodeError):
+            l0_summary = {}
+        out = {
+            "id": row["id"],
+            "symbol": row["symbol"],
+            "canonical_code": row["canonical_code"] or "",
+            "company_name": row["company_name"] or row["symbol"],
+            "period": row["period"] or "",
+            "user_prompt": row["user_prompt"] or "",
+            "intent_kind": row["intent_kind"] or "broad",
+            "steps": [str(s) for s in steps],
+            "engine": row["engine"] or "pi",
+            "status": row["status"] or "running",
+            "current_step": row["current_step"] or "",
+            "gd_job_id": row["gd_job_id"] or "",
+            "pi_session_id": row["pi_session_id"] or "",
+            "work_dir": row["work_dir"] or "",
+            "archive_dir": row["archive_dir"] or "",
+            "l0_summary": l0_summary,
+            "l0_passed": l0_summary.get("all_passed"),
+            "error": row["error"] or "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "finished_at": row["finished_at"],
+        }
+        if step_records is not None:
+            out["step_records"] = step_records
+        return out
+
+    def create_research_run(
+        self,
+        *,
+        run_id: str | None = None,
+        symbol: str,
+        canonical_code: str = "",
+        company_name: str = "",
+        period: str = "",
+        user_prompt: str = "",
+        intent_kind: str = "broad",
+        steps: list[str] | None = None,
+        engine: str = "pi",
+        status: str = "running",
+        work_dir: str = "",
+        pi_session_id: str = "",
+    ) -> dict[str, Any]:
+        rid = run_id or f"run-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        clean_steps = [str(s).strip() for s in (steps or []) if str(s).strip()]
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO research_runs (
+                    id, symbol, canonical_code, company_name, period, user_prompt,
+                    intent_kind, steps_json, engine, status, current_step,
+                    gd_job_id, pi_session_id, work_dir, archive_dir, l0_summary_json,
+                    error, created_at, updated_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '', '{}', '', ?, ?, NULL)
+                """,
+                (
+                    rid,
+                    symbol.strip(),
+                    (canonical_code or "").strip(),
+                    (company_name or symbol).strip(),
+                    (period or "").strip(),
+                    (user_prompt or "").strip(),
+                    (intent_kind or "broad").strip(),
+                    json.dumps(clean_steps, ensure_ascii=False),
+                    (engine or "pi").strip(),
+                    (status or "running").strip(),
+                    (pi_session_id or "").strip(),
+                    (work_dir or "").strip(),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM research_runs WHERE id = ?", (rid,)).fetchone()
+        return self._serialize_research_run(row, [])
+
+    def update_research_run(self, run_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed_map = {
+            "status": "status",
+            "current_step": "current_step",
+            "engine": "engine",
+            "gd_job_id": "gd_job_id",
+            "pi_session_id": "pi_session_id",
+            "work_dir": "work_dir",
+            "archive_dir": "archive_dir",
+            "error": "error",
+            "finished_at": "finished_at",
+            "period": "period",
+            "company_name": "company_name",
+        }
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        for key, col in allowed_map.items():
+            if key in fields:
+                sets.append(f"{col} = ?")
+                val = fields[key]
+                params.append(None if val is None and key == "finished_at" else str(val or ""))
+        if "l0_summary" in fields:
+            sets.append("l0_summary_json = ?")
+            params.append(json.dumps(fields["l0_summary"] or {}, ensure_ascii=False))
+        if "steps" in fields and isinstance(fields["steps"], list):
+            sets.append("steps_json = ?")
+            params.append(json.dumps([str(s) for s in fields["steps"]], ensure_ascii=False))
+        params.append(run_id)
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f"UPDATE research_runs SET {', '.join(sets)} WHERE id = ?", params)
+            if cur.rowcount == 0:
+                return None
+        return self.get_research_run(run_id)
+
+    def get_research_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM research_runs WHERE id = ?", (run_id,)).fetchone()
+            if not row:
+                return None
+            srows = conn.execute(
+                "SELECT * FROM research_steps WHERE run_id = ? ORDER BY rowid ASC",
+                (run_id,),
+            ).fetchall()
+        steps = [self._serialize_research_step(sr) for sr in srows]
+        return self._serialize_research_run(row, steps)
+
+    def list_research_runs(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM research_runs ORDER BY updated_at DESC LIMIT ?",
+                (max(1, min(int(limit), 100)),),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                srows = conn.execute(
+                    "SELECT * FROM research_steps WHERE run_id = ? ORDER BY rowid ASC",
+                    (r["id"],),
+                ).fetchall()
+                out.append(self._serialize_research_run(r, [self._serialize_research_step(sr) for sr in srows]))
+        return out
+
+    def upsert_research_step(
+        self,
+        *,
+        run_id: str,
+        step_key: str,
+        label: str = "",
+        status: str = "pending",
+        report_path: str | None = None,
+        l0_passed: bool | None = None,
+        l0_report: dict[str, Any] | None = None,
+        log_tail: str | None = None,
+        started_at: str | None = None,
+        finished_at: str | None = None,
+    ) -> dict[str, Any]:
+        sid = f"{run_id}:{step_key}"
+        with self._lock, self._conn() as conn:
+            existing = conn.execute(
+                "SELECT * FROM research_steps WHERE run_id = ? AND step_key = ?",
+                (run_id, step_key),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO research_steps (
+                        id, run_id, step_key, label, status, report_path,
+                        l0_passed, l0_report_json, log_tail, started_at, finished_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        run_id,
+                        step_key,
+                        label or step_key,
+                        status,
+                        report_path or "",
+                        None if l0_passed is None else (1 if l0_passed else 0),
+                        json.dumps(l0_report or {}, ensure_ascii=False),
+                        (log_tail or "")[-1500:],
+                        started_at,
+                        finished_at,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE research_steps SET
+                        label = ?,
+                        status = ?,
+                        report_path = ?,
+                        l0_passed = ?,
+                        l0_report_json = ?,
+                        log_tail = ?,
+                        started_at = ?,
+                        finished_at = ?
+                    WHERE run_id = ? AND step_key = ?
+                    """,
+                    (
+                        label or existing["label"] or step_key,
+                        status,
+                        existing["report_path"] if report_path is None else report_path,
+                        existing["l0_passed"] if l0_passed is None else (1 if l0_passed else 0),
+                        existing["l0_report_json"] if l0_report is None else json.dumps(l0_report, ensure_ascii=False),
+                        existing["log_tail"] if log_tail is None else log_tail[-1500:],
+                        existing["started_at"] if started_at is None else started_at,
+                        existing["finished_at"] if finished_at is None else finished_at,
+                        run_id,
+                        step_key,
+                    ),
+                )
+            conn.execute("UPDATE research_runs SET updated_at = ? WHERE id = ?", (utc_now_iso(), run_id))
+            row = conn.execute(
+                "SELECT * FROM research_steps WHERE run_id = ? AND step_key = ?",
+                (run_id, step_key),
+            ).fetchone()
+        return self._serialize_research_step(row)
