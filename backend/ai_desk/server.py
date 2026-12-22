@@ -95,6 +95,7 @@ from .rag_context import (
     WIKI_PRESETS,
     build_filing_qa_context,
     build_inbox_qa_context,
+    build_research_qa_context,
     build_wiki_qa_context,
     collect_wiki_citations,
     detect_overview_gap,
@@ -443,6 +444,7 @@ def create_app(
     research_prep_runner: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     research_pi_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     research_l0_gate_fn: Callable[[Settings, str, Path], Awaitable[dict[str, Any]]] | None = None,
+    qa_deep_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -475,6 +477,7 @@ def create_app(
     )
     inflight_qa_counts: dict[str, int] = {}
     inflight_qa_tasks: set[asyncio.Task[None]] = set()
+    inflight_qa_controls: dict[str, dict[str, Any]] = {}
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -1115,6 +1118,24 @@ def create_app(
         )
         return updated or msg
 
+    @app.post("/api/qa/messages/{message_id}/answer-now")
+    async def answer_now_qa_message(message_id: str) -> dict[str, Any]:
+        ctrl = inflight_qa_controls.get(message_id)
+        if ctrl is None:
+            msg = store.get_qa_message(message_id)
+            if not msg:
+                raise HTTPException(status_code=404, detail="未找到对应的问答消息")
+            return {"ok": True, "message_id": message_id, "switching": False}
+        ev: asyncio.Event = ctrl["answer_now_event"]
+        ev.set()
+        proc = ctrl.get("proc")
+        if proc is not None and getattr(proc, "returncode", None) is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        return {"ok": True, "message_id": message_id, "switching": True}
+
     @app.get("/api/qa/threads/{thread_id}")
     async def get_qa_thread(thread_id: str) -> dict[str, Any]:
         thread = store.get_qa_thread(thread_id)
@@ -1202,7 +1223,7 @@ def create_app(
     @app.post("/api/qa/ask")
     async def ask_qa(req: AskQARequest) -> StreamingResponse:
         scope_type = (req.scope_type or "wiki").strip().lower()
-        if scope_type not in ("wiki", "inbox", "filing"):
+        if scope_type not in ("wiki", "inbox", "filing", "research"):
             raise ValueError(f"不支持的问答范围：{req.scope_type}")
 
         eff_mode = (req.mode or "qa").strip().lower()
@@ -1285,6 +1306,39 @@ def create_app(
                 mode=eff_mode,
             )
             default_title = f"{filing_fs.stem[:20]} p.{pg_num or 1} · {question_text[:24]}"
+        elif scope_type == "research":
+            bundle = research_orch.read_run_reports(req.scope_id) or read_archive_reports(cfg, req.scope_id)
+            if bundle is None:
+                raise WikiPageNotFoundError(f"未找到投研报告包：{req.scope_id}")
+            yapex_prof = store.get_wiki("yapex_ob")
+            yapex_snap = None
+            if yapex_prof and yapex_prof.get("exists"):
+                try:
+                    yapex_snap = index_mgr.get_snapshot(yapex_prof)
+                except Exception:
+                    yapex_snap = None
+            buffett_prof = store.get_wiki("warren_buffett_wiki")
+            buffett_snap = None
+            if buffett_prof and buffett_prof.get("exists"):
+                try:
+                    buffett_snap = index_mgr.get_snapshot(buffett_prof)
+                except Exception:
+                    buffett_snap = None
+            system_instruction, context_prompt, citations = await build_research_qa_context(
+                cfg,
+                run_id=req.scope_id,
+                company_name=str(bundle.get("company_name") or req.scope_id),
+                symbol=str(bundle.get("symbol") or ""),
+                period=str(bundle.get("period") or ""),
+                reports=bundle.get("reports") or [],
+                question=question_text,
+                quote=req.quote,
+                yapex_wiki=yapex_prof,
+                yapex_snap=yapex_snap,
+                buffett_wiki=buffett_prof,
+                buffett_snap=buffett_snap,
+            )
+            default_title = f"{bundle.get('company_name') or req.scope_id} · {question_text[:28]}"
         else:
             doc = inbox.get_doc(req.scope_id, touch=False)
             ctx_text = inbox.read_context_text(req.scope_id)
@@ -1373,7 +1427,40 @@ def create_app(
         event_q: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
         tid_str = thread["id"]
         msg_id_str = pending_msg["id"]
+        answer_now_event = asyncio.Event()
+        qa_ctrl: dict[str, Any] = {"answer_now_event": answer_now_event, "proc": None}
+        inflight_qa_controls[msg_id_str] = qa_ctrl
         inflight_qa_counts[tid_str] = inflight_qa_counts.get(tid_str, 0) + 1
+
+        async def _stream_fast_override() -> str:
+            fast_profile = store.resolve_llm_profile("overview")
+            if fast_profile["protocol"] in ("t3", "gemini_dock"):
+                fast_profile = profile
+            await event_q.put(
+                (
+                    "status",
+                    {
+                        "thread_id": tid_str,
+                        "message_id": msg_id_str,
+                        "stage": "switching_fast",
+                        "status": "running",
+                        "can_answer_now": False,
+                        "detail": "已中止深度核验，正在切入立刻回答…",
+                    },
+                )
+            )
+            fast_parts: list[str] = []
+            fast_sys = system_instruction + "\n\n【立刻回答模式】请跳过耗时的脚本重算与外网查证，基于当前已掌握的上下文立刻给出结论前置、简洁准确的快速回答。"
+            fast_history = [*history_turns, {"role": "user", "content": context_prompt}]
+            async for delta in stream_llm_reply(
+                profile=fast_profile,
+                system_instruction=fast_sys,
+                history=fast_history,
+                transport=llm_transport,
+            ):
+                fast_parts.append(delta)
+                await event_q.put(("delta", {"text": delta}))
+            return "".join(fast_parts).strip()
 
         async def _run_qa_turn() -> None:
             full_parts: list[str] = []
@@ -1382,8 +1469,56 @@ def create_app(
             t3_captured_visuals: list[dict[str, Any]] = []
             gd_conv_id = str(thread.get("gd_conv_id") or "").strip()
             t0_mono = asyncio.get_running_loop().time()
+            answered_fast_override = False
+            tool_traces: list[str] = []
             try:
-                if protocol == "t3":
+                if qa_deep_runner is not None and eff_mode != "overview":
+                    await event_q.put(
+                        (
+                            "status",
+                            {
+                                "thread_id": tid_str,
+                                "message_id": msg_id_str,
+                                "stage": "thinking",
+                                "status": "running",
+                                "can_answer_now": True,
+                            },
+                        )
+                    )
+
+                    async def _on_trace(line: str) -> None:
+                        tool_traces.append(line)
+                        await event_q.put(
+                            (
+                                "status",
+                                {
+                                    "thread_id": tid_str,
+                                    "message_id": msg_id_str,
+                                    "stage": "tool_running",
+                                    "status": "running",
+                                    "can_answer_now": True,
+                                    "tool_trace": list(tool_traces[-6:]),
+                                },
+                            )
+                        )
+
+                    deep_res = await qa_deep_runner(
+                        system_instruction=system_instruction,
+                        prompt=context_prompt,
+                        answer_now_event=answer_now_event,
+                        on_tool_trace=_on_trace,
+                    )
+                    if answer_now_event.is_set() or deep_res.get("cancelled"):
+                        answered_fast_override = True
+                        fast_txt = await _stream_fast_override()
+                        if fast_txt:
+                            full_parts.append(fast_txt)
+                    else:
+                        rep = str(deep_res.get("reply") or "").strip()
+                        if rep:
+                            full_parts.append(rep)
+                            await event_q.put(("delta", {"text": rep}))
+                elif protocol == "t3":
                     t3_turn_started_ts = time.time()
                     t3_before_names = list_t3_html_attachment_names(cfg, t3_tid) if t3_tid else set()
                     t3_opts = filter_supported_options(
@@ -1560,8 +1695,15 @@ def create_app(
                         enable_web_search=(eff_mode == "research" and protocol == "gemini"),
                         transport=llm_transport,
                     ):
+                        if answer_now_event.is_set():
+                            answered_fast_override = True
+                            break
                         full_parts.append(delta)
                         await event_q.put(("delta", {"text": delta}))
+                    if answered_fast_override and not "".join(full_parts).strip():
+                        fast_txt = await _stream_fast_override()
+                        if fast_txt:
+                            full_parts.append(fast_txt)
 
                 final_reply = "".join(full_parts).strip()
                 if not final_reply:
@@ -1570,7 +1712,10 @@ def create_app(
                 done_meta: dict[str, Any] = {
                     "stage": "done",
                     "finished_at": utc_now_iso(),
+                    "answered_fast_override": answered_fast_override,
                 }
+                if tool_traces:
+                    done_meta["tool_trace"] = tool_traces[-10:]
                 if eff_mode == "overview":
                     done_meta["has_gap"] = detect_overview_gap(final_reply, citations)
                 if t3_captured_visuals:
@@ -1617,6 +1762,7 @@ def create_app(
                 )
                 await event_q.put(("error", {"detail": err_msg, "thread_id": tid_str}))
             finally:
+                inflight_qa_controls.pop(msg_id_str, None)
                 rem = inflight_qa_counts.get(tid_str, 1) - 1
                 if rem <= 0:
                     inflight_qa_counts.pop(tid_str, None)

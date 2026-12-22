@@ -357,3 +357,103 @@ def build_filing_qa_context(
         parts.append(f"【用户划选财报原文】\n{quoted}")
     parts.append(f"【用户问题】\n{question.strip()}")
     return system_instruction, "\n\n".join(parts), citations
+
+
+async def build_research_qa_context(
+    settings: Settings,
+    *,
+    run_id: str,
+    company_name: str,
+    symbol: str,
+    period: str,
+    reports: list[dict[str, Any]],
+    question: str,
+    quote: str = "",
+    yapex_wiki: dict[str, Any] | None = None,
+    yapex_snap: WikiSnapshot | None = None,
+    buffett_wiki: dict[str, Any] | None = None,
+    buffett_snap: WikiSnapshot | None = None,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Assemble four-source context: (1) research reports, (2) IR/invest-db, (3) yapex_ob, (4) Buffett Wiki."""
+    citations: list[dict[str, Any]] = []
+    parts: list[str] = []
+
+    # 1) Current research reports (3R / Risk / Teardown)
+    rep_blocks: list[str] = []
+    for rep in reports[:4]:
+        content = str(rep.get("content") or "").strip()
+        if not content:
+            continue
+        label = str(rep.get("label") or rep.get("key") or "报告")
+        fname = str(rep.get("filename") or label)
+        budget = 4500 if rep.get("key") in ("teardown", "3r") else 2800
+        rep_blocks.append(f"### 【本次投研报告 · {label}】({fname})\n{_truncate(content, budget)}")
+        citations.append(
+            {
+                "rel_path": fname,
+                "title": f"{company_name} {label}",
+                "page_type": "research",
+                "heading": period,
+                "snippet": _truncate(content, 200),
+                "kind": "filing",
+                "tier": "REPORT",
+            }
+        )
+    if rep_blocks:
+        parts.append("\n\n".join(rep_blocks))
+
+    # 2) Firsthand IR materials & invest-db
+    if symbol:
+        try:
+            fh = await collect_firsthand_context(settings, symbol, f"{company_name} {question}", limit=3)
+            if fh.get("structured_text"):
+                parts.append(f"【一手结构化数据（invest-db）】\n{_truncate(str(fh['structured_text']), 2600)}")
+            for s in fh.get("snippets") or []:
+                parts.append(
+                    f"【一手原件 {s.get('tier', 'L1')}】{s.get('rel_path')}:{s.get('line_start')}\n"
+                    f"{_truncate(str(s.get('snippet') or ''), 700)}"
+                )
+            citations.extend(fh.get("citations") or [])
+        except Exception:
+            pass
+
+    # 3) yapex_ob historical notes
+    if yapex_wiki and yapex_snap:
+        try:
+            full_c, short_c = await collect_wiki_citations(
+                settings, yapex_wiki, yapex_snap, query=f"{company_name} {question}", limit=3, snippet_limit=700
+            )
+            if full_c:
+                y_blocks = [f"- [[{c['rel_path']}]]（{c['title']}）：{c['snippet']}" for c in full_c]
+                parts.append("【yapex_ob 历史沉淀】\n" + "\n".join(y_blocks))
+                citations.extend(short_c)
+        except Exception:
+            pass
+
+    # 4) Warren Buffett Wiki mental models
+    if buffett_wiki and buffett_snap:
+        try:
+            full_b, short_b = await collect_wiki_citations(
+                settings, buffett_wiki, buffett_snap, query=question, limit=2, snippet_limit=700
+            )
+            if full_b:
+                b_blocks = [f"- [[warren_buffett_wiki:{c['rel_path']}]]（{c['title']}）：{c['snippet']}" for c in full_b]
+                parts.append("【巴菲特 Wiki 思想参照】\n" + "\n".join(b_blocks))
+                citations.extend(short_b)
+        except Exception:
+            pass
+
+    if quote.strip():
+        quoted = "\n".join(f"> {ln}" for ln in quote.strip().splitlines())
+        parts.append(f"【用户划选原文】\n{quoted}")
+    parts.append(f"【用户问题】\n{question.strip()}")
+
+    system_instruction = (
+        f"你是 AI Desk 专属投研深度伴读助手，正在围绕「{company_name}」（`{symbol}` {period}，`run_id={run_id}`）回答问题。\n"
+        "你同时掌握四源上下文：【本次投研报告】、【一手原件与 invest-db】、【yapex_ob 历史沉淀】与【巴菲特 Wiki】。\n"
+        "回答原则：\n"
+        "1. 中文回答，结论前置，严谨克制；严禁编造给定材料之外的数字或引文。\n"
+        "2. 引用库内笔记时使用 [[页面名称]] 标注，明确区分「报告结论 / 原件事实 / 巴菲特原则对照」。\n"
+        "3. 严禁给出买卖结论，只给判据、区间与可观察证伪条件。"
+    )
+    return system_instruction, "\n\n".join(parts), citations

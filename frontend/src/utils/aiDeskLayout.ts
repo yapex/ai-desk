@@ -27,7 +27,7 @@ export interface AiDeskContextInput {
 
 export interface AiDeskContext {
   available: boolean
-  scopeType: 'wiki' | 'inbox' | 'filing'
+  scopeType: 'wiki' | 'inbox' | 'filing' | 'research'
   scopeId: string
   scopeLabel: string
   currentPagePath: string
@@ -155,21 +155,24 @@ export function resolveAiDeskContext(input: AiDeskContextInput): AiDeskContext {
       currentPageTitle: '',
     }
   }
+  if (input.activeTab === 'research' && input.activeResearchRun) {
+    const label = `${input.activeResearchRun.company_name} ${input.activeResearchRun.period || ''}`.trim()
+    return {
+      available: true,
+      scopeType: 'research',
+      scopeId: input.activeResearchRun.run_id,
+      scopeLabel: label || '投研报告',
+      currentPagePath: '',
+      currentPageTitle: label || '投研报告',
+    }
+  }
   return {
     available: Boolean(input.activeWikiId),
     scopeType: 'wiki',
     scopeId: input.activeWikiId,
-    scopeLabel:
-      input.activeTab === 'research' && input.activeResearchRun
-        ? `${input.activeResearchRun.company_name} ${input.activeResearchRun.period || ''}`.trim()
-        : input.activeWikiName || '知识库',
+    scopeLabel: input.activeWikiName || '知识库',
     currentPagePath: input.activeTab === 'wiki' ? input.currentPath : '',
-    currentPageTitle:
-      input.activeTab === 'research' && input.activeResearchRun
-        ? `${input.activeResearchRun.company_name} ${input.activeResearchRun.period || ''}`.trim()
-        : input.activeTab === 'wiki'
-          ? input.pageTitle || ''
-          : '',
+    currentPageTitle: input.activeTab === 'wiki' ? input.pageTitle || '' : '',
   }
 }
 
@@ -208,7 +211,7 @@ export function resolveUnifiedModalLayout(input: UnifiedModalLayoutInput): Unifi
 
 export function resolveMobileFabState(input: {
   coarseSelection: string
-  scopeType: 'wiki' | 'inbox' | 'filing'
+  scopeType: 'wiki' | 'inbox' | 'filing' | 'research'
   filingPageNumber?: number
   bgSummary: ActiveBackgroundSummary
   runningCount: number
@@ -285,7 +288,7 @@ export function resolveMobileFabState(input: {
 
 export function formatCoarseSelectionFabLabel(
   coarseSelection: string,
-  scopeType: 'wiki' | 'inbox' | 'filing',
+  scopeType: 'wiki' | 'inbox' | 'filing' | 'research',
   filingPageNumber = 0
 ): string {
   if (!coarseSelection) return '问库 / 检索'

@@ -78,7 +78,7 @@ interface UnifiedDeskModalProps {
   hasReturnAnchor?: boolean
   onReturnToQaAnchor?: () => void
   config: AppConfig | null
-  scopeType: 'wiki' | 'inbox' | 'filing'
+  scopeType: 'wiki' | 'inbox' | 'filing' | 'research'
   scopeId: string
   wikiId: string
   wikiName: string
@@ -726,6 +726,8 @@ export function UnifiedDeskModal({
                       gd_job_id: st.gd_job_id || cur.meta.gd_job_id,
                       model: st.model || cur.meta.model,
                       elapsed_sec: st.elapsed_sec,
+                      can_answer_now: st.can_answer_now ?? cur.meta.can_answer_now,
+                      tool_trace: st.tool_trace ?? cur.meta.tool_trace,
                     },
                   },
                 }
@@ -1026,6 +1028,18 @@ export function UnifiedDeskModal({
     })
   }
 
+  const handleAnswerNow = async (msgId: string) => {
+    setCancellingIds((prev) => ({ ...prev, [`fast:${msgId}`]: true }))
+    try {
+      await api.answerNowQAMessage(msgId)
+      onNotifyToast('已切入「立刻回答」模式')
+    } catch (err) {
+      onNotifyToast(err instanceof Error ? err.message : '切换立刻回答失败')
+    } finally {
+      setCancellingIds((prev) => ({ ...prev, [`fast:${msgId}`]: false }))
+    }
+  }
+
   const handleCancelMessage = async (msgId: string, tid: string) => {
     setCancellingIds((prev) => ({ ...prev, [msgId]: true }))
     try {
@@ -1273,6 +1287,18 @@ export function UnifiedDeskModal({
           <span className="font-mono text-[11px] opacity-65 tabular-nums">{elapsed}s</span>
         </div>
         <div className="text-[11px] opacity-75">{info.detail}</div>
+        {Array.isArray(meta?.tool_trace) && meta.tool_trace.length > 0 && (
+          <div
+            className="rounded-lg border px-2.5 py-1.5 font-mono text-[10px] opacity-75 space-y-0.5 max-h-20 overflow-y-auto"
+            style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+          >
+            {meta.tool_trace.map((line, i) => (
+              <div key={`${i}-${line.slice(0, 12)}`} className="truncate">
+                ▸ {line}
+              </div>
+            ))}
+          </div>
+        )}
         {info.slowHint && (
           <div className="flex items-start gap-1.5 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -1280,6 +1306,17 @@ export function UnifiedDeskModal({
           </div>
         )}
         <div className="flex flex-wrap items-center gap-2 pt-1">
+          {msgId && (meta?.can_answer_now || elapsed >= 2) && (
+            <button
+              type="button"
+              disabled={Boolean(cancellingIds[`fast:${msgId}`])}
+              onClick={() => void handleAnswerNow(msgId)}
+              className="inline-flex items-center gap-1 rounded-full border border-amber-400 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+            >
+              <Zap className="h-3 w-3" />
+              {cancellingIds[`fast:${msgId}`] ? '切换中…' : '立刻回答'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onChangeModalMode('minimized')}
@@ -1332,11 +1369,11 @@ export function UnifiedDeskModal({
           className={`fixed inset-0 z-50 flex justify-center bg-black/40 backdrop-blur-[2px] ${
             isMobileSheet
               ? isMax
-                ? 'items-stretch p-0'
+                ? 'items-end p-0 pt-7'
                 : 'items-end p-0'
               : isMax
-                ? 'items-stretch p-2 sm:p-3'
-                : 'items-start p-3 pt-[6vh] sm:p-4 sm:pt-[7vh]'
+                ? 'items-end p-0 pt-8 sm:px-3'
+                : 'items-start p-3 pt-[5vh] sm:p-4 sm:pt-[6vh]'
           }`}
           onPointerDown={(e) => {
             backdropPointerDownRef.current = e.target === e.currentTarget
@@ -1353,11 +1390,11 @@ export function UnifiedDeskModal({
             className={`flex w-full flex-col overflow-hidden transition-all ${
               isMobileSheet
                 ? isMax
-                  ? 'rounded-none border-0 shadow-none h-[100dvh]'
-                  : 'wd-sheet-slide-up rounded-t-3xl border-t shadow-2xl h-[78dvh] max-h-[90dvh]'
+                  ? 'wd-sheet-slide-up rounded-t-3xl border-t shadow-2xl h-full'
+                  : 'wd-sheet-slide-up rounded-t-3xl border-t shadow-2xl h-[86dvh] max-h-[92dvh]'
                 : isMax
-                  ? 'h-full max-w-none rounded-2xl border shadow-2xl'
-                  : 'max-h-[84vh] max-w-3xl rounded-2xl border shadow-2xl'
+                  ? 'h-full max-w-5xl rounded-t-2xl border-x border-t shadow-2xl'
+                  : 'max-h-[86vh] max-w-3xl rounded-2xl border shadow-2xl'
             }`}
             style={{
               backgroundColor: 'var(--wd-surface)',
@@ -1365,25 +1402,24 @@ export function UnifiedDeskModal({
               color: 'var(--wd-ink)',
               ...(isMobileSheet && isMax
                 ? {
-                    height: visualViewportHeight ? `${visualViewportHeight}px` : '100dvh',
-                    paddingTop: 'env(safe-area-inset-top, 0px)',
+                    height: visualViewportHeight ? `${Math.max(320, visualViewportHeight - 28)}px` : 'calc(100dvh - 28px)',
                   }
                 : isMobileSheet && !isMax && visualViewportHeight
                   ? {
-                      maxHeight: `${Math.max(320, Math.round(visualViewportHeight - 16))}px`,
-                      height: `${Math.min(Math.round(visualViewportHeight * 0.88), Math.round(visualViewportHeight - 16))}px`,
+                      maxHeight: `${Math.max(320, Math.round(visualViewportHeight - 24))}px`,
+                      height: `${Math.min(Math.round(visualViewportHeight * 0.9), Math.round(visualViewportHeight - 24))}px`,
                     }
                   : {}),
             }}
           >
-            {/* Mobile Sheet Drag / Expand Handle */}
-            {isMobileSheet && (
+            {/* Sheet Drag / Expand Handle (keeps modal feel with top sliver peek) */}
+            {(isMobileSheet || isMax) && (
               <button
                 type="button"
                 onClick={() => onChangeModalMode(isMax ? 'compact' : 'maximized')}
-                onTouchStart={handleMobileHandleTouchStart}
-                onTouchEnd={handleMobileHandleTouchEnd}
-                aria-label={isMax ? '还原为底部半屏' : '展开为全屏'}
+                onTouchStart={isMobileSheet ? handleMobileHandleTouchStart : undefined}
+                onTouchEnd={isMobileSheet ? handleMobileHandleTouchEnd : undefined}
+                aria-label={isMax ? '收小弹窗' : '展开为近全屏弹窗'}
                 className="flex w-full shrink-0 items-center justify-center py-2 touch-none"
               >
                 <span className="h-1 w-10 rounded-full bg-current opacity-25" />
@@ -2807,6 +2843,20 @@ export function UnifiedDeskModal({
                       >
                         <Send className="h-3.5 w-3.5" />
                       </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 px-1 text-[10px] opacity-55">
+                      <span className="truncate">
+                        夜间定时任务将自动提炼有价值洞见（无需每次手动归档）
+                      </span>
+                      {activeThread && completedTurnCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenWritebackThread(activeThread)}
+                          className="shrink-0 hover:opacity-100 underline"
+                        >
+                          立即存一条
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}

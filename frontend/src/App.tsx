@@ -333,7 +333,7 @@ export default function App() {
   )
 
   const loadThreads = useCallback(
-    async (scopeType: 'wiki' | 'inbox' | 'filing', scopeId: string, pagePath?: string) => {
+    async (scopeType: 'wiki' | 'inbox' | 'filing' | 'research', scopeId: string, pagePath?: string) => {
       if (!scopeId) {
         setThreads([])
         return

@@ -80,6 +80,8 @@ export interface AskStreamHandlers {
     gd_job_id?: string
     model?: string
     detail?: string
+    can_answer_now?: boolean
+    tool_trace?: string[]
   }) => void
   onDelta?: (delta: string) => void
   onDone?: (done: {
@@ -174,7 +176,7 @@ export const api = {
       )}&mode=${encodeURIComponent(mode)}&limit=${limit}`
     ),
 
-  listQAThreads: (scopeType: 'wiki' | 'inbox' | 'filing', scopeId: string, pagePath?: string) => {
+  listQAThreads: (scopeType: 'wiki' | 'inbox' | 'filing' | 'research', scopeId: string, pagePath?: string) => {
     const params = new URLSearchParams({
       scope_type: scopeType,
       scope_id: scopeId,
@@ -200,7 +202,7 @@ export const api = {
 
   async askQAStream(
     payload: {
-      scope_type: 'wiki' | 'inbox' | 'filing'
+      scope_type: 'wiki' | 'inbox' | 'filing' | 'research'
       scope_id: string
       wiki_id?: string
       page_path?: string

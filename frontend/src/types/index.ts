@@ -336,6 +336,9 @@ export interface QAMessageMeta {
   active_slots?: number
   total_slots?: number
   elapsed_sec?: number
+  can_answer_now?: boolean
+  tool_trace?: string[]
+  answered_fast_override?: boolean
   error?: string
   [key: string]: unknown
 }
@@ -359,7 +362,7 @@ export interface ActiveQATask {
   message_id: string
   thread_id: string
   thread_title: string
-  scope_type: 'wiki' | 'inbox' | 'filing'
+  scope_type: 'wiki' | 'inbox' | 'filing' | 'research'
   scope_id: string
   page_path: string
   mode: QAMode
@@ -371,7 +374,7 @@ export interface ActiveQATask {
 
 export interface QAThread {
   id: string
-  scope_type: 'wiki' | 'inbox' | 'filing'
+  scope_type: 'wiki' | 'inbox' | 'filing' | 'research'
   scope_id: string
   page_path: string
   title: string
