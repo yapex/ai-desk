@@ -217,7 +217,7 @@ export function UnifiedDeskModal({
 
   const [includeCurrentPage, setIncludeCurrentPage] = useState(true)
   const [federatedOverrideByWiki, setFederatedOverrideByWiki] = useState<Record<string, boolean>>({})
-  const hasLinkedWikis = scopeType === 'wiki' && linkedWikis.length > 0
+  const hasLinkedWikis = Boolean(wikiId) && linkedWikis.length > 0
   const effectiveFederated = hasLinkedWikis && (federatedOverrideByWiki[wikiId] ?? true)
   const linkedWikiIdsKey = linkedWikis.map((w) => w.id).join(',')
   const [composerMode, setComposerMode] = useState<QAMode>('qa')
@@ -671,7 +671,7 @@ export function UnifiedDeskModal({
                 : undefined,
             entity_path: scopeType === 'filing' ? filingContext?.entityPath || undefined : undefined,
             ir_codes: effectiveIrCodes.length > 0 ? effectiveIrCodes : undefined,
-            federated: scopeType === 'wiki' ? effectiveFederated : undefined,
+            federated: effectiveFederated,
           },
           {
             onMeta: (meta) => {

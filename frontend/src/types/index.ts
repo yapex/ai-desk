@@ -190,6 +190,16 @@ export interface WikiRelatedRef {
   resolved_path: string | null
 }
 
+export interface WikiCrossLink {
+  wiki_id: string
+  wiki_name: string
+  rel_path: string
+  title: string
+  page_type: string
+  match_kind: 'explicit_backlink' | 'same_entity' | 'related_research'
+  snippet: string
+}
+
 export interface WikiPageData {
   wiki_id: string
   rel_path: string
@@ -207,6 +217,7 @@ export interface WikiPageData {
   raw_markdown: string
   outlinks: WikiOutlink[]
   backlinks: WikiBacklink[]
+  cross_wiki_links?: WikiCrossLink[]
   is_archived: boolean
   is_raw: boolean
 }

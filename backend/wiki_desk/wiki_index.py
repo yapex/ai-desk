@@ -1064,3 +1064,178 @@ class WikiIndexManager:
 
         snap.resolved_outlinks = resolved_outlinks
         snap.backlinks = backlinks
+
+
+_GENERIC_ENTITY_KEYS = frozenset(
+    {"index", "readme", "schema", "agents", "log", "maintenance", "sources", "overview"}
+)
+_PAREN_SUFFIX_RE = re.compile(r"\s*[（(][^（）()]{1,40}[）)]\s*$")
+
+
+def _normalize_match_key(raw: str) -> str:
+    return re.sub(r"\s+", " ", (raw or "").strip()).lower()
+
+
+def _extract_entity_match_keys(page: WikiPageRecord) -> set[str]:
+    if page.is_archived or page.is_raw:
+        return set()
+    stem_l = _normalize_match_key(page.stem)
+    if stem_l in _GENERIC_ENTITY_KEYS:
+        return set()
+    candidates: list[str] = [page.stem, page.title]
+    fm = page.frontmatter if isinstance(page.frontmatter, dict) else {}
+    for field_name in ("name", "english_name", "aliases"):
+        val = fm.get(field_name)
+        if isinstance(val, str) and val.strip():
+            if field_name == "aliases":
+                candidates.extend(x.strip() for x in re.split(r"[,，]", val) if x.strip())
+            else:
+                candidates.append(val.strip())
+        elif isinstance(val, list):
+            candidates.extend(str(x).strip() for x in val if str(x).strip())
+
+    keys: set[str] = set()
+    for raw in candidates:
+        norm = _normalize_match_key(raw)
+        if len(norm) >= 2 and norm not in _GENERIC_ENTITY_KEYS:
+            keys.add(norm)
+        stripped = _normalize_match_key(_PAREN_SUFFIX_RE.sub("", raw))
+        if len(stripped) >= 2 and stripped not in _GENERIC_ENTITY_KEYS:
+            keys.add(stripped)
+    return keys
+
+
+def _norm_rel_for_compare(rel: str) -> str:
+    cleaned = unquote((rel or "").strip()).replace("\\", "/")
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return re.sub(r"\.(md|markdown)$", "", cleaned, flags=re.I).lower()
+
+
+def _is_research_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lower()
+    return norm.startswith(("research/", "wiki/research/"))
+
+
+def _same_entity_priority(rel_path: str) -> int:
+    norm = rel_path.replace("\\", "/").lower()
+    if norm.startswith(("entities/", "wiki/companies/", "companies/")):
+        return 0
+    if norm.startswith(("concepts/", "wiki/concepts/", "people/", "wiki/people/")):
+        return 1
+    return 2
+
+
+def collect_cross_wiki_links(
+    current_wiki_id: str,
+    page: WikiPageRecord,
+    *,
+    linked_targets: list[tuple[dict[str, Any], WikiIndexSnapshot]],
+    all_other_targets: list[tuple[dict[str, Any], WikiIndexSnapshot]],
+    max_total: int = 12,
+) -> list[dict[str, Any]]:
+    """Collect explicit cross-wiki backlinks, exact same-entity matches, and related research."""
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    target_norm = _norm_rel_for_compare(page.rel_path)
+
+    def _add(item: dict[str, Any]) -> None:
+        if len(results) >= max_total:
+            return
+        k = (item["wiki_id"], item["rel_path"])
+        if k in seen:
+            return
+        seen.add(k)
+        results.append(item)
+
+    # 1. Explicit cross-wiki backlinks across all mounted other wikis
+    for other_prof, other_snap in all_other_targets:
+        other_wid = str(other_prof["id"])
+        other_wname = str(other_prof.get("name") or other_wid)
+        for src_rel, src_page in other_snap.pages.items():
+            if src_page.is_archived:
+                continue
+            for ref in src_page.outlinks:
+                raw_t = (ref.raw_target or "").strip()
+                if not raw_t.lower().startswith("wiki:"):
+                    continue
+                spec = raw_t[len("wiki:") :].strip()
+                ref_wid, sep, ref_rel = spec.partition("/")
+                if not sep or ref_wid.strip() != current_wiki_id:
+                    continue
+                if _norm_rel_for_compare(ref_rel) == target_norm:
+                    _add(
+                        {
+                            "wiki_id": other_wid,
+                            "wiki_name": other_wname,
+                            "rel_path": src_rel,
+                            "title": src_page.title,
+                            "page_type": src_page.page_type,
+                            "match_kind": "explicit_backlink",
+                            "snippet": (ref.snippet or src_page.plain_text)[:160],
+                        }
+                    )
+                    break
+
+    # 2. Exact same-entity matches strictly within linked reference wikis
+    keys = _extract_entity_match_keys(page)
+    matched_entities_by_wiki: list[tuple[dict[str, Any], WikiIndexSnapshot, list[str]]] = []
+    if keys:
+        for ref_prof, ref_snap in linked_targets:
+            ref_wid = str(ref_prof["id"])
+            ref_wname = str(ref_prof.get("name") or ref_wid)
+            matches: list[tuple[int, str, WikiPageRecord]] = []
+            for r_rel, r_page in ref_snap.pages.items():
+                if r_page.is_archived or r_page.is_raw:
+                    continue
+                if _extract_entity_match_keys(r_page) & keys:
+                    matches.append((_same_entity_priority(r_rel), r_rel, r_page))
+            matches.sort(key=lambda item: (item[0], item[1]))
+            matched_rels: list[str] = []
+            for _, r_rel, r_page in matches:
+                matched_rels.append(r_rel)
+                _add(
+                    {
+                        "wiki_id": ref_wid,
+                        "wiki_name": ref_wname,
+                        "rel_path": r_rel,
+                        "title": r_page.title,
+                        "page_type": r_page.page_type,
+                        "match_kind": "same_entity",
+                        "snippet": r_page.plain_text[:160],
+                    }
+                )
+            if matched_rels:
+                matched_entities_by_wiki.append((ref_prof, ref_snap, matched_rels))
+
+    # 3. Related research pages citing those matched entities inside linked reference wikis
+    for ref_prof, ref_snap, matched_rels in matched_entities_by_wiki:
+        ref_wid = str(ref_prof["id"])
+        ref_wname = str(ref_prof.get("name") or ref_wid)
+        added_for_ref = 0
+        for ent_rel in matched_rels:
+            for bl in ref_snap.backlinks.get(ent_rel, []):
+                if added_for_ref >= 3 or len(results) >= max_total:
+                    break
+                if bl.get("is_archived") or bl.get("is_raw"):
+                    continue
+                bl_rel = str(bl.get("source_path") or "")
+                if not bl_rel or not _is_research_path(bl_rel):
+                    continue
+                if (ref_wid, bl_rel) in seen:
+                    continue
+                bl_page = ref_snap.pages.get(bl_rel)
+                _add(
+                    {
+                        "wiki_id": ref_wid,
+                        "wiki_name": ref_wname,
+                        "rel_path": bl_rel,
+                        "title": str(bl.get("source_title") or (bl_page.title if bl_page else bl_rel)),
+                        "page_type": str(bl.get("source_type") or (bl_page.page_type if bl_page else "")),
+                        "match_kind": "related_research",
+                        "snippet": str(bl.get("snippet") or (bl_page.plain_text if bl_page else ""))[:160],
+                    }
+                )
+                added_for_ref += 1
+
+    return results

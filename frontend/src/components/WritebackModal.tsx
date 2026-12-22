@@ -148,6 +148,8 @@ export function WritebackModal({
   const [applying, setApplying] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const autoDraftKeyRef = useRef('')
+  const [remoteTrees, setRemoteTrees] = useState<Record<string, WikiTreeNode[]>>({})
+  const [loadingTargetTree, setLoadingTargetTree] = useState(false)
 
   const [runs, setRuns] = useState<WritebackRun[]>([])
   const [loadingRuns, setLoadingRuns] = useState(false)
@@ -156,7 +158,44 @@ export function WritebackModal({
   const [confirmRevertId, setConfirmRevertId] = useState<string | null>(null)
   const [reverting, setReverting] = useState(false)
 
-  const livePages = useMemo(() => flattenLivePages(tree), [tree])
+  const activeWikiObj = useMemo(
+    () => wikis.find((w) => w.id === activeWikiId),
+    [wikis, activeWikiId]
+  )
+  const linkedRefIds = useMemo(
+    () => new Set(activeWikiObj?.linked_wiki_ids || []),
+    [activeWikiObj]
+  )
+  const hasCrossWikiCitations = useMemo(
+    () => sourceCitations.some((c) => c.kind === 'cross_wiki'),
+    [sourceCitations]
+  )
+  const effectiveTargetTree =
+    targetWikiId === activeWikiId ? tree : remoteTrees[targetWikiId] || []
+  const livePages = useMemo(() => flattenLivePages(effectiveTargetTree), [effectiveTargetTree])
+
+  useEffect(() => {
+    if (!open || !targetWikiId || targetWikiId === activeWikiId) return
+    if (remoteTrees[targetWikiId]) return
+    let cancelled = false
+    setLoadingTargetTree(true)
+    void api
+      .getWikiTree(targetWikiId, false)
+      .then((res) => {
+        if (!cancelled) {
+          setRemoteTrees((prev) => ({ ...prev, [targetWikiId]: res.tree || [] }))
+        }
+      })
+      .catch(() => {
+        // leave empty if remote wiki fails to load
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingTargetTree(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, targetWikiId, activeWikiId, remoteTrees])
 
   const loadRuns = async (selectId?: string) => {
     setLoadingRuns(true)
@@ -520,10 +559,25 @@ export function WritebackModal({
             {/* Target Wiki + Intent */}
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-[11px] font-semibold opacity-65">目标知识库</label>
+                <label className="mb-1 flex items-center justify-between text-[11px] font-semibold opacity-65">
+                  <span>目标知识库</span>
+                  {loadingTargetTree && (
+                    <span className="inline-flex items-center gap-1 font-normal opacity-75">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      加载目录…
+                    </span>
+                  )}
+                </label>
                 <select
                   value={targetWikiId}
-                  onChange={(e) => setTargetWikiId(e.target.value)}
+                  onChange={(e) => {
+                    const nextWid = e.target.value
+                    setTargetWikiId(nextWid)
+                    setTargetPagePath('')
+                    setTargetName('')
+                    setPreviewPath('')
+                    setDraftWarnings([])
+                  }}
                   className="w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
                   style={{
                     backgroundColor: 'var(--wd-surface-soft)',
@@ -533,9 +587,19 @@ export function WritebackModal({
                   {wikis.map((w) => (
                     <option key={w.id} value={w.id}>
                       {w.name}
+                      {w.id === activeWikiId
+                        ? '（当前主库）'
+                        : linkedRefIds.has(w.id)
+                          ? '（联邦参考库）'
+                          : ''}
                     </option>
                   ))}
                 </select>
+                {hasCrossWikiCitations && (
+                  <div className="mt-1 text-[10px] text-amber-700 dark:text-amber-300 leading-snug">
+                    🔗 含跨库引用：落盘时指向目标库自身的链接会自动转为库内双链，他库保持 [[wiki:库id/...]] 规范。
+                  </div>
+                )}
               </div>
               <div>
                 <label className="mb-1 block text-[11px] font-semibold opacity-65">补充整理要求（可选）</label>

@@ -137,6 +137,92 @@ def detect_overview_gap(reply_text: str, citations: list[dict[str, Any]]) -> boo
     return len(citations) <= 2
 
 
+async def collect_federated_citations(
+    settings: Settings,
+    linked_wikis: list[tuple[dict[str, Any], WikiIndexSnapshot]],
+    *,
+    query: str,
+    max_total: int = 4,
+    snippet_limit: int = 900,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect cross-wiki reference citations round-robin across linked wikis."""
+    ref_targets = list(linked_wikis or ())
+    if not ref_targets or not (query or "").strip():
+        return [], []
+
+    async def _collect_ref(
+        ref_prof: dict[str, Any],
+        ref_snap: WikiIndexSnapshot,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        try:
+            full_cits, pub_cits = await collect_wiki_citations(
+                settings,
+                ref_prof,
+                ref_snap,
+                query=query,
+                exclude_paths=None,
+                limit=4,
+                snippet_limit=snippet_limit,
+            )
+            wid = str(ref_prof["id"])
+            wname = str(ref_prof.get("name") or wid)
+            for item in full_cits:
+                item["kind"] = "cross_wiki"
+                item["wiki_id"] = wid
+                item["wiki_name"] = wname
+            for item in pub_cits:
+                item["kind"] = "cross_wiki"
+                item["wiki_id"] = wid
+                item["wiki_name"] = wname
+            return full_cits, pub_cits
+        except Exception:
+            return [], []
+
+    ref_batches = await asyncio.gather(*(_collect_ref(rp, rs) for rp, rs in ref_targets))
+    ref_full_all: list[dict[str, Any]] = []
+    ref_pub_all: list[dict[str, Any]] = []
+    max_len = max((len(fb) for fb, _ in ref_batches), default=0)
+    for i in range(max_len):
+        for fb, pb in ref_batches:
+            if i < len(fb) and len(ref_full_all) < max_total:
+                ref_full_all.append(fb[i])
+                ref_pub_all.append(pb[i])
+    return ref_full_all, ref_pub_all
+
+
+def _append_federated_prompt_sections(
+    system_instruction: str,
+    ctx_sections: list[str],
+    ref_full_all: list[dict[str, Any]],
+) -> str:
+    if not ref_full_all:
+        return system_instruction
+    ref_rules_lines = [
+        "【跨库联邦参照规则】",
+        "1. 主库内容代表当前决策口径，请标为【主库既有判断】并用 [[相对路径或标题]] 标注（不加反引号）。",
+        "2. 下方参考库仅作历史案例/方法论参照，不得覆盖主库判断；引用时必须标为【参考库·库名】并使用以下跨库双链格式（不加反引号）：",
+    ]
+    seen_ref_ids: set[str] = set()
+    for rc in ref_full_all:
+        rw_id = rc["wiki_id"]
+        if rw_id not in seen_ref_ids:
+            seen_ref_ids.add(rw_id)
+            ref_rules_lines.append(
+                f"   - {rc['wiki_name']}：[[wiki:{rw_id}/相对路径|标题]]"
+            )
+    ref_blocks: list[str] = []
+    for idx, c in enumerate(ref_full_all, start=1):
+        head_str = f" · 章节：{c['heading']}" if c["heading"] else ""
+        ref_blocks.append(
+            f"[R{idx}] [[wiki:{c['wiki_id']}/{c['rel_path']}|{c['title']}]]"
+            f"（来源：{c['wiki_name']}{head_str}）\n{c['snippet']}"
+        )
+    ctx_sections.append(
+        "【挂载参考库对照片段（跨库参照，非主库判定）】\n" + "\n\n".join(ref_blocks)
+    )
+    return system_instruction + "\n\n" + "\n".join(ref_rules_lines)
+
+
 async def build_wiki_qa_context(
     settings: Settings,
     profile: dict[str, Any],
@@ -198,37 +284,8 @@ async def build_wiki_qa_context(
 
     exclude = {active_page.rel_path} if (active_page and include_current_page) else set()
     ref_targets = list(linked_wikis or ())
-
-    async def _collect_ref(
-        ref_prof: dict[str, Any],
-        ref_snap: WikiIndexSnapshot,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        try:
-            full_cits, pub_cits = await collect_wiki_citations(
-                settings,
-                ref_prof,
-                ref_snap,
-                query=combined_query,
-                exclude_paths=None,
-                limit=4,
-                snippet_limit=900,
-            )
-            wid = str(ref_prof["id"])
-            wname = str(ref_prof.get("name") or wid)
-            for item in full_cits:
-                item["kind"] = "cross_wiki"
-                item["wiki_id"] = wid
-                item["wiki_name"] = wname
-            for item in pub_cits:
-                item["kind"] = "cross_wiki"
-                item["wiki_id"] = wid
-                item["wiki_name"] = wname
-            return full_cits, pub_cits
-        except Exception:
-            return [], []
-
     if ref_targets and combined_query:
-        gathered = await asyncio.gather(
+        (citations, public_citations), (ref_full_all, ref_pub_all) = await asyncio.gather(
             collect_wiki_citations(
                 settings,
                 profile,
@@ -238,19 +295,14 @@ async def build_wiki_qa_context(
                 limit=6,
                 snippet_limit=MAX_SNIPPET_CHARS,
             ),
-            *(_collect_ref(rp, rs) for rp, rs in ref_targets),
+            collect_federated_citations(
+                settings,
+                ref_targets,
+                query=combined_query,
+                max_total=4,
+                snippet_limit=900,
+            ),
         )
-        citations, public_citations = gathered[0]
-        ref_full_all: list[dict[str, Any]] = []
-        ref_pub_all: list[dict[str, Any]] = []
-        ref_batches = gathered[1:]
-        # Round-robin across linked wikis up to a total cap of 4 reference snippets.
-        max_len = max((len(fb) for fb, _ in ref_batches), default=0)
-        for i in range(max_len):
-            for fb, pb in ref_batches:
-                if i < len(fb) and len(ref_full_all) < 4:
-                    ref_full_all.append(fb[i])
-                    ref_pub_all.append(pb[i])
         public_citations.extend(ref_pub_all)
     else:
         citations, public_citations = await collect_wiki_citations(
@@ -263,22 +315,6 @@ async def build_wiki_qa_context(
             snippet_limit=MAX_SNIPPET_CHARS,
         )
         ref_full_all = []
-
-    if ref_full_all:
-        ref_rules_lines = [
-            "【跨库联邦参照规则】",
-            "1. 主库内容代表当前决策口径，请标为【主库既有判断】并用 [[相对路径或标题]] 标注（不加反引号）。",
-            "2. 下方参考库仅作历史案例/方法论参照，不得覆盖主库判断；引用时必须标为【参考库·库名】并使用以下跨库双链格式（不加反引号）：",
-        ]
-        seen_ref_ids: set[str] = set()
-        for rc in ref_full_all:
-            rw_id = rc["wiki_id"]
-            if rw_id not in seen_ref_ids:
-                seen_ref_ids.add(rw_id)
-                ref_rules_lines.append(
-                    f"   - {rc['wiki_name']}：[[wiki:{rw_id}/相对路径|标题]]"
-                )
-        system_instruction += "\n\n" + "\n".join(ref_rules_lines)
 
     ctx_sections: list[str] = []
     if active_page and include_current_page:
@@ -300,17 +336,11 @@ async def build_wiki_qa_context(
             )
         ctx_sections.append("【全库检索关联片段（Top-6）】\n" + "\n\n".join(cit_blocks))
 
-    if ref_full_all:
-        ref_blocks: list[str] = []
-        for idx, c in enumerate(ref_full_all, start=1):
-            head_str = f" · 章节：{c['heading']}" if c["heading"] else ""
-            ref_blocks.append(
-                f"[R{idx}] [[wiki:{c['wiki_id']}/{c['rel_path']}|{c['title']}]]"
-                f"（来源：{c['wiki_name']}{head_str}）\n{c['snippet']}"
-            )
-        ctx_sections.append(
-            "【挂载参考库对照片段（跨库参照，非主库判定）】\n" + "\n\n".join(ref_blocks)
-        )
+    system_instruction = _append_federated_prompt_sections(
+        system_instruction,
+        ctx_sections,
+        ref_full_all,
+    )
 
     approved_codes = [str(c).strip() for c in (ir_codes or []) if str(c).strip()][:2]
     if approved_codes:
@@ -351,6 +381,7 @@ def build_inbox_qa_context(
     quote: str = "",
     wiki_name: str = "",
     wiki_citations: list[dict[str, Any]] | None = None,
+    linked_citations: list[dict[str, Any]] | None = None,
     mode: str = "qa",
 ) -> tuple[str, str]:
     title = str(doc.get("title") or "未命名报告")
@@ -392,6 +423,12 @@ def build_inbox_qa_context(
                 f"[{idx}] [[{c['rel_path']}]]（{c.get('title') or c['rel_path']}{head_str}）\n{c.get('snippet') or ''}"
             )
         parts.append(f"【知识库（{wiki_name or 'Wiki'}）关联既有笔记对照】\n" + "\n\n".join(cit_blocks))
+    if linked_citations:
+        system_instruction = _append_federated_prompt_sections(
+            system_instruction,
+            parts,
+            linked_citations,
+        )
     parts.append(f"【用户问题】\n{question.strip()}")
     return system_instruction, "\n\n".join(parts)
 
@@ -407,6 +444,8 @@ def build_filing_qa_context(
     question: str,
     quote: str = "",
     mode: str = "qa",
+    linked_citations: list[dict[str, Any]] | None = None,
+    linked_public_citations: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """Assemble (system_instruction, user_prompt, citations) for Phase 3 filing Q&A."""
     page_label = f"第 {page_number} 页" if page_number else "全文节选"
@@ -442,5 +481,13 @@ def build_filing_qa_context(
     if quote.strip():
         quoted = "\n".join(f"> {ln}" for ln in quote.strip().splitlines())
         parts.append(f"【用户划选财报原文】\n{quoted}")
+    if linked_citations:
+        system_instruction = _append_federated_prompt_sections(
+            system_instruction,
+            parts,
+            linked_citations,
+        )
+    if linked_public_citations:
+        citations.extend(linked_public_citations)
     parts.append(f"【用户问题】\n{question.strip()}")
     return system_instruction, "\n\n".join(parts), citations

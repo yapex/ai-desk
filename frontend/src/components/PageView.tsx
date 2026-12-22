@@ -52,6 +52,12 @@ interface PageViewProps {
   onOpenCrossWikiLink?: (wikiId: string, relPath: string, anchor?: string) => void
 }
 
+const CROSS_LINK_KIND_LABELS: Record<'explicit_backlink' | 'same_entity' | 'related_research', string> = {
+  explicit_backlink: '显式反链',
+  same_entity: '同名对照',
+  related_research: '关联复盘',
+}
+
 const THEME_LABELS: { id: ReaderTheme; label: string }[] = [
   { id: 'warm', label: '暖纸' },
   { id: 'clean', label: '纯白' },
@@ -488,6 +494,38 @@ export function PageView({
                     )}
                   </div>
                 )}
+
+                {page.cross_wiki_links && page.cross_wiki_links.length > 0 && onOpenCrossWikiLink && (
+                  <div className="mt-3 flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                      <span>🔗 参考库对照（{page.cross_wiki_links.length}）</span>
+                    </span>
+                    {page.cross_wiki_links.slice(0, 3).map((item) => (
+                      <button
+                        key={`top:${item.wiki_id}:${item.rel_path}`}
+                        type="button"
+                        onClick={() => onOpenCrossWikiLink(item.wiki_id, item.rel_path)}
+                        className="inline-flex max-w-[240px] items-center gap-1 rounded-full border border-amber-500/45 bg-amber-500/5 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
+                        title={`${item.wiki_name} · ${CROSS_LINK_KIND_LABELS[item.match_kind]} · ${item.rel_path}`}
+                      >
+                        <span className="truncate">{item.title}</span>
+                      </button>
+                    ))}
+                    {page.cross_wiki_links.length > 3 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          document
+                            .getElementById('cross-wiki-links')
+                            ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                        }
+                        className="text-[11px] font-medium text-amber-700 underline decoration-dotted hover:opacity-80 dark:text-amber-300"
+                      >
+                        查看全部
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Main Rendered Markdown */}
@@ -556,6 +594,43 @@ export function PageView({
                     </div>
                   )}
                 </section>
+
+                {page.cross_wiki_links && page.cross_wiki_links.length > 0 && onOpenCrossWikiLink && (
+                  <section id="cross-wiki-links">
+                    <h3 className="mb-3 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                      <span>🔗 跨库关联（{page.cross_wiki_links.length}）</span>
+                    </h3>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {page.cross_wiki_links.map((item) => (
+                        <button
+                          key={`foot:${item.wiki_id}:${item.rel_path}`}
+                          type="button"
+                          onClick={() => onOpenCrossWikiLink(item.wiki_id, item.rel_path)}
+                          className="rounded-xl border border-amber-500/35 bg-amber-500/5 p-3 text-left transition-colors hover:border-amber-500/70"
+                        >
+                          <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="truncate text-xs font-semibold text-amber-800 dark:text-amber-200">
+                              {item.title}
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1 text-[10px]">
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-300">
+                                {item.wiki_name}
+                              </span>
+                              <span className="opacity-60">
+                                {CROSS_LINK_KIND_LABELS[item.match_kind]}
+                              </span>
+                            </span>
+                          </div>
+                          {item.snippet && (
+                            <div className="line-clamp-2 text-[11px] opacity-75 leading-relaxed">
+                              {item.snippet}
+                            </div>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
 
                 {pageThreads.length > 0 && (
                   <section>

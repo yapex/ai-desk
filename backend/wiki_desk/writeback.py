@@ -554,12 +554,51 @@ def extract_thread_visuals(thread: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def normalize_self_wiki_links(text: str, current_wiki_id: str) -> str:
+    """Rewrite [[wiki:<current_wiki_id>/rel|alias]] back to local [[rel|alias]] outside code fences."""
+    clean_wid = (current_wiki_id or "").strip()
+    if not text or not clean_wid:
+        return text or ""
+    pattern = re.compile(
+        r"(?<!!)\[\[wiki:" + re.escape(clean_wid) + r"/([^|\]]+?)(?:\\?\|([^\]]+))?\]\]",
+        re.IGNORECASE,
+    )
+
+    def _repl(m: re.Match[str]) -> str:
+        rel = m.group(1).strip()
+        alias = (m.group(2) or "").strip()
+        return f"[[{rel}|{alias}]]" if alias else f"[[{rel}]]"
+
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    for line in lines:
+        fm = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fm:
+            ch = fm.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+            elif ch == fence_char:
+                in_fence = False
+                fence_char = ""
+            out_lines.append(line)
+            continue
+        if in_fence:
+            out_lines.append(line)
+            continue
+        out_lines.append(pattern.sub(_repl, line))
+    return "\n".join(out_lines)
+
+
 def normalize_markdown_external_refs(
     text: str,
     *,
     current_root: Path,
     ir_materials_dir: Path | None = None,
     other_wikis: list[tuple[str, str, Path]] | None = None,
+    current_wiki_id: str = "",
 ) -> str:
     """Convert browser-blocked file:// and ~/workspace/ links into portable Wiki/filing links."""
     if not text:
@@ -617,7 +656,10 @@ def normalize_markdown_external_refs(
             out_lines.append(line)
             continue
         out_lines.append(_MD_LINK_RE.sub(_repl_md, line))
-    return "\n".join(out_lines)
+    result = "\n".join(out_lines)
+    if current_wiki_id:
+        result = normalize_self_wiki_links(result, current_wiki_id)
+    return result
 
 
 def extract_external_urls(text: str) -> list[tuple[str, str]]:
@@ -757,6 +799,7 @@ def render_verbatim_thread_markdown(
     current_root: Path,
     ir_materials_dir: Path | None = None,
     other_wikis: list[tuple[str, str, Path]] | None = None,
+    current_wiki_id: str = "",
 ) -> str:
     mode_labels = {
         "overview": "快模型预整合",
@@ -792,6 +835,7 @@ def render_verbatim_thread_markdown(
             current_root=current_root,
             ir_materials_dir=ir_materials_dir,
             other_wikis=other_wikis,
+            current_wiki_id=current_wiki_id,
         )
         if role == "user":
             quote = str(msg.get("quote") or "").strip()
@@ -1123,16 +1167,21 @@ async def generate_writeback_draft(
     eff_content = (content or "").strip()
     eff_citations = list(citations or [])
     compiled_thread_title = ""
-    if (thread_id or "").strip() and not eff_content:
-        thread = store.get_qa_thread(thread_id.strip())
-        if not thread:
+    source_wiki_id = ""
+    if (thread_id or "").strip():
+        thread_obj = store.get_qa_thread(thread_id.strip())
+        if thread_obj:
+            if thread_obj.get("scope_type") == "wiki":
+                source_wiki_id = str(thread_obj.get("scope_id") or "").strip()
+            if not eff_content:
+                thread_obj = sync_thread_t3_visuals(settings, store, thread_obj)
+                eff_content, thread_cits, compiled_thread_title = compile_thread_for_writeback(thread_obj, max_chars=80000)
+                if not eff_citations:
+                    eff_citations = thread_cits
+                if not page_path and thread_obj.get("page_path"):
+                    page_path = str(thread_obj["page_path"])
+        elif not eff_content:
             raise WritebackError(f"未找到研究会话：{thread_id}")
-        thread = sync_thread_t3_visuals(settings, store, thread)
-        eff_content, thread_cits, compiled_thread_title = compile_thread_for_writeback(thread, max_chars=80000)
-        if not eff_citations:
-            eff_citations = thread_cits
-        if not page_path and thread.get("page_path"):
-            page_path = str(thread["page_path"])
     if not eff_content:
         raise WritebackError("请提供待沉淀正文或有效的 thread_id")
 
@@ -1177,14 +1226,24 @@ async def generate_writeback_draft(
         "4. 若 intent='update_live'，markdown 只写本次追加的更新要点正文（不要重复原页旧内容和 YAML 头）。"
     )
 
-    cit_summary = "\n".join(
-        (
-            f"- [[filing:{c.get('rel_path')}]]（{c.get('tier') or 'L1'}）：{str(c.get('snippet') or '')[:160]}"
-            if c.get("kind") == "filing" and c.get("rel_path")
-            else f"- [[{c.get('rel_path') or c.get('title')}]]：{str(c.get('snippet') or '')[:160]}"
-        )
-        for c in eff_citations[:12]
-    )
+    cit_lines: list[str] = []
+    for c in eff_citations[:12]:
+        rel = str(c.get("rel_path") or "").strip()
+        ctitle = str(c.get("title") or rel).strip()
+        snip = str(c.get("snippet") or "")[:160]
+        if c.get("kind") == "filing" and rel:
+            cit_lines.append(f"- [[filing:{rel}]]（{c.get('tier') or 'L1'}）：{snip}")
+        elif c.get("kind") == "cross_wiki" and c.get("wiki_id") and rel:
+            cw_id = str(c["wiki_id"]).strip()
+            if cw_id == wiki_id:
+                cit_lines.append(f"- [[{rel}|{ctitle}]]：{snip}")
+            else:
+                cit_lines.append(f"- [[wiki:{cw_id}/{rel}|{ctitle}]]：{snip}")
+        elif source_wiki_id and source_wiki_id != wiki_id and rel:
+            cit_lines.append(f"- [[wiki:{source_wiki_id}/{rel}|{ctitle}]]：{snip}")
+        else:
+            cit_lines.append(f"- [[{rel or ctitle}]]：{snip}")
+    cit_summary = "\n".join(cit_lines)
     prompt_parts = [
         f"【目标意图】intent={eff_intent} | default_page_type={default_ptype} | category={category} | company={company}",
         f"【当前阅读页】{page_path or '(无)'}" + (f"（标题：{target_page.title}，目标活页：{target_page.rel_path}）" if target_page else ""),
@@ -1256,7 +1315,13 @@ async def generate_writeback_draft(
     out_tags = _clean_tags(parsed.get("tags"), default_tags=["methodology"] if out_intent != "update_live" else ["company"])
     out_sources = _clean_sources(parsed.get("sources"), fallback_page_path=page_path)
     out_summary = str(parsed.get("summary") or "").strip()[:160]
-    out_markdown = _strip_frontmatter_clean(str(parsed.get("markdown") or eff_content).strip())
+    out_markdown = normalize_markdown_external_refs(
+        _strip_frontmatter_clean(str(parsed.get("markdown") or eff_content).strip()),
+        current_root=root,
+        ir_materials_dir=settings.ir_materials_dir,
+        other_wikis=_other_wikis_for_refs(store, wiki_id),
+        current_wiki_id=wiki_id,
+    )
 
     preview_path = _preview_target_relpath(
         adapter,
@@ -1785,6 +1850,7 @@ async def apply_writeback(
                             current_root=root,
                             ir_materials_dir=settings.ir_materials_dir,
                             other_wikis=other_wikis,
+                            current_wiki_id=wiki_id,
                         )
                         for m in done_msgs
                     )
@@ -1796,6 +1862,7 @@ async def apply_writeback(
                 current_root=root,
                 ir_materials_dir=settings.ir_materials_dir,
                 other_wikis=other_wikis,
+                current_wiki_id=wiki_id,
             )
 
             predicted_note_rel = _preview_target_relpath(
@@ -1820,6 +1887,7 @@ async def apply_writeback(
                         current_root=root,
                         ir_materials_dir=settings.ir_materials_dir,
                         other_wikis=other_wikis,
+                        current_wiki_id=wiki_id,
                     )
                     tr_written = await _apply_yapex_ob_write(
                         settings,
