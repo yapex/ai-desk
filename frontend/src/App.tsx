@@ -1605,17 +1605,11 @@ export default function App() {
         )}
         {activeTab === 'home' ? (
           <DeskHomeView
-            wikis={wikis}
-            activeWikiId={activeWikiId}
             radar={radar}
             radarLoading={radarLoading}
             inboxPendingCount={inboxCounts.pending}
             authStatus={authStatus}
             submittingIntent={submittingIntent}
-            onSelectWiki={(id) => {
-              if (window.innerWidth >= 1024) setSidebarOpen(true)
-              void handleSelectWiki(id)
-            }}
             onSubmitNaturalLanguage={handleHomeSubmit}
             onOpenRecentResearch={(item) => void openRecentResearch(item)}
             onOpenVicDigest={(rid) => void openVicDigest(rid)}

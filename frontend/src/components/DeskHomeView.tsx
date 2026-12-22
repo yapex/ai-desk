@@ -19,19 +19,15 @@ import type {
   EarningsReminderItem,
   RecentResearchItem,
   VicOpportunityItem,
-  WikiProfile,
 } from '../types'
 import { computeAutoGrowHeight } from '../utils/aiDeskLayout'
 
 interface DeskHomeViewProps {
-  wikis: WikiProfile[]
-  activeWikiId: string
   radar: DeskRadarResponse | null
   radarLoading: boolean
   inboxPendingCount: number
   authStatus: AgentAuthStatus | null
   submittingIntent: boolean
-  onSelectWiki: (wikiId: string) => void
   onSubmitNaturalLanguage: (text: string) => void
   onOpenRecentResearch: (item: RecentResearchItem) => void
   onOpenVicDigest: (runId: string) => void
@@ -45,14 +41,11 @@ interface DeskHomeViewProps {
 }
 
 export function DeskHomeView({
-  wikis,
-  activeWikiId,
   radar,
   radarLoading,
   inboxPendingCount,
   authStatus,
   submittingIntent,
-  onSelectWiki,
   onSubmitNaturalLanguage,
   onOpenRecentResearch,
   onOpenVicDigest,
@@ -117,33 +110,6 @@ export function DeskHomeView({
       <header className="flex shrink-0 items-center justify-between gap-2 px-4 py-3 sm:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="text-sm font-bold tracking-tight whitespace-nowrap">✦ AI Desk</span>
-          {wikis.length > 0 && (
-            <div
-              className="wd-no-scrollbar inline-flex max-w-full overflow-x-auto rounded-full border p-0.5 text-[11px]"
-              style={{
-                backgroundColor: 'var(--wd-surface)',
-                borderColor: 'var(--wd-border)',
-              }}
-            >
-              {wikis.map((w) => {
-                const active = w.id === activeWikiId
-                const shortLabel = w.id === 'warren_buffett_wiki' ? '巴菲特' : w.id === 'yapex_ob' ? 'yapex_ob' : w.name
-                return (
-                  <button
-                    key={w.id}
-                    type="button"
-                    onClick={() => onSelectWiki(w.id)}
-                    className={`shrink-0 rounded-full px-2.5 py-0.5 font-semibold transition-colors whitespace-nowrap ${
-                      active ? 'text-white' : 'opacity-65 hover:opacity-100'
-                    }`}
-                    style={active ? { backgroundColor: 'var(--wd-accent)' } : undefined}
-                  >
-                    {shortLabel}
-                  </button>
-                )
-              })}
-            </div>
-          )}
         </div>
 
         <div className="flex items-center gap-2">
