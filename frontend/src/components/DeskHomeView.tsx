@@ -119,13 +119,13 @@ export function DeskHomeView({
           <span className="text-sm font-bold tracking-tight whitespace-nowrap">✦ AI Desk</span>
           {wikis.length > 0 && (
             <div
-              className="inline-flex rounded-full border p-0.5 text-[11px]"
+              className="wd-no-scrollbar inline-flex max-w-full overflow-x-auto rounded-full border p-0.5 text-[11px]"
               style={{
                 backgroundColor: 'var(--wd-surface)',
                 borderColor: 'var(--wd-border)',
               }}
             >
-              {wikis.slice(0, 3).map((w) => {
+              {wikis.map((w) => {
                 const active = w.id === activeWikiId
                 const shortLabel = w.id === 'warren_buffett_wiki' ? '巴菲特' : w.id === 'yapex_ob' ? 'yapex_ob' : w.name
                 return (
@@ -133,7 +133,7 @@ export function DeskHomeView({
                     key={w.id}
                     type="button"
                     onClick={() => onSelectWiki(w.id)}
-                    className={`rounded-full px-2.5 py-0.5 font-semibold transition-colors whitespace-nowrap ${
+                    className={`shrink-0 rounded-full px-2.5 py-0.5 font-semibold transition-colors whitespace-nowrap ${
                       active ? 'text-white' : 'opacity-65 hover:opacity-100'
                     }`}
                     style={active ? { backgroundColor: 'var(--wd-accent)' } : undefined}

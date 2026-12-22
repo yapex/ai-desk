@@ -399,7 +399,7 @@ export default function App() {
     async (
       wikiId: string,
       path: string,
-      options?: { pushHistory?: boolean; anchor?: string }
+      options?: { pushHistory?: boolean; anchor?: string; syncUrl?: boolean }
     ) => {
       if (!wikiId) return
       const reqSeq = ++pageReqSeqRef.current
@@ -433,8 +433,10 @@ export default function App() {
           })
         }
 
-        const url = `/?wiki=${encodeURIComponent(wikiId)}&path=${encodeURIComponent(data.rel_path)}`
-        window.history.replaceState(null, '', url)
+        if (options?.syncUrl !== false) {
+          const url = `/?wiki=${encodeURIComponent(wikiId)}&path=${encodeURIComponent(data.rel_path)}`
+          window.history.replaceState(null, '', url)
+        }
 
         if (options?.anchor) {
           window.setTimeout(() => {
@@ -462,7 +464,8 @@ export default function App() {
       explicitPath?: string,
       forceRefresh = false,
       pushHistory = true,
-      anchor?: string
+      anchor?: string,
+      syncUrl = true
     ) => {
       setLoadingTree(true)
       try {
@@ -471,7 +474,7 @@ export default function App() {
         setPinnedPages(res.pinned_pages || [])
         setTotalPages(res.total_pages || 0)
         const targetPath = explicitPath || res.wiki.entry_page || 'index.md'
-        await openWikiPage(wikiId, targetPath, { pushHistory, anchor })
+        await openWikiPage(wikiId, targetPath, { pushHistory, anchor, syncUrl })
         await loadThreads('wiki', wikiId)
       } catch (err) {
         setPageError(err instanceof Error ? err.message : '加载知识库目录失败')
@@ -730,11 +733,12 @@ export default function App() {
           (qWiki && list.find((w) => w.id === qWiki)?.id) || list[0]?.id || ''
         if (chosen) {
           setActiveWikiId(chosen)
-          if (qWiki || qPath) {
+          const hasExplicitRoute = Boolean(qWiki || qPath)
+          if (hasExplicitRoute) {
             setActiveTab('wiki')
             if (window.innerWidth >= 1024) setSidebarOpen(true)
           }
-          await loadWikiTreeAndEntry(chosen, qPath)
+          await loadWikiTreeAndEntry(chosen, qPath, false, hasExplicitRoute, undefined, hasExplicitRoute)
         }
       } catch (err) {
         if (mounted) {
@@ -1609,8 +1613,8 @@ export default function App() {
             authStatus={authStatus}
             submittingIntent={submittingIntent}
             onSelectWiki={(id) => {
-              setActiveWikiId(id)
-              void loadWikiTreeAndEntry(id, undefined, false, false)
+              if (window.innerWidth >= 1024) setSidebarOpen(true)
+              void handleSelectWiki(id)
             }}
             onSubmitNaturalLanguage={handleHomeSubmit}
             onOpenRecentResearch={(item) => void openRecentResearch(item)}
