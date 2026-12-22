@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -25,6 +26,7 @@ from .pi_auth import ensure_pi_route_ready
 from .pi_invest_agent import (
     STEP_REPORT_FILENAME,
     STEP_SKILL_MAP,
+    _terminate_proc,
     run_l0_report_gate,
     run_pi_json_turn,
 )
@@ -41,6 +43,36 @@ STEP_LABELS: dict[str, str] = {
 EXEC_ORDER = ("prep", "3r", "risk", "teardown", "l2_blind")
 
 
+def _build_prep_cli_args(
+    symbol: str,
+    bundle_out: Path,
+    *,
+    steps: list[str],
+    period: str,
+) -> list[str]:
+    analysis_steps = [s for s in steps if s in ("3r", "risk", "teardown")]
+    if analysis_steps == ["teardown"]:
+        target = "teardown"
+        latest_only = True
+    elif analysis_steps == ["risk"]:
+        target = "risk-scan"
+        latest_only = False
+    elif analysis_steps == ["3r"]:
+        target = "3r"
+        latest_only = False
+    else:
+        target = "all"
+        latest_only = False
+
+    args = ["prepare", symbol, "--target", target, "--out", str(bundle_out)]
+    if latest_only:
+        args.append("--latest-only")
+    clean_period = (period or "").strip()
+    if clean_period and clean_period not in ("最新一期", "latest"):
+        args.extend(["--period", clean_period])
+    return args
+
+
 class ResearchOrchestrator:
     """Starts, polls, cancels, and inspects confirmed research runs without losing state."""
 
@@ -51,6 +83,7 @@ class ResearchOrchestrator:
         *,
         gd_transport: httpx.AsyncBaseTransport | None = None,
         gd_poll_interval_sec: float = 2.0,
+        prep_timeout_sec: float = 600.0,
         prep_runner_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         pi_runner_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         l0_gate_fn: Callable[[Settings, str, Path], Awaitable[dict[str, Any]]] | None = None,
@@ -60,6 +93,7 @@ class ResearchOrchestrator:
         self._store = store
         self._gd_transport = gd_transport
         self._gd_poll_interval_sec = gd_poll_interval_sec
+        self._prep_timeout_sec = float(prep_timeout_sec)
         self._prep_runner_fn = prep_runner_fn
         self._pi_runner_fn = pi_runner_fn
         self._l0_gate_fn = l0_gate_fn
@@ -247,17 +281,35 @@ class ResearchOrchestrator:
                 return
             await asyncio.sleep(max(0.01, float(self._gd_poll_interval_sec)))
 
-    async def _run_prep_step(self, symbol: str, work_dir: Path) -> dict[str, Any]:
+    async def _run_prep_step(
+        self,
+        run_id: str,
+        symbol: str,
+        work_dir: Path,
+        *,
+        steps: list[str],
+        period: str,
+        cancel_ev: asyncio.Event,
+    ) -> dict[str, Any]:
         if self._prep_runner_fn is not None:
-            return await self._prep_runner_fn({"symbol": symbol, "work_dir": str(work_dir)})
+            return await self._prep_runner_fn(
+                {
+                    "symbol": symbol,
+                    "work_dir": str(work_dir),
+                    "steps": list(steps),
+                    "period": period,
+                }
+            )
 
         script = self._settings.data_pipeline_dir / "scripts" / "data_pipeline.py"
         if not script.is_file():
-            return {"ok": False, "error": f"未找到 data-pipeline 脚本：{script}"}
+            return {"ok": False, "cancelled": False, "error": f"未找到 data-pipeline 脚本：{script}"}
         env = dict(os.environ)
         env["IR_MATERIALS"] = str(self._settings.ir_materials_dir)
         env["INVEST_DB_ROOT"] = str(self._settings.invest_db_dir)
+        env["PYTHONUNBUFFERED"] = "1"
         bundle_out = work_dir / "bundle.json"
+        cli_args = _build_prep_cli_args(symbol, bundle_out, steps=steps, period=period)
         cmd = [
             self._settings.uv_bin,
             "run",
@@ -265,34 +317,73 @@ class ResearchOrchestrator:
             str(self._settings.data_pipeline_dir),
             "python",
             str(script),
-            "prepare",
-            symbol,
-            "--target",
-            "all",
-            "--out",
-            str(bundle_out),
+            *cli_args,
         ]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(self._settings.data_pipeline_dir),
             env=env,
+            start_new_session=True,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
         )
+        started = time.monotonic()
+        last_flush = 0.0
+        log_buf = ""
+        assert proc.stdout is not None
         try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=300.0)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return {"ok": False, "error": "data-pipeline prepare 超时 (300s)"}
-        out = out_b.decode("utf-8", errors="replace")
-        err = err_b.decode("utf-8", errors="replace")
+            while True:
+                if cancel_ev.is_set():
+                    await _terminate_proc(proc)
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "bundle_path": "",
+                        "log_tail": log_buf[-2000:],
+                        "error": "已取消",
+                    }
+                elapsed = time.monotonic() - started
+                if elapsed >= self._prep_timeout_sec:
+                    await _terminate_proc(proc)
+                    return {
+                        "ok": False,
+                        "cancelled": False,
+                        "bundle_path": "",
+                        "log_tail": log_buf[-2000:],
+                        "error": f"data-pipeline prepare 超时 ({self._prep_timeout_sec:.0f}s)",
+                    }
+                wait_slice = min(1.0, max(0.05, self._prep_timeout_sec - elapsed))
+                try:
+                    line_b = await asyncio.wait_for(proc.stdout.readline(), timeout=wait_slice)
+                except asyncio.TimeoutError:
+                    continue
+                if not line_b:
+                    break
+                line = line_b.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line:
+                    log_buf = (log_buf + "\n" + line if log_buf else line)[-2000:]
+                    now_m = time.monotonic()
+                    if now_m - last_flush >= 1.0:
+                        last_flush = now_m
+                        self._store.upsert_research_step(
+                            run_id=run_id,
+                            step_key="prep",
+                            label=STEP_LABELS["prep"],
+                            status="running",
+                            log_tail=log_buf,
+                        )
+            rc = await proc.wait()
+        except asyncio.CancelledError:
+            await _terminate_proc(proc)
+            raise
+        tail = log_buf.strip()[-2000:]
         return {
-            "ok": proc.returncode == 0,
+            "ok": rc == 0,
+            "cancelled": False,
             "bundle_path": str(bundle_out) if bundle_out.is_file() else "",
-            "log_tail": (out + ("\n" + err if err else "")).strip()[-1000:],
-            "error": (err or out)[-320:] if proc.returncode != 0 else "",
+            "log_tail": tail,
+            "error": tail[-320:] if rc != 0 else "",
         }
 
     async def _execute_pi_pipeline(
@@ -329,11 +420,34 @@ class ResearchOrchestrator:
             )
 
             if sk == "prep":
-                prep = await self._run_prep_step(symbol, work_dir)
+                prep = await self._run_prep_step(
+                    run_id,
+                    symbol,
+                    work_dir,
+                    steps=steps,
+                    period=period,
+                    cancel_ev=cancel_ev,
+                )
+                if prep.get("cancelled"):
+                    self._store.upsert_research_step(
+                        run_id=run_id,
+                        step_key=sk,
+                        label=STEP_LABELS[sk],
+                        status="cancelled",
+                        log_tail=str(prep.get("log_tail") or "已取消"),
+                        finished_at=utc_now_iso(),
+                    )
+                    self._store.update_research_run(run_id, status="cancelled", finished_at=utc_now_iso(), error="已取消")
+                    return
                 if not prep.get("ok"):
                     err = str(prep.get("error") or "数据备料失败")
                     self._store.upsert_research_step(
-                        run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status="error", log_tail=err, finished_at=utc_now_iso()
+                        run_id=run_id,
+                        step_key=sk,
+                        label=STEP_LABELS[sk],
+                        status="error",
+                        log_tail=str(prep.get("log_tail") or err)[-2000:],
+                        finished_at=utc_now_iso(),
                     )
                     self._store.update_research_run(run_id, status="error", error=err, finished_at=utc_now_iso())
                     return

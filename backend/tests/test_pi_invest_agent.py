@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -204,3 +205,36 @@ async def test_run_l0_report_gate_uses_named_md_flag_for_3r_and_transcripts_dir_
     args_td = json.loads(captured_args.read_text(encoding="utf-8"))
     assert "--md" in args_td and str(rep) in args_td
     assert "--transcripts-dir" in args_td and str(tr_dir) in args_td
+
+
+@pytest.mark.asyncio
+async def test_run_pi_json_turn_heartbeat_timeout_kills_grandchild(tmp_path: Path) -> None:
+    child_pid_file = tmp_path / "pi_child.pid"
+    hung_pi = tmp_path / "hung_pi_child.sh"
+    hung_pi.write_text(
+        f"""#!/bin/sh
+/bin/sleep 60 &
+echo "$!" > '{child_pid_file}'
+echo '{{"type": "tool_execution_start", "toolName": "bash", "args": {{"command": "sleep 60"}}}}'
+exec /bin/sleep 60
+""",
+        encoding="utf-8",
+    )
+    hung_pi.chmod(0o755)
+    cfg = Settings(data_dir=tmp_path / "state", pi_bin=str(hung_pi))
+
+    res = await run_pi_json_turn(
+        cfg,
+        prompt="hang",
+        cwd=tmp_path / "work",
+        provider="magpie",
+        model="group/senior",
+        heartbeat_timeout_sec=1.0,
+    )
+    assert res["ok"] is False
+    assert "心跳超时" in res["error"]
+    assert child_pid_file.is_file(), "grandchild pid file was not written before timeout"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    await asyncio.sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)

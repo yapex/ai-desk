@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 from pathlib import Path
 
 import httpx
@@ -11,7 +13,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ai_desk.config import Settings
+from ai_desk.db import DeskStore
 from ai_desk.intent_router import classify_desk_intent
+from ai_desk.research_orchestrator import ResearchOrchestrator, _build_prep_cli_args
 from ai_desk.server import create_app
 
 
@@ -206,3 +210,137 @@ def test_pi_run_returns_409_when_google_auth_expired(
     assert r.status_code == 409
     assert r.json()["error"] == "pi_auth_expired"
     assert r.json()["reauth_available"] is True
+
+
+def test_build_prep_cli_args_targets_single_step_and_period(tmp_path: Path) -> None:
+    bundle_out = tmp_path / "bundle.json"
+
+    a1 = _build_prep_cli_args("09961.HK", bundle_out, steps=["prep", "teardown", "auto_notify"], period="2026Q3")
+    assert a1 == ["prepare", "09961.HK", "--target", "teardown", "--out", str(bundle_out), "--latest-only", "--period", "2026Q3"]
+
+    a2 = _build_prep_cli_args("09961.HK", bundle_out, steps=["prep", "teardown"], period="最新一期")
+    assert "--target" in a2 and a2[a2.index("--target") + 1] == "teardown"
+    assert "--latest-only" in a2
+    assert "--period" not in a2
+
+    a3 = _build_prep_cli_args("09961.HK", bundle_out, steps=["prep", "3r", "risk", "teardown"], period="2026Q3")
+    assert "--target" in a3 and a3[a3.index("--target") + 1] == "all"
+    assert "--latest-only" not in a3
+    assert "--period" in a3 and a3[a3.index("--period") + 1] == "2026Q3"
+
+
+def _make_fake_uv_with_grandchild(dp_dir: Path, child_pid_file: Path) -> Path:
+    scripts_dir = dp_dir / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    (scripts_dir / "data_pipeline.py").write_text("# stub\n", encoding="utf-8")
+    fake_uv = dp_dir / "fake_uv.sh"
+    fake_uv.write_text(
+        f"""#!/bin/sh
+/bin/sleep 60 &
+echo "$!" > '{child_pid_file}'
+echo "PROGRESS: fetching 09961.HK"
+exec /bin/sleep 60
+""",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    return fake_uv
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+@pytest.mark.asyncio
+async def test_prep_step_timeout_kills_grandchild_and_captures_log_tail(tmp_path: Path) -> None:
+    dp_dir = tmp_path / "dp"
+    child_pid_file = tmp_path / "child.pid"
+    fake_uv = _make_fake_uv_with_grandchild(dp_dir, child_pid_file)
+
+    cfg = Settings(data_dir=tmp_path / "state", data_pipeline_dir=dp_dir, uv_bin=str(fake_uv))
+    store = DeskStore(cfg)
+    store.create_research_run(
+        run_id="run-to",
+        symbol="09961.HK",
+        canonical_code="hk09961",
+        company_name="携程集团",
+        period="2026Q3",
+        user_prompt="test",
+        intent_kind="precise",
+        steps=["prep", "teardown"],
+        engine="pi",
+        status="running",
+        work_dir=str(tmp_path / "work"),
+    )
+    orch = ResearchOrchestrator(cfg, store, prep_timeout_sec=1.5)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    res = await orch._run_prep_step(
+        "run-to",
+        "09961.HK",
+        work_dir,
+        steps=["prep", "teardown"],
+        period="2026Q3",
+        cancel_ev=asyncio.Event(),
+    )
+    assert res["ok"] is False
+    assert res["cancelled"] is False
+    assert "超时" in res["error"]
+    assert "PROGRESS: fetching 09961.HK" in res["log_tail"]
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    await asyncio.sleep(0.2)
+    assert not _pid_alive(child_pid)
+
+
+@pytest.mark.asyncio
+async def test_prep_step_cancel_kills_grandchild(tmp_path: Path) -> None:
+    dp_dir = tmp_path / "dp"
+    child_pid_file = tmp_path / "child.pid"
+    fake_uv = _make_fake_uv_with_grandchild(dp_dir, child_pid_file)
+
+    cfg = Settings(data_dir=tmp_path / "state", data_pipeline_dir=dp_dir, uv_bin=str(fake_uv))
+    store = DeskStore(cfg)
+    store.create_research_run(
+        run_id="run-cancel",
+        symbol="09961.HK",
+        canonical_code="hk09961",
+        company_name="携程集团",
+        period="2026Q3",
+        user_prompt="test",
+        intent_kind="precise",
+        steps=["prep", "teardown"],
+        engine="pi",
+        status="running",
+        work_dir=str(tmp_path / "work"),
+    )
+    orch = ResearchOrchestrator(cfg, store, prep_timeout_sec=15.0)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    cancel_ev = asyncio.Event()
+
+    async def trigger_cancel() -> None:
+        for _ in range(40):
+            if child_pid_file.is_file():
+                break
+            await asyncio.sleep(0.05)
+        cancel_ev.set()
+
+    c_task = asyncio.create_task(trigger_cancel())
+    res = await orch._run_prep_step(
+        "run-cancel",
+        "09961.HK",
+        work_dir,
+        steps=["prep", "teardown"],
+        period="2026Q3",
+        cancel_ev=cancel_ev,
+    )
+    await c_task
+    assert res["ok"] is False
+    assert res["cancelled"] is True
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    await asyncio.sleep(0.2)
+    assert not _pid_alive(child_pid)

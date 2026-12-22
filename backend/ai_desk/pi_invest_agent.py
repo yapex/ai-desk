@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import time
 import uuid
 from pathlib import Path
@@ -159,18 +160,43 @@ def _extract_pi_event_text(ev: dict[str, Any]) -> tuple[str, str]:
 async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
+    pgid: int | None = None
     try:
-        proc.terminate()
-    except ProcessLookupError:
-        return
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        pgid = None
+
+    try:
+        if pgid is not None and pgid > 0:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+
     try:
         await asyncio.wait_for(proc.wait(), timeout=3.0)
+        return
     except asyncio.TimeoutError:
+        pass
+
+    try:
+        if pgid is not None and pgid > 0:
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
         try:
             proc.kill()
         except ProcessLookupError:
             return
-        await proc.wait()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except asyncio.TimeoutError:
+        pass
 
 
 async def run_pi_json_turn(
@@ -225,6 +251,7 @@ async def run_pi_json_turn(
             *cmd,
             cwd=str(cwd),
             env=env,
+            start_new_session=True,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -378,6 +405,7 @@ async def run_l0_report_gate(
         }
 
     name, script, extra_args = candidates[0]
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             settings.uv_bin,
@@ -385,6 +413,7 @@ async def run_l0_report_gate(
             "python",
             str(script),
             *extra_args,
+            start_new_session=True,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -398,7 +427,13 @@ async def run_l0_report_gate(
             "engine": name,
             "output": out,
         }
+    except asyncio.CancelledError:
+        if proc is not None:
+            await _terminate_proc(proc)
+        raise
     except (OSError, asyncio.TimeoutError) as exc:
+        if proc is not None:
+            await _terminate_proc(proc)
         return {
             "passed": False,
             "exit_code": 124,
