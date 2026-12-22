@@ -199,6 +199,40 @@ async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+async def _read_stdout_line(
+    stream: asyncio.StreamReader,
+    buf: bytearray,
+    timeout: float,
+) -> bytes | None:
+    """Read one newline-delimited record without StreamReader's 64 KiB readline limit."""
+    nl = buf.find(b"\n")
+    if nl >= 0:
+        line = bytes(buf[: nl + 1])
+        del buf[: nl + 1]
+        return line
+    deadline = time.monotonic() + max(0.01, float(timeout))
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        try:
+            chunk = await asyncio.wait_for(stream.read(65536), timeout=rem)
+        except asyncio.TimeoutError:
+            return None
+        if not chunk:
+            if buf:
+                line = bytes(buf)
+                buf.clear()
+                return line
+            return b""
+        buf.extend(chunk)
+        nl = buf.find(b"\n")
+        if nl >= 0:
+            line = bytes(buf[: nl + 1])
+            del buf[: nl + 1]
+            return line
+
+
 async def run_pi_json_turn(
     settings: Settings,
     *,
@@ -264,6 +298,7 @@ async def run_pi_json_turn(
 
     text_parts: list[str] = []
     tool_traces: list[str] = []
+    stdout_buf = bytearray()
     last_heartbeat = time.monotonic()
 
     try:
@@ -296,9 +331,8 @@ async def run_pi_json_turn(
                     "tool_traces": tool_traces,
                     "error": f"Pi Agent 心跳超时（{hb_timeout:.0f}s 无输出，已终止防止假死）",
                 }
-            try:
-                line_b = await asyncio.wait_for(proc.stdout.readline(), timeout=wait_slice)
-            except asyncio.TimeoutError:
+            line_b = await _read_stdout_line(proc.stdout, stdout_buf, wait_slice)
+            if line_b is None:
                 continue
             if not line_b:
                 break
@@ -353,6 +387,9 @@ async def run_pi_json_turn(
             "error": "",
         }
     except asyncio.CancelledError:
+        await _terminate_proc(proc)
+        raise
+    except Exception:
         await _terminate_proc(proc)
         raise
 

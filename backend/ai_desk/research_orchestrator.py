@@ -26,6 +26,7 @@ from .pi_auth import ensure_pi_route_ready
 from .pi_invest_agent import (
     STEP_REPORT_FILENAME,
     STEP_SKILL_MAP,
+    _read_stdout_line,
     _terminate_proc,
     run_l0_report_gate,
     run_pi_json_turn,
@@ -185,14 +186,43 @@ class ResearchOrchestrator:
             else:
                 await self._execute_pi_pipeline(run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev)
         except asyncio.CancelledError:
-            self._store.update_research_run(run_id, status="cancelled", finished_at=utc_now_iso(), error="已取消")
+            now = utc_now_iso()
+            cur = self._store.get_research_run(run_id)
+            if cur is not None:
+                for st in cur.get("step_records") or []:
+                    if st.get("status") == "running":
+                        self._store.upsert_research_step(
+                            run_id=run_id,
+                            step_key=str(st["step_key"]),
+                            label=str(st.get("label") or STEP_LABELS.get(str(st["step_key"]), st["step_key"])),
+                            status="cancelled",
+                            log_tail=str(st.get("log_tail") or "已取消")[-2000:],
+                            finished_at=now,
+                        )
+            self._store.update_research_run(run_id, status="cancelled", finished_at=now, error="已取消")
             raise
         except Exception as exc:
+            now = utc_now_iso()
+            err_msg = str(exc)[:400]
+            cur = self._store.get_research_run(run_id)
+            if cur is not None:
+                for st in cur.get("step_records") or []:
+                    if st.get("status") == "running":
+                        prev_tail = str(st.get("log_tail") or "").strip()
+                        merged = (prev_tail + "\n" + str(exc) if prev_tail else str(exc))[-2000:]
+                        self._store.upsert_research_step(
+                            run_id=run_id,
+                            step_key=str(st["step_key"]),
+                            label=str(st.get("label") or STEP_LABELS.get(str(st["step_key"]), st["step_key"])),
+                            status="error",
+                            log_tail=merged,
+                            finished_at=now,
+                        )
             self._store.update_research_run(
                 run_id,
                 status="error",
-                finished_at=utc_now_iso(),
-                error=str(exc)[:400],
+                finished_at=now,
+                error=err_msg,
             )
         finally:
             self._tasks.pop(run_id, None)
@@ -331,6 +361,7 @@ class ResearchOrchestrator:
         started = time.monotonic()
         last_flush = 0.0
         log_buf = ""
+        stdout_buf = bytearray()
         assert proc.stdout is not None
         try:
             while True:
@@ -354,9 +385,8 @@ class ResearchOrchestrator:
                         "error": f"data-pipeline prepare 超时 ({self._prep_timeout_sec:.0f}s)",
                     }
                 wait_slice = min(1.0, max(0.05, self._prep_timeout_sec - elapsed))
-                try:
-                    line_b = await asyncio.wait_for(proc.stdout.readline(), timeout=wait_slice)
-                except asyncio.TimeoutError:
+                line_b = await _read_stdout_line(proc.stdout, stdout_buf, wait_slice)
+                if line_b is None:
                     continue
                 if not line_b:
                     break
@@ -487,6 +517,25 @@ class ResearchOrchestrator:
                     cancel_event=cancel_ev,
                 )
             else:
+                step_trace_lines: list[str] = []
+                last_trace_flush = 0.0
+
+                async def _on_pi_trace(trace_line: str, _step_key: str = sk) -> None:
+                    nonlocal last_trace_flush
+                    if not trace_line:
+                        return
+                    step_trace_lines.append(trace_line)
+                    now_m = time.monotonic()
+                    if now_m - last_trace_flush >= 1.5:
+                        last_trace_flush = now_m
+                        self._store.upsert_research_step(
+                            run_id=run_id,
+                            step_key=_step_key,
+                            label=STEP_LABELS[_step_key],
+                            status="running",
+                            log_tail="\n".join(step_trace_lines)[-2000:],
+                        )
+
                 res = await run_pi_json_turn(
                     self._settings,
                     prompt=prompt,
@@ -494,6 +543,7 @@ class ResearchOrchestrator:
                     store=self._store,
                     skills=STEP_SKILL_MAP.get(sk, STEP_SKILL_MAP["teardown"]),
                     allow_fallback=allow_fallback,
+                    on_tool_trace=_on_pi_trace,
                     cancel_event=cancel_ev,
                     check_runner_fn=self._pi_auth_check_runner,
                 )

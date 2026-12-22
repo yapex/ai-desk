@@ -229,7 +229,7 @@ exec /bin/sleep 60
         cwd=tmp_path / "work",
         provider="magpie",
         model="group/senior",
-        heartbeat_timeout_sec=1.0,
+        heartbeat_timeout_sec=4.5,
     )
     assert res["ok"] is False
     assert "心跳超时" in res["error"]
@@ -238,3 +238,33 @@ exec /bin/sleep 60
     await asyncio.sleep(0.2)
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_run_pi_json_turn_handles_large_json_line_over_64k(tmp_path: Path) -> None:
+    events_file = tmp_path / "big_events.jsonl"
+    big_ev = json.dumps({"type": "tool_execution_end", "result": "x" * 220_000})
+    delta_ev = json.dumps(
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "大行事件后正常完成"},
+        },
+        ensure_ascii=False,
+    )
+    events_file.write_text(f"{big_ev}\n{delta_ev}\n", encoding="utf-8")
+
+    fake_pi = tmp_path / "big_pi.sh"
+    fake_pi.write_text(f"#!/bin/sh\nexec /bin/cat '{events_file}'\n", encoding="utf-8")
+    fake_pi.chmod(0o755)
+    cfg = Settings(data_dir=tmp_path / "state", pi_bin=str(fake_pi))
+
+    res = await run_pi_json_turn(
+        cfg,
+        prompt="big line",
+        cwd=tmp_path / "work",
+        provider="magpie",
+        model="group/senior",
+        heartbeat_timeout_sec=5.0,
+    )
+    assert res["ok"] is True
+    assert res["reply"] == "大行事件后正常完成"

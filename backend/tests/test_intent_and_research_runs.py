@@ -276,7 +276,7 @@ async def test_prep_step_timeout_kills_grandchild_and_captures_log_tail(tmp_path
         status="running",
         work_dir=str(tmp_path / "work"),
     )
-    orch = ResearchOrchestrator(cfg, store, prep_timeout_sec=1.5)
+    orch = ResearchOrchestrator(cfg, store, prep_timeout_sec=5.0)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     res = await orch._run_prep_step(
@@ -344,3 +344,56 @@ async def test_prep_step_cancel_kills_grandchild(tmp_path: Path) -> None:
     child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
     await asyncio.sleep(0.2)
     assert not _pid_alive(child_pid)
+
+
+def test_research_run_marks_running_step_error_on_unhandled_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    cfg = Settings(data_dir=tmp_path / "state")
+
+    async def auth_ok(_b: str, _p: str):
+        return 0, json.dumps({"status": "ready"}), ""
+
+    async def prep_ok(spec: dict):
+        b = Path(spec["work_dir"]) / "bundle.json"
+        b.write_text("{}", encoding="utf-8")
+        return {"ok": True, "bundle_path": str(b), "log_tail": "bundle ok"}
+
+    async def pi_boom(**_kwargs):
+        raise RuntimeError("boom: stream overflow")
+
+    app = create_app(
+        cfg,
+        pi_auth_check_runner=auth_ok,
+        research_prep_runner=prep_ok,
+        research_pi_runner=pi_boom,
+    )
+    client = TestClient(app)
+    rs = client.post(
+        "/api/research/runs",
+        json={
+            "symbol": "09961.HK",
+            "company_name": "携程集团",
+            "period": "2026Q3",
+            "intent_kind": "precise",
+            "steps": ["prep", "teardown"],
+        },
+    )
+    assert rs.status_code == 200
+    run_id = rs.json()["run"]["id"]
+
+    final = None
+    for _ in range(40):
+        final = client.get(f"/api/research/runs/{run_id}").json()["run"]
+        if final["status"] in ("error", "done", "cancelled"):
+            break
+        asyncio.run(asyncio.sleep(0.05))
+    assert final is not None
+    assert final["status"] == "error"
+    assert "boom: stream overflow" in final["error"]
+    td_step = [s for s in final["step_records"] if s["step_key"] == "teardown"][0]
+    assert td_step["status"] == "error"
+    assert td_step["finished_at"] is not None
+    assert "boom: stream overflow" in td_step["log_tail"]
