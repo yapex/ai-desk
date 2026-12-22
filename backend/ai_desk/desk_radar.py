@@ -85,16 +85,25 @@ def _normalize_step_key(raw: str) -> str:
     return k
 
 
-def load_recent_research(settings: Settings, store: Any | None = None, *, limit: int = 24) -> list[dict[str, Any]]:
+def load_recent_research(
+    settings: Settings,
+    store: Any | None = None,
+    *,
+    limit: int = 24,
+    include_failed: bool = False,
+    dedupe: bool = True,
+) -> list[dict[str, Any]]:
     """Merge local research_runs (if table exists) and GeminiDock runs_index.json (read-only)."""
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
     if store is not None and hasattr(store, "list_research_runs"):
         try:
-            for r in store.list_research_runs(limit=limit):
+            for r in store.list_research_runs(limit=max(limit * 3, 60)):
                 rid = str(r.get("id") or "")
                 if not rid or rid in seen_ids:
+                    continue
+                if not include_failed and str(r.get("status") or "") in ("error", "cancelled"):
                     continue
                 seen_ids.add(rid)
                 l0_summary = r.get("l0_summary") if isinstance(r.get("l0_summary"), dict) else {}
@@ -182,6 +191,24 @@ def load_recent_research(settings: Settings, store: Any | None = None, *, limit:
                 )
 
     items.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+    if dedupe:
+        deduped: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for item in items:
+            if item.get("status") == "running":
+                deduped.append(item)
+                continue
+            sym_key = _safe_symbol_key(item.get("company_dir") or item.get("symbol") or "") or str(
+                item.get("company_name") or ""
+            ).strip().lower()
+            norm_period = re.sub(r"[\s_\-]", "", str(item.get("period") or "").upper())
+            if sym_key and norm_period:
+                pair = (sym_key, norm_period)
+                if pair in seen_keys:
+                    continue
+                seen_keys.add(pair)
+            deduped.append(item)
+        items = deduped
     return items[:limit]
 
 
@@ -212,7 +239,7 @@ def find_recent_matching_analysis(
     today_dt = today or date.today()
     curr_versions = read_current_skill_versions(settings)
 
-    for run in load_recent_research(settings, store, limit=50):
+    for run in load_recent_research(settings, store, limit=50, dedupe=False):
         if str(run.get("status") or "") not in ("done", "archived", "published"):
             continue
         run_sym_key = _safe_symbol_key(run.get("company_dir") or run.get("symbol") or "")

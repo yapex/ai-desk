@@ -377,7 +377,7 @@ export function DeskHomeView({
                   暂无历史研究包，直接在上方输入公司名即可发起。
                 </div>
               ) : (
-                recentItems.slice(0, 3).map((item) => (
+                recentItems.slice(0, 6).map((item) => (
                   <button
                     key={item.id}
                     type="button"
@@ -398,14 +398,26 @@ export function DeskHomeView({
                             ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'
                             : item.status === 'error'
                               ? 'bg-rose-100 text-rose-800'
-                              : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                              : item.status === 'cancelled'
+                                ? 'bg-slate-200/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                                : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
                         }`}
                       >
-                        {item.status === 'running' ? '运行中' : item.status === 'error' ? '失败' : '可追问'}
+                        {item.status === 'running'
+                          ? '运行中'
+                          : item.status === 'error'
+                            ? '失败'
+                            : item.status === 'cancelled'
+                              ? '已取消'
+                              : '可追问'}
                       </span>
                     </div>
                     <div className="truncate text-[11px] opacity-60">
-                      {item.engine === 'geminidock' ? 'GeminiDock' : 'Pi Agent'}
+                      {item.engine === 'hybrid'
+                        ? 'Pi → GeminiDock'
+                        : item.engine === 'geminidock'
+                          ? 'GeminiDock'
+                          : 'Pi Agent'}
                       {item.l0_passed === true ? ' · L0 全绿' : ''}
                       {item.as_of ? ` · ${item.as_of}` : ''}
                     </div>

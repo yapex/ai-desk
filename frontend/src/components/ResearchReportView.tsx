@@ -117,6 +117,15 @@ export function ResearchReportView({
               验收归档
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => onOpenAi('', '')}
+            className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold text-white transition-opacity hover:opacity-90"
+            style={{ backgroundColor: 'var(--wd-accent)' }}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            问 AI
+          </button>
         </div>
       </header>
 
@@ -166,17 +175,6 @@ export function ResearchReportView({
           划词追问选中片段
         </button>
       )}
-
-      {/* Floating immersive QA trigger */}
-      <button
-        type="button"
-        onClick={() => onOpenAi('', '')}
-        className="fixed bottom-6 right-5 z-30 inline-flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-bold text-white shadow-xl transition-transform hover:-translate-y-0.5"
-        style={{ backgroundColor: 'var(--wd-accent)' }}
-      >
-        <Sparkles className="h-4 w-4" />
-        问 AI
-      </button>
     </div>
   )
 }

@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ai_desk.config import Settings
+from ai_desk.db import DeskStore
 from ai_desk.desk_radar import (
     load_earnings_reminders,
     load_recent_research,
@@ -230,3 +231,86 @@ def test_radar_endpoints_and_path_traversal_blocked(tmp_path: Path, monkeypatch:
     assert read_vic_digest(cfg, "../etc") is None
     assert read_archive_reports(cfg, "../../etc") is None
     assert client.get("/api/desk/vic/00700.HK_2026Q3__20261216-171832").status_code == 404
+
+
+def test_recent_research_filters_failed_and_dedupes_company_period(tmp_path: Path) -> None:
+    arch, vic_dir, tracking = _seed_radar_fixtures(tmp_path)
+    # Add an older duplicate archived run for 00700.HK 2026Q3
+    runs_idx = arch / "runs_index.json"
+    idx_data = json.loads(runs_idx.read_text(encoding="utf-8"))
+    idx_data["runs"].append(
+        {
+            "run_id": "00700.HK_2026Q3__20261210-100000",
+            "symbol": "00700.HK",
+            "company_dir": "hk00700",
+            "company_name": "腾讯控股",
+            "period": "2026Q3",
+            "as_of": "2026-12-10",
+            "model": "Neon",
+            "status": "archived",
+            "l0_passed": True,
+            "created_at": "2026-12-10T10:00:00+08:00",
+            "archive_dir": "",
+        }
+    )
+    runs_idx.write_text(json.dumps(idx_data, ensure_ascii=False), encoding="utf-8")
+
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        gemini_dock_archive_dir=arch,
+        vic_dig_dir=vic_dir,
+        portfolio_tracking_path=tracking,
+    )
+    store = DeskStore(cfg)
+    store.create_research_run(
+        run_id="run-err",
+        symbol="09961.HK",
+        canonical_code="hk09961",
+        company_name="携程集团",
+        period="2026Q3",
+        engine="pi",
+        status="error",
+    )
+    store.create_research_run(
+        run_id="run-cancel",
+        symbol="09961.HK",
+        canonical_code="hk09961",
+        company_name="携程集团",
+        period="2026Q3",
+        engine="hybrid",
+        status="cancelled",
+    )
+    store.create_research_run(
+        run_id="run-done",
+        symbol="09961.HK",
+        canonical_code="hk09961",
+        company_name="携程集团",
+        period="2026Q3",
+        engine="pi",
+        status="done",
+    )
+    store.create_research_run(
+        run_id="run-running",
+        symbol="00700.HK",
+        canonical_code="hk00700",
+        company_name="腾讯控股",
+        period="2026Q3",
+        engine="hybrid",
+        status="running",
+    )
+
+    default_items = load_recent_research(cfg, store)
+    default_ids = [item["id"] for item in default_items]
+    assert "run-err" not in default_ids
+    assert "run-cancel" not in default_ids
+    assert "run-done" in default_ids
+    assert "run-running" in default_ids
+    # Older archived duplicate of 00700.HK 2026Q3 is collapsed, keeping newest archived + running
+    assert "00700.HK_2026Q3__20261216-171832" in default_ids
+    assert "00700.HK_2026Q3__20261210-100000" not in default_ids
+
+    with_failed_ids = [item["id"] for item in load_recent_research(cfg, store, include_failed=True, dedupe=False)]
+    assert "run-err" in with_failed_ids
+    assert "run-cancel" in with_failed_ids
+    assert "00700.HK_2026Q3__20261210-100000" in with_failed_ids
+    assert "00700.HK_2026Q3__20261216-171832" in with_failed_ids
