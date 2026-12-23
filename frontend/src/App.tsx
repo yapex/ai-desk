@@ -14,6 +14,7 @@ import { VicWorkbenchView } from './components/VicWorkbenchView'
 import { WikiSidebar } from './components/WikiSidebar'
 import type { WritebackInboxDocInfo } from './components/WritebackModal'
 import { initPwaAutoUpdate } from './utils/pwaUpdate'
+import { DEFAULT_INBOX_STATUS_FILTER } from './utils/inboxBatch'
 import { useEdgeSwipeBack } from './utils/useEdgeSwipeBack'
 import {
   resolveAiDeskContext,
@@ -164,7 +165,9 @@ export default function App() {
     ingested: 0,
     rejected: 0,
   })
-  const [inboxStatusFilter, setInboxStatusFilter] = useState<'all' | InboxReviewStatus>('all')
+  const [inboxStatusFilter, setInboxStatusFilter] = useState<'all' | InboxReviewStatus>(
+    DEFAULT_INBOX_STATUS_FILTER
+  )
   const [activeInboxDoc, setActiveInboxDoc] = useState<InboxDoc | null>(null)
 
   const [threads, setThreads] = useState<QAThread[]>([])

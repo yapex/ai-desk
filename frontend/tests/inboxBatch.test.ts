@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  DEFAULT_INBOX_STATUS_FILTER,
   formatBatchActionResult,
   invertVisibleSelection,
   pruneSelectedIds,
@@ -134,4 +135,8 @@ test('formatBatchActionResult formats messages with skipped and failed counts', 
     formatBatchActionResult({ action: 'ingest', succeeded: 2, skipped: 1, failed: 1 }),
     '已入库 2 篇稿件（跳过 1 篇，失败 1 篇）'
   )
+})
+
+test('DEFAULT_INBOX_STATUS_FILTER defaults to pending instead of all', () => {
+  assert.equal(DEFAULT_INBOX_STATUS_FILTER, 'pending')
 })

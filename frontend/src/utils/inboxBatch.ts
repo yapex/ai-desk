@@ -1,5 +1,7 @@
 import type { InboxBatchAction, InboxReviewStatus } from '../types/index.ts'
 
+export const DEFAULT_INBOX_STATUS_FILTER: 'all' | InboxReviewStatus = 'pending'
+
 export interface BatchableInboxDoc {
   doc_id: string
   review_status?: InboxReviewStatus
