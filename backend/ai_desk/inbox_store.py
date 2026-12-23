@@ -321,6 +321,11 @@ class InboxStore:
         raw_bytes_len = len(content.encode("utf-8"))
         if raw_bytes_len > self.settings.inbox_max_content_bytes:
             raise PayloadTooLargeError("Document content exceeds max_content_bytes")
+        leading = content.lstrip("\ufeff").lstrip()
+        if leading.startswith("%PDF-") or "\x00" in content[:4096]:
+            raise InvalidDocumentError(
+                "检测到原始 PDF 或二进制内容，不能按纯文本投稿，请通过文件上传接口（/api/docs/upload）上传原件"
+            )
 
         norm_backend: str | None = None
         if companion_backend is not None and str(companion_backend).strip():

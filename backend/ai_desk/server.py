@@ -23,7 +23,7 @@ mimetypes.add_type("application/octet-stream", ".bcmap")
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -74,6 +74,7 @@ from .gemini_dock_bridge import (
     get_gemini_dock_scheduler_snapshot,
 )
 from .inbox_ingest import execute_inbox_ingest, plan_inbox_ingest
+from .inbox_pdf import extract_pdf_bytes_to_markdown, is_pdf_bytes
 from .inbox_store import (
     AccessDeniedError,
     DocumentNotFoundError,
@@ -497,6 +498,7 @@ def create_app(
     research_l0_gate_fn: Callable[[Settings, str, Path], Awaitable[dict[str, Any]]] | None = None,
     qa_deep_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     vic_screen_llm_fn: VicScreenLlmFn | None = None,
+    mineru_transport: httpx.BaseTransport | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -2408,6 +2410,74 @@ def create_app(
             companion_backend=req.companion_backend,
             geminidock_meta=req.geminidock_meta,
             ingest_meta=req.ingest_meta,
+        )
+
+    @app.post("/api/docs/upload")
+    async def upload_doc(
+        file: UploadFile = File(...),
+        title: str = Form(default=""),
+        source_hint: str = Form(default="网页端上传"),
+        format: str = Form(default="auto"),
+        parse_mode: str = Form(default="auto"),
+    ) -> dict[str, Any]:
+        raw = await file.read(cfg.inbox_max_content_bytes + 1)
+        if not raw:
+            raise InvalidDocumentError("上传文件为空")
+        if len(raw) > cfg.inbox_max_content_bytes:
+            raise PayloadTooLargeError("上传文件超过大小上限")
+
+        filename = Path((file.filename or "upload").strip()).name or "upload"
+        ext = Path(filename).suffix.lower()
+        title_override = title.strip()
+        base_hint = source_hint.strip() or "网页端上传"
+
+        if ext == ".pdf" or is_pdf_bytes(raw):
+            res = await asyncio.to_thread(
+                extract_pdf_bytes_to_markdown,
+                raw,
+                filename=filename,
+                settings=cfg,
+                parse_mode=parse_mode,
+                mineru_transport=mineru_transport,
+            )
+            resolved_title = title_override or Path(filename).stem.strip() or res["title"]
+            eff_hint = f"{base_hint} · {res['source_hint_suffix']}"
+            return inbox.submit_document(
+                content=res["markdown"],
+                format="markdown",
+                title=resolved_title,
+                source_hint=eff_hint,
+                ingest_meta={
+                    "source_filename": filename,
+                    "pdf_page_count": res["page_count"],
+                    "pdf_engine": res["engine"],
+                },
+            )
+
+        if ext in {".md", ".markdown", ".html", ".htm", ".txt"}:
+            if b"\x00" in raw[:4096]:
+                raise InvalidDocumentError("检测到二进制内容，请上传有效的纯文本或 PDF 文档")
+            try:
+                text_content = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                try:
+                    text_content = raw.decode("gb18030")
+                except UnicodeDecodeError as exc:
+                    raise InvalidDocumentError("无法识别该文本文件的字符编码") from exc
+            resolved_title = title_override or Path(filename).stem.strip() or None
+            eff_fmt = format
+            if eff_fmt == "auto":
+                eff_fmt = "html" if ext in {".html", ".htm"} else "markdown"
+            return inbox.submit_document(
+                content=text_content,
+                format=eff_fmt,
+                title=resolved_title,
+                source_hint=base_hint,
+                ingest_meta={"source_filename": filename},
+            )
+
+        raise InvalidDocumentError(
+            f"暂不支持直接上传「{filename}」，当前支持 .pdf / .md / .html / .txt"
         )
 
     @app.get("/api/docs")

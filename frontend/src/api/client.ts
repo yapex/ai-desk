@@ -348,6 +348,23 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  uploadInboxFile: (payload: {
+    file: File
+    title?: string
+    source_hint?: string
+    parse_mode?: 'auto' | 'pymupdf' | 'mineru'
+  }) => {
+    const formData = new FormData()
+    formData.append('file', payload.file)
+    if (payload.title) formData.append('title', payload.title)
+    if (payload.source_hint) formData.append('source_hint', payload.source_hint)
+    formData.append('parse_mode', payload.parse_mode || 'auto')
+    return reqJson<InboxDoc>('/api/docs/upload', {
+      method: 'POST',
+      body: formData,
+    })
+  },
+
   updateInboxDoc: (
     docId: string,
     payload: { pinned?: boolean; title?: string; review_status?: InboxReviewStatus }

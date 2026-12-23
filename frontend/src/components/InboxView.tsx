@@ -109,6 +109,8 @@ export function InboxView({
   const [importTitle, setImportTitle] = useState('')
   const [importFormat, setImportFormat] = useState<'auto' | 'markdown' | 'html'>('auto')
   const [importContent, setImportContent] = useState('')
+  const [selectedPdfFile, setSelectedPdfFile] = useState<File | null>(null)
+  const [pdfParseMode, setPdfParseMode] = useState<'auto' | 'pymupdf' | 'mineru'>('auto')
   const [submitting, setSubmitting] = useState(false)
   const [importErr, setImportErr] = useState<string | null>(null)
   const [actionErr, setActionErr] = useState<string | null>(null)
@@ -230,35 +232,71 @@ export function InboxView({
     }
   }
 
+  const formatFileSize = (bytes: number) => {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${bytes} B`
+  }
+
   const handleFilePick = async (file: File | undefined) => {
     if (!file) return
-    const text = await file.text()
-    setImportContent(text)
-    if (!importTitle.trim()) {
-      setImportTitle(file.name.replace(/\.(md|markdown|html|htm|txt)$/i, ''))
+    const name = file.name || ''
+    const isPdf = /\.pdf$/i.test(name) || file.type === 'application/pdf'
+    if (isPdf) {
+      setSelectedPdfFile(file)
+      setImportContent('')
+      setImportErr(null)
+      setActionErr(null)
+      setImportFormat('markdown')
+      setImportTitle(name.replace(/\.pdf$/i, '').trim())
+      setImportOpen(true)
+      return
     }
-    if (/\.html?$/i.test(file.name)) setImportFormat('html')
-    else if (/\.(md|markdown|txt)$/i.test(file.name)) setImportFormat('markdown')
-    setImportOpen(true)
+    if (/\.(md|markdown|html|htm|txt)$/i.test(name)) {
+      setSelectedPdfFile(null)
+      setImportErr(null)
+      setActionErr(null)
+      const text = await file.text()
+      setImportContent(text)
+      if (!importTitle.trim()) {
+        setImportTitle(name.replace(/\.(md|markdown|html|htm|txt)$/i, ''))
+      }
+      if (/\.html?$/i.test(name)) setImportFormat('html')
+      else setImportFormat('markdown')
+      setImportOpen(true)
+      return
+    }
+    const msg = `暂不支持直接导入「${name}」，当前支持 .pdf / .md / .html / .txt`
+    setActionErr(msg)
+    if (importOpen) setImportErr(msg)
   }
 
   const handleSubmitImport = async () => {
-    if (!importContent.trim()) {
-      setImportErr('请先粘贴内容或选择本地 HTML / Markdown 文件')
+    if (!selectedPdfFile && !importContent.trim()) {
+      setImportErr('请先选择 PDF 文件、粘贴内容，或选择本地 HTML / Markdown 文件')
       return
     }
     setSubmitting(true)
     setImportErr(null)
     try {
-      const created = await api.submitInboxDoc({
-        title: importTitle.trim() || undefined,
-        format: importFormat,
-        content: importContent,
-        source_hint: '网页端手动投稿',
-      })
+      const created = selectedPdfFile
+        ? await api.uploadInboxFile({
+            file: selectedPdfFile,
+            title: importTitle.trim() || undefined,
+            source_hint: '网页端拖拽/上传 PDF',
+            parse_mode: pdfParseMode,
+          })
+        : await api.submitInboxDoc({
+            title: importTitle.trim() || undefined,
+            format: importFormat,
+            content: importContent,
+            source_hint: '网页端手动投稿',
+          })
       setImportOpen(false)
       setImportTitle('')
       setImportContent('')
+      setSelectedPdfFile(null)
+      setPdfParseMode('auto')
       await onRefreshList(searchQ, statusFilter)
       onSelectDoc(created.doc_id)
     } catch (err) {
@@ -617,7 +655,7 @@ export function InboxView({
                 ))}
               </div>
               <span className="text-[11px] opacity-55">
-                支持拖拽 `.md` / `.html` 文件到此投稿，审核通过后一键合规入库
+                支持拖拽 `.pdf` / `.md` / `.html` 文件到此投稿，审核通过后一键合规入库
               </span>
             </div>
 
@@ -823,12 +861,20 @@ export function InboxView({
               borderColor: 'var(--wd-border)',
             }}
             onClick={(e) => e.stopPropagation()}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault()
+              void handleFilePick(e.dataTransfer.files?.[0])
+            }}
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold">投稿 / 导入报告到收件箱（审阅后入库）</h3>
               <button
                 type="button"
-                onClick={() => setImportOpen(false)}
+                onClick={() => {
+                  setImportOpen(false)
+                  setSelectedPdfFile(null)
+                }}
                 className="rounded-lg p-1 opacity-60 hover:bg-black/5"
               >
                 <X className="h-4 w-4" />
@@ -841,19 +887,21 @@ export function InboxView({
                 value={importTitle}
                 onChange={(e) => setImportTitle(e.target.value)}
                 placeholder="可选标题（留空自动识别）"
-                className="col-span-2 rounded-lg border px-3 py-1.5 text-xs outline-none"
+                className={`${selectedPdfFile ? 'col-span-3' : 'col-span-2'} rounded-lg border px-3 py-1.5 text-xs outline-none`}
                 style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
               />
-              <select
-                value={importFormat}
-                onChange={(e) => setImportFormat(e.target.value as 'auto' | 'markdown' | 'html')}
-                className="rounded-lg border px-2 py-1.5 text-xs outline-none"
-                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-              >
-                <option value="auto">自动识别格式</option>
-                <option value="markdown">Markdown</option>
-                <option value="html">HTML</option>
-              </select>
+              {!selectedPdfFile && (
+                <select
+                  value={importFormat}
+                  onChange={(e) => setImportFormat(e.target.value as 'auto' | 'markdown' | 'html')}
+                  className="rounded-lg border px-2 py-1.5 text-xs outline-none"
+                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                >
+                  <option value="auto">自动识别格式</option>
+                  <option value="markdown">Markdown</option>
+                  <option value="html">HTML</option>
+                </select>
+              )}
             </div>
 
             <label
@@ -861,30 +909,75 @@ export function InboxView({
               style={{ borderColor: 'var(--wd-border)' }}
             >
               <Upload className="h-4 w-4" />
-              <span>选择本地 .md / .html 文件，或在下方直接粘贴全文</span>
+              <span>选择本地 .pdf / .md / .html 文件，或在下方直接粘贴全文</span>
               <input
                 type="file"
-                accept=".md,.markdown,.html,.htm,.txt"
+                accept=".pdf,.md,.markdown,.html,.htm,.txt,application/pdf"
                 className="hidden"
-                onChange={(e) => void handleFilePick(e.target.files?.[0])}
+                onChange={(e) => {
+                  void handleFilePick(e.target.files?.[0])
+                  e.target.value = ''
+                }}
               />
             </label>
 
-            <textarea
-              rows={8}
-              value={importContent}
-              onChange={(e) => setImportContent(e.target.value)}
-              placeholder="在此粘贴 Markdown 或完整 HTML..."
-              className="w-full rounded-xl border p-3 font-mono text-xs outline-none"
-              style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-            />
+            {selectedPdfFile ? (
+              <div
+                className="space-y-3 rounded-xl border p-3.5 text-xs"
+                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <FileText className="h-4 w-4 shrink-0 text-blue-600" />
+                    <span className="truncate font-semibold">{selectedPdfFile.name}</span>
+                    <span className="shrink-0 opacity-60">{formatFileSize(selectedPdfFile.size)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPdfFile(null)}
+                    className="shrink-0 rounded-md px-2 py-0.5 text-[11px] opacity-70 hover:bg-black/5 hover:opacity-100"
+                  >
+                    移除
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-[11px] opacity-70" htmlFor="inbox-pdf-parse-mode">
+                    PDF 解析方式
+                  </label>
+                  <select
+                    id="inbox-pdf-parse-mode"
+                    value={pdfParseMode}
+                    onChange={(e) =>
+                      setPdfParseMode(e.target.value as 'auto' | 'pymupdf' | 'mineru')
+                    }
+                    className="rounded-lg border px-2 py-1 text-xs outline-none"
+                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                  >
+                    <option value="auto">智能解析（极速提取，扫描件自动 MinerU）</option>
+                    <option value="mineru">强制 MinerU 深度排版/OCR</option>
+                  </select>
+                </div>
+              </div>
+            ) : (
+              <textarea
+                rows={8}
+                value={importContent}
+                onChange={(e) => setImportContent(e.target.value)}
+                placeholder="在此粘贴 Markdown 或完整 HTML..."
+                className="w-full rounded-xl border p-3 font-mono text-xs outline-none"
+                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+              />
+            )}
 
             {importErr && <div className="text-xs text-red-500">{importErr}</div>}
 
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setImportOpen(false)}
+                onClick={() => {
+                  setImportOpen(false)
+                  setSelectedPdfFile(null)
+                }}
                 className="rounded-lg border px-3 py-1.5 text-xs"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
@@ -897,7 +990,11 @@ export function InboxView({
                 className="rounded-lg px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                 style={{ backgroundColor: 'var(--wd-accent)' }}
               >
-                {submitting ? '提交中...' : '投稿并打开审阅'}
+                {submitting
+                  ? selectedPdfFile
+                    ? '正在解析 PDF 并投稿...'
+                    : '提交中...'
+                  : '投稿并打开审阅'}
               </button>
             </div>
           </div>
