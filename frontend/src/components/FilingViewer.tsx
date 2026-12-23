@@ -8,6 +8,7 @@ import {
   FileSpreadsheet,
   Layers,
   Loader2,
+  Maximize2,
   PanelLeft,
   Play,
   RotateCcw,
@@ -32,6 +33,7 @@ import type {
   ReaderPrefs,
 } from '../types'
 import { MarkdownArticle } from './MarkdownArticle'
+import { computePdfFitWidthScale } from '../utils/pdfScale'
 import { FilingAnnotationPopover } from './filing/FilingAnnotationPopover'
 import { FilingScanOverviewModal } from './filing/FilingScanOverviewModal'
 import { PdfPageCanvas, pdfjsLib } from './filing/PdfPageCanvas'
@@ -135,8 +137,13 @@ export function FilingViewer({
   const [textContent, setTextContent] = useState<string>('')
   const [loadingText, setLoadingText] = useState(false)
 
+  const [zoomMode, setZoomMode] = useState<'fit-width' | 'manual'>('fit-width')
+  const [basePageSize, setBasePageSize] = useState<{ width: number; height: number }>({
+    width: 595,
+    height: 842,
+  })
   const [scale, setScale] = useState(() =>
-    typeof window !== 'undefined' && window.innerWidth < 768 ? 0.85 : 1.15
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 0.65 : 1.25
   )
   const [currentPage, setCurrentPage] = useState(1)
   const [pageInput, setPageInput] = useState('1')
@@ -307,6 +314,8 @@ export function FilingViewer({
     setMdMeta(null)
     setQueueProgress(null)
     setViewMode('markdown')
+    setZoomMode('fit-width')
+    setBasePageSize({ width: 595, height: 842 })
     setCurrentPage(1)
     setPageInput('1')
     setSelectionPopup(null)
@@ -384,7 +393,17 @@ export function FilingViewer({
     })
     pdfTaskRef.current = task
     task.promise
-      .then((doc: any) => {
+      .then(async (doc: any) => {
+        if (pdfTaskRef.current !== task) return
+        try {
+          const p1 = await doc.getPage(1)
+          const baseVp = p1.getViewport({ scale: 1 })
+          if (pdfTaskRef.current === task && baseVp?.width > 0 && baseVp?.height > 0) {
+            setBasePageSize({ width: baseVp.width, height: baseVp.height })
+          }
+        } catch {
+          // keep default A4 page size if page 1 probe fails
+        }
         if (pdfTaskRef.current === task) {
           setPdfDoc(doc)
           setPdfLoading(false)
@@ -399,6 +418,32 @@ export function FilingViewer({
         }
       })
   }, [material.rel_path, material.kind, viewMode])
+
+  // Auto fit-to-width observer: tracks container resizes, sidebar toggles, and orientation changes.
+  useEffect(() => {
+    if (material.kind !== 'pdf' || viewMode !== 'pdf' || zoomMode !== 'fit-width') return
+    const el = scrollContainerRef.current
+    if (!el) return
+
+    const recompute = () => {
+      const cs = window.getComputedStyle(el)
+      const padL = parseFloat(cs.paddingLeft) || 0
+      const padR = parseFloat(cs.paddingRight) || 0
+      const availW = el.clientWidth - padL - padR - 4
+      if (availW <= 0) return
+      const next = computePdfFitWidthScale(availW, basePageSize.width, { min: 0.4, max: 3.0 })
+      setScale((prev) => (Math.abs(prev - next) >= 0.005 ? next : prev))
+    }
+
+    recompute()
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', recompute)
+      return () => window.removeEventListener('resize', recompute)
+    }
+    const ro = new ResizeObserver(recompute)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [material.kind, viewMode, zoomMode, basePageSize.width])
 
   useEffect(() => {
     if (material.kind !== 'pdf' || viewMode !== 'pdf' || !wikiId) return
@@ -824,7 +869,10 @@ export function FilingViewer({
               </button>
               <button
                 type="button"
-                onClick={() => setViewMode('pdf')}
+                onClick={() => {
+                  setZoomMode('fit-width')
+                  setViewMode('pdf')
+                }}
                 className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
                   viewMode === 'pdf' ? 'bg-amber-600 text-white' : 'opacity-70 hover:opacity-100'
                 }`}
@@ -898,12 +946,15 @@ export function FilingViewer({
               </form>
 
               <div
-                className="hidden sm:flex items-center rounded-lg border"
+                className="flex items-center rounded-lg border"
                 style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
               >
                 <button
                   type="button"
-                  onClick={() => setScale((s) => Math.max(0.6, +(s - 0.15).toFixed(2)))}
+                  onClick={() => {
+                    setZoomMode('manual')
+                    setScale((s) => Math.max(0.4, +(s - 0.15).toFixed(2)))
+                  }}
                   className="p-1.5 hover:bg-black/5"
                   title="缩小"
                 >
@@ -914,11 +965,28 @@ export function FilingViewer({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setScale((s) => Math.min(2.2, +(s + 0.15).toFixed(2)))}
+                  onClick={() => {
+                    setZoomMode('manual')
+                    setScale((s) => Math.min(3.0, +(s + 0.15).toFixed(2)))
+                  }}
                   className="p-1.5 hover:bg-black/5"
                   title="放大"
                 >
                   <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoomMode('fit-width')}
+                  className={`flex items-center gap-1 border-l px-2 py-1 text-[11px] font-medium transition-colors ${
+                    zoomMode === 'fit-width'
+                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                      : 'opacity-70 hover:bg-black/5 hover:opacity-100'
+                  }`}
+                  style={{ borderColor: 'var(--wd-border)' }}
+                  title="自动撑满可视区域宽度"
+                >
+                  <Maximize2 className="h-3 w-3" />
+                  <span className="hidden sm:inline">适宽</span>
                 </button>
               </div>
 
@@ -1172,7 +1240,11 @@ export function FilingViewer({
 
       <div
         ref={scrollContainerRef}
-        className="flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+        className={`flex-1 ${
+          material.kind === 'pdf' && viewMode === 'pdf'
+            ? 'overflow-auto px-1.5 py-2 sm:px-3 sm:py-3'
+            : 'overflow-y-auto px-3 py-4 sm:px-6'
+        }`}
         style={{ backgroundColor: 'var(--wd-bg)' }}
       >
         {pdfError && (
@@ -1196,6 +1268,7 @@ export function FilingViewer({
                   pdf={pdfDoc}
                   pageNumber={pg}
                   scale={scale}
+                  defaultPageSize={basePageSize}
                   annotations={annotationsByPage[pg] || []}
                   showHighlights={showHighlights}
                   selectedAnnId={activePopover?.ann.id || null}

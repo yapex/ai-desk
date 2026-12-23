@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import { Sparkles } from 'lucide-react'
 import type { FilingAnnotation } from '../../types'
+import { computeSafeCanvasDpr } from '../../utils/pdfScale'
 import { CAT_META } from './constants'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -13,6 +14,7 @@ export interface PdfPageCanvasProps {
   pdf: any
   pageNumber: number
   scale: number
+  defaultPageSize?: { width: number; height: number }
   annotations: FilingAnnotation[]
   showHighlights: boolean
   selectedAnnId: string | null
@@ -25,6 +27,7 @@ export function PdfPageCanvas({
   pdf,
   pageNumber,
   scale,
+  defaultPageSize,
   annotations,
   showHighlights,
   selectedAnnId,
@@ -32,14 +35,25 @@ export function PdfPageCanvas({
   onVisibleRatio,
   onTextSelected,
 }: PdfPageCanvasProps) {
+  const baseW = defaultPageSize?.width || 595
+  const baseH = defaultPageSize?.height || 842
   const wrapperRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const textLayerRef = useRef<HTMLDivElement>(null)
   const [inView, setInView] = useState(pageNumber <= 3)
   const [dims, setDims] = useState<{ w: number; h: number }>({
-    w: Math.round(595 * scale),
-    h: Math.round(842 * scale),
+    w: Math.round(baseW * scale),
+    h: Math.round(baseH * scale),
   })
+
+  useEffect(() => {
+    if (!inView) {
+      setDims({
+        w: Math.round(baseW * scale),
+        h: Math.round(baseH * scale),
+      })
+    }
+  }, [inView, baseW, baseH, scale])
 
   useEffect(() => {
     const el = wrapperRef.current
@@ -76,7 +90,7 @@ export function PdfPageCanvas({
 
         const canvas = canvasRef.current
         if (!canvas) return
-        const dpr = Math.min(window.devicePixelRatio || 1, 2.2)
+        const dpr = computeSafeCanvasDpr(viewport.width, viewport.height, window.devicePixelRatio || 1)
         canvas.width = Math.floor(viewport.width * dpr)
         canvas.height = Math.floor(viewport.height * dpr)
         canvas.style.width = `${viewport.width}px`
