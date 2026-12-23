@@ -44,6 +44,18 @@ export function ResearchReportView({
   const activeDoc =
     data?.reports.find((r) => `${r.key}:${r.filename}` === activeKey) || data?.reports[0] || null
 
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const selObj = window.getSelection()
+      const sel = selObj?.toString().trim() || ''
+      if (!selObj || selObj.isCollapsed || sel.length < 6) {
+        setSelectionText('')
+      }
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => document.removeEventListener('selectionchange', onSelectionChange)
+  }, [])
+
   const handleMouseUp = () => {
     const sel = window.getSelection()?.toString().trim() || ''
     if (sel.length >= 6 && sel.length <= 500) {
@@ -167,6 +179,7 @@ export function ResearchReportView({
       {selectionText && (
         <button
           type="button"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             onOpenAi(selectionText, '')
             setSelectionText('')

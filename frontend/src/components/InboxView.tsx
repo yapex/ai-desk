@@ -195,6 +195,11 @@ export function InboxView({
     const onSelectionChange = () => {
       if (window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches) {
         captureRangeSelection(window.getSelection(), mdRef.current, null)
+      } else {
+        const sel = window.getSelection()
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0 || sel.toString().trim().length < 2) {
+          setSelectionPopup(null)
+        }
       }
     }
     document.addEventListener('mouseup', onMouseUp)
@@ -218,6 +223,11 @@ export function InboxView({
     const handleSelChange = () => {
       if (window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches) {
         handleSel()
+      } else {
+        const sel = doc.getSelection()
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0 || sel.toString().trim().length < 2) {
+          setSelectionPopup(null)
+        }
       }
     }
     doc.addEventListener('mouseup', handleSel)
@@ -817,6 +827,7 @@ export function InboxView({
       {/* Desktop Floating Selection Capsule (Markdown + HTML iframe) */}
       {activeDoc && selectionPopup && (
         <div
+          onMouseDown={(e) => e.preventDefault()}
           className="fixed z-40 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border px-2 py-1 shadow-xl"
           style={{
             left: selectionPopup.x,

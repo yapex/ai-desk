@@ -21,6 +21,7 @@ export interface PdfPageCanvasProps {
   onSelectAnn: (ann: FilingAnnotation, anchorRect: DOMRect | null) => void
   onVisibleRatio: (pageNumber: number, ratio: number) => void
   onTextSelected: (quote: string, pageNumber: number, rect: DOMRect | null) => void
+  onSelectionCleared?: () => void
 }
 
 export function PdfPageCanvas({
@@ -34,6 +35,7 @@ export function PdfPageCanvas({
   onSelectAnn,
   onVisibleRatio,
   onTextSelected,
+  onSelectionCleared,
 }: PdfPageCanvasProps) {
   const baseW = defaultPageSize?.width || 595
   const baseH = defaultPageSize?.height || 842
@@ -144,13 +146,19 @@ export function PdfPageCanvas({
 
   const handleMouseUp = () => {
     const sel = window.getSelection()
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      onSelectionCleared?.()
+      return
+    }
     const wrapper = wrapperRef.current
     if (!wrapper) return
     const range = sel.getRangeAt(0)
     if (!wrapper.contains(range.commonAncestorContainer)) return
     const text = sel.toString().trim()
-    if (text.length < 2) return
+    if (text.length < 2) {
+      onSelectionCleared?.()
+      return
+    }
     onTextSelected(text.slice(0, 1200), pageNumber, range.getBoundingClientRect())
   }
 

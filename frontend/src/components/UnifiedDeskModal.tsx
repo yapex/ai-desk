@@ -117,7 +117,7 @@ interface UnifiedDeskModalProps {
   onOpenWritebackRun?: (runId: string) => void
   onOpenRoutingSettings: () => void
   onNotifyToast: (msg: string, actionLabel?: string, onAction?: () => void) => void
-  onAskSelectionFromFab: () => void
+  onAskSelectionFromFab: (overrideQuote?: string) => void
 }
 
 function getSlotLabel(config: AppConfig | null, slot: LLMTaskSlot): string {
@@ -210,6 +210,7 @@ export function UnifiedDeskModal({
   onNotifyToast,
   onAskSelectionFromFab,
 }: UnifiedDeskModalProps) {
+  const tapSelectionRef = useRef<{ text: string; ts: number } | null>(null)
   const [composerInput, setComposerInput] = useState('')
   const [searchMode, setSearchMode] = useState<'auto' | 'zg' | 'lexical'>('auto')
   const [searchLoading, setSearchLoading] = useState(false)
@@ -3007,10 +3008,26 @@ export function UnifiedDeskModal({
 
           <button
             type="button"
-            onClick={() => {
+            onPointerDown={() => {
               if (coarseSelection) {
+                tapSelectionRef.current = { text: coarseSelection, ts: Date.now() }
+              } else {
+                tapSelectionRef.current = null
+              }
+            }}
+            onMouseDown={(e) => {
+              if (coarseSelection) e.preventDefault()
+            }}
+            onClick={() => {
+              const saved =
+                tapSelectionRef.current && Date.now() - tapSelectionRef.current.ts <= 600
+                  ? tapSelectionRef.current.text
+                  : ''
+              tapSelectionRef.current = null
+              const activeQuote = coarseSelection || saved
+              if (activeQuote) {
                 setMultiListOpen(false)
-                onAskSelectionFromFab()
+                onAskSelectionFromFab(activeQuote)
               } else if (fabState.hasMultiTasks) {
                 setMultiListOpen((v) => !v)
               } else if (hasReturnAnchor && onReturnToQaAnchor) {

@@ -663,6 +663,11 @@ export function FilingViewer({
     }
   }, [])
 
+  const clearSelectionUi = useCallback(() => {
+    setSelectionPopup(null)
+    onSelectionChangeCoarseRef.current?.('', 0)
+  }, [])
+
   const isMarkdownOrTextMode =
     (material.kind === 'pdf' && viewMode === 'markdown') ||
     material.kind === 'transcript' ||
@@ -670,29 +675,46 @@ export function FilingViewer({
     material.ext === '.txt'
 
   useEffect(() => {
-    if (!isMarkdownOrTextMode) return
+    clearSelectionUi()
+  }, [viewMode, clearSelectionUi])
+
+  useEffect(() => {
     const onSelectionChange = () => {
-      const container = mdArticleRef.current
-      if (!container) return
       const isCoarse = window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches
       const sel = window.getSelection()
       if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-        if (isCoarse) onSelectionChangeCoarseRef.current?.('', 0)
-        else setSelectionPopup(null)
+        clearSelectionUi()
+        return
+      }
+      const range = sel.getRangeAt(0)
+      const text = sel.toString().trim()
+      if (text.length < 2) {
+        clearSelectionUi()
         return
       }
       if (!isCoarse) return
-      if (!container.contains(sel.getRangeAt(0).commonAncestorContainer)) return
-      const text = sel.toString().trim()
-      if (text.length < 2) {
-        onSelectionChangeCoarseRef.current?.('', 0)
+
+      const node = range.commonAncestorContainer
+      const elem = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement
+      if (material.kind === 'pdf' && viewMode === 'pdf') {
+        const scroller = scrollContainerRef.current
+        if (!scroller || !scroller.contains(node)) return
+        const pageEl = elem?.closest?.('[id^="pdf-page-"]')
+        const match = pageEl?.id?.match(/^pdf-page-(\d+)$/)
+        const pg = match ? parseInt(match[1], 10) : currentPage
+        onSelectionChangeCoarseRef.current?.(text.slice(0, 1200), pg)
         return
       }
-      onSelectionChangeCoarseRef.current?.(text.slice(0, 1200), 0)
+
+      if (isMarkdownOrTextMode) {
+        const container = mdArticleRef.current
+        if (!container || !container.contains(node)) return
+        onSelectionChangeCoarseRef.current?.(text.slice(0, 1200), 0)
+      }
     }
     document.addEventListener('selectionchange', onSelectionChange)
     return () => document.removeEventListener('selectionchange', onSelectionChange)
-  }, [isMarkdownOrTextMode])
+  }, [material.kind, viewMode, isMarkdownOrTextMode, currentPage, clearSelectionUi])
 
   const openAnnotationPopover = useCallback(
     (ann: FilingAnnotation, rect: DOMRect | null) => {
@@ -764,6 +786,11 @@ export function FilingViewer({
     const handleSelChange = () => {
       if (window.matchMedia('(pointer: coarse), (any-pointer: coarse)').matches) {
         check()
+      } else {
+        const sel = doc.getSelection()
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0 || sel.toString().trim().length < 2) {
+          clearSelectionUi()
+        }
       }
     }
     doc.addEventListener('mouseup', check)
@@ -1275,6 +1302,7 @@ export function FilingViewer({
                   onSelectAnn={openAnnotationPopover}
                   onVisibleRatio={handleVisibleRatio}
                   onTextSelected={handlePdfTextSelected}
+                  onSelectionCleared={clearSelectionUi}
                 />
               ))}
           </>
@@ -1412,6 +1440,7 @@ export function FilingViewer({
 
       {selectionPopup && (
         <div
+          onMouseDown={(e) => e.preventDefault()}
           className="fixed z-40 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border px-2 py-1 shadow-xl"
           style={{
             left: selectionPopup.x,

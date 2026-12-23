@@ -1974,7 +1974,9 @@ export default function App() {
           setSettingsOpen(true)
         }}
         onNotifyToast={notifyToast}
-        onAskSelectionFromFab={() => handleAskSelection(coarseSelection)}
+        onAskSelectionFromFab={(overrideQuote) =>
+          handleAskSelection(overrideQuote || coarseSelection)
+        }
       />
 
       {/* Lazy-Loaded Modals */}
