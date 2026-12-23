@@ -11,7 +11,7 @@ from typing import Any
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8785
-DEFAULT_AI_MODE = "t3"
+DEFAULT_AI_MODE = "pi"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_T3_PROVIDER = "antigravity"
@@ -68,10 +68,11 @@ GEMINI_MODEL_OPTIONS: list[dict[str, str]] = [
     {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro Preview"},
 ]
 
-LLM_PROTOCOLS: tuple[str, ...] = ("t3", "gemini_dock", "openai_compatible", "anthropic", "gemini")
+LLM_PROTOCOLS: tuple[str, ...] = ("pi", "gemini_dock", "openai_compatible", "anthropic", "gemini", "t3")
 LLM_TASK_SLOTS: tuple[str, ...] = ("overview", "qa", "research", "writeback", "annotate")
-WEB_RESEARCH_PROTOCOLS: tuple[str, ...] = ("gemini_dock", "t3", "gemini")
-LLM_REASONING_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high")
+WEB_RESEARCH_PROTOCOLS: tuple[str, ...] = ("gemini_dock", "pi", "gemini", "t3")
+LLM_REASONING_EFFORTS: tuple[str, ...] = ("", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+PI_THINKING_OPTIONS: tuple[str, ...] = ("", "off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 FILING_SCAN_MODES: tuple[str, ...] = ("sliding_window", "full_doc_on_open", "manual")
 FILING_CATEGORIES: tuple[str, ...] = ("corroborate", "falsify", "drift", "risk")
@@ -102,16 +103,50 @@ DEFAULT_INVEST_SKILLS: tuple[str, ...] = (
     "earnings-teardown",
 )
 
+DEFAULT_PI_AGENT_CONFIG: dict[str, Any] = {
+    "provider": DEFAULT_PI_PROVIDER,
+    "model": DEFAULT_PI_MODEL,
+    "thinking": DEFAULT_PI_THINKING,
+    "fallback_provider": DEFAULT_PI_FALLBACK_PROVIDER,
+    "fallback_model": DEFAULT_PI_FALLBACK_MODEL,
+    "auto_fallback": True,
+    "skills": list(DEFAULT_INVEST_SKILLS),
+    "read_only_tools_for_qa": True,
+    "heartbeat_timeout_sec": 180,
+}
+
+_INVEST_SKILL_LABELS: dict[str, str] = {
+    "invest-shared": "共享契约与字段字典",
+    "data-pipeline": "三市场数据与原件备料",
+    "3r-framework": "3R 护城河与估值清单",
+    "risk-scan": "财报排雷与偿债核查",
+    "earnings-teardown": "季报/年报拆解",
+    "analysis-principles": "投资分析共通原则",
+    "company-primary-sourcing": "一手材料与电话会溯源",
+    "earnings-call-transcript": "财报电话会纪要",
+    "retail-store-economics": "零售单店经济模型",
+    "drawdown-triage": "历史回撤王子落难筛查",
+}
+
 LLM_PROVIDER_TEMPLATES: list[dict[str, Any]] = [
     {
-        "id": "t3",
-        "label": "T3 Code（本机免配）",
-        "protocol": "t3",
+        "id": "pi",
+        "label": "专属 Pi Agent（本机隔离）",
+        "protocol": "pi",
         "base_url": "",
-        "default_model": DEFAULT_T3_MODEL,
+        "default_provider": DEFAULT_PI_PROVIDER,
+        "default_model": DEFAULT_PI_MODEL,
+        "reasoning_effort": DEFAULT_PI_THINKING,
         "requires_api_key": False,
-        "suggested_models": [DEFAULT_T3_MODEL, "gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5"],
-        "hint": "直接调用本机 T3 Code，无需 API Key",
+        "suggested_models": [
+            "gemini-helium",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "group/routine",
+            "group/senior",
+        ],
+        "hint": "调用 AI Desk 专属隔离 Pi Agent（独立会话与 Skill 白名单，支持 Google AI Ultra 与 Magpie 自动降级）",
     },
     {
         "id": "gemini_dock",
@@ -348,6 +383,103 @@ def load_t3_model_catalog() -> list[dict[str, Any]]:
             except (OSError, json.JSONDecodeError):
                 pass
     return default_t3_model_catalog()
+
+
+def load_pi_model_catalog(auth_file: Path | None = None) -> list[dict[str, Any]]:
+    """Return available Pi Agent providers & models (google-ai-ultra + local ~/.pi/agent/models.json)."""
+    catalog: list[dict[str, Any]] = [
+        {
+            "provider": "google-ai-ultra",
+            "label": "Google AI Ultra（OAuth 7天授权）",
+            "models": [
+                {"id": "gemini-helium", "label": "Gemini Helium（推荐极速）"},
+                {"id": "gemini-4-neon", "label": "Gemini 4 Neon（强推理）"},
+                {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen"},
+                {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon"},
+                {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite"},
+            ],
+        }
+    ]
+    seen_providers: set[str] = {"google-ai-ultra"}
+
+    base_dir = Path(auth_file).parent if auth_file is not None else (Path.home() / ".pi" / "agent")
+    models_json = base_dir / "models.json"
+    loaded_extra = False
+    if models_json.is_file():
+        try:
+            raw = json.loads(models_json.read_text(encoding="utf-8"))
+            provs = raw.get("providers") if isinstance(raw, dict) else {}
+            if isinstance(provs, dict):
+                for pname, pval in provs.items():
+                    if not isinstance(pval, dict) or pname in seen_providers:
+                        continue
+                    ms = [
+                        {
+                            "id": str(m.get("id")),
+                            "label": str(m.get("name") or m.get("id")),
+                        }
+                        for m in (pval.get("models") or [])
+                        if isinstance(m, dict) and m.get("id")
+                    ]
+                    if not ms:
+                        continue
+                    seen_providers.add(pname)
+                    label = (
+                        "Magpie（本机免Key路由组·推荐备用）"
+                        if pname == "magpie"
+                        else pname
+                    )
+                    catalog.append({"provider": pname, "label": label, "models": ms})
+                    loaded_extra = True
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if not loaded_extra and "magpie" not in seen_providers:
+        catalog.append(
+            {
+                "provider": "magpie",
+                "label": "Magpie（本机免Key路由组·推荐备用）",
+                "models": [
+                    {"id": "google/models/gemini-4-helium", "label": "Gemini 4 Helium（Magpie）"},
+                    {"id": "group/senior", "label": "group/senior（深度路由组）"},
+                    {"id": "group/routine", "label": "group/routine（日常路由组）"},
+                    {"id": "deepseek/deepseek-flash", "label": "DeepSeek Flash"},
+                ],
+            }
+        )
+    return catalog
+
+
+def list_available_invest_skills(invest_skills_dir: Path) -> list[dict[str, str]]:
+    """Scan local invest-skills directory for mountable SKILL.md folders."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    root = Path(invest_skills_dir)
+
+    for skill_name in DEFAULT_INVEST_SKILLS:
+        seen.add(skill_name)
+        out.append(
+            {
+                "id": skill_name,
+                "label": _INVEST_SKILL_LABELS.get(skill_name, skill_name),
+                "default": "1",
+            }
+        )
+
+    if root.is_dir():
+        for child in sorted(root.iterdir()):
+            if not child.is_dir() or child.name in seen or child.name.startswith("."):
+                continue
+            if (child / "SKILL.md").is_file():
+                seen.add(child.name)
+                out.append(
+                    {
+                        "id": child.name,
+                        "label": _INVEST_SKILL_LABELS.get(child.name, child.name),
+                        "default": "0",
+                    }
+                )
+    return out
 
 
 def default_wiki_profiles() -> list[dict[str, Any]]:

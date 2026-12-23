@@ -1,8 +1,8 @@
-export type LLMProtocol = 't3' | 'gemini_dock' | 'openai_compatible' | 'anthropic' | 'gemini'
+export type LLMProtocol = 'pi' | 'gemini_dock' | 'openai_compatible' | 'anthropic' | 'gemini' | 't3'
 export type LLMTaskSlot = 'overview' | 'qa' | 'research' | 'writeback' | 'annotate'
 export type QAMode = 'overview' | 'qa' | 'research'
 export type UnifiedModalMode = 'closed' | 'minimized' | 'maximized'
-export type LLMReasoningEffort = '' | 'none' | 'low' | 'medium' | 'high'
+export type LLMReasoningEffort = '' | 'off' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type ReaderTheme = 'warm' | 'clean' | 'dark'
 
 export interface LLMProviderTemplate {
@@ -10,6 +10,7 @@ export interface LLMProviderTemplate {
   label: string
   protocol: LLMProtocol
   base_url: string
+  default_provider?: string
   default_model: string
   requires_api_key: boolean
   reasoning_effort?: LLMReasoningEffort
@@ -95,6 +96,30 @@ export interface T3ProviderCatalog {
   models: T3ModelOption[]
 }
 
+export interface PiAgentConfig {
+  provider: string
+  model: string
+  thinking: LLMReasoningEffort
+  fallback_provider: string
+  fallback_model: string
+  auto_fallback: boolean
+  skills: string[]
+  read_only_tools_for_qa: boolean
+  heartbeat_timeout_sec: number
+}
+
+export interface PiProviderCatalog {
+  provider: string
+  label: string
+  models: { id: string; label: string }[]
+}
+
+export interface PiSkillOption {
+  id: string
+  label: string
+  default: string
+}
+
 export interface AppConfig {
   ai_mode: string
   has_gemini_api_key: boolean
@@ -104,6 +129,10 @@ export interface AppConfig {
   t3_provider: string
   t3_model: string
   t3_options: Record<string, string>
+  pi_provider?: string
+  pi_model?: string
+  pi_thinking?: LLMReasoningEffort
+  pi_agent_config?: PiAgentConfig
   llm_profiles: LLMProfilePublic[]
   default_profile_id: string
   task_routes: LLMTaskRoutes
@@ -113,6 +142,9 @@ export interface AppConfig {
   llm_provider_templates: LLMProviderTemplate[]
   gemini_model_options: { id: string; label: string }[]
   t3_model_catalog: T3ProviderCatalog[]
+  pi_model_catalog?: PiProviderCatalog[]
+  pi_available_skills?: PiSkillOption[]
+  pi_thinking_options?: LLMReasoningEffort[]
   wiki_presets: WikiPreset[]
   inbox_history_limit: number
   inbox_retention_limit: number

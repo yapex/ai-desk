@@ -32,9 +32,12 @@ from pydantic import BaseModel, Field
 from .config import (
     GEMINI_MODEL_OPTIONS,
     LLM_PROVIDER_TEMPLATES,
+    PI_THINKING_OPTIONS,
     WEB_RESEARCH_PROTOCOLS,
     Settings,
     filter_supported_options,
+    list_available_invest_skills,
+    load_pi_model_catalog,
 )
 from .db import DeskStore, utc_now_iso
 from .filing_annotator import FilingAnnotationManager
@@ -91,6 +94,7 @@ from .ir_materials_qa import detect_ir_suggestion
 from .intent_router import classify_desk_intent
 from .nightly_curator import run_nightly_curation
 from .pi_auth import PiAuthExpiredError, PiAuthManager
+from .pi_invest_agent import PiBridgeError, ask_via_pi
 from .research_orchestrator import ResearchOrchestrator
 from .vic_catalog import build_vic_catalog, read_vic_item_detail
 from .vic_screener import VicScreenLlmFn, VicScreenManager
@@ -187,6 +191,7 @@ class UpdateSettingsRequest(BaseModel):
     task_routes: dict[str, str | None] | None = None
     reader_prefs: dict[str, Any] | None = None
     filing_prefs: dict[str, Any] | None = None
+    pi_agent_config: dict[str, Any] | None = None
 
 
 class TestLLMProfileRequest(BaseModel):
@@ -478,6 +483,7 @@ def create_app(
     *,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     t3_show_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_check_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
@@ -502,6 +508,7 @@ def create_app(
         store,
         llm_transport=llm_transport,
         t3_ask_fn=t3_ask_fn,
+        pi_ask_fn=pi_ask_fn,
         gemini_dock_ask_fn=gemini_dock_ask_fn,
     )
     ir_downloader = IrDownloadManager(cfg, runner_fn=ir_download_runner)
@@ -956,6 +963,9 @@ def create_app(
                 "llm_provider_templates": LLM_PROVIDER_TEMPLATES,
                 "gemini_model_options": GEMINI_MODEL_OPTIONS,
                 "t3_model_catalog": cfg.t3_model_catalog,
+                "pi_model_catalog": load_pi_model_catalog(cfg.pi_auth_file),
+                "pi_available_skills": list_available_invest_skills(cfg.invest_skills_dir),
+                "pi_thinking_options": list(PI_THINKING_OPTIONS),
                 "wiki_presets": [
                     {"id": k, "label": v["label"], "prompt": v["prompt"]}
                     for k, v in WIKI_PRESETS.items()
@@ -979,14 +989,16 @@ def create_app(
             store.save_reader_prefs(req.reader_prefs)
         if req.filing_prefs is not None:
             store.save_filing_prefs(req.filing_prefs)
+        if req.pi_agent_config is not None:
+            store.save_pi_agent_config(req.pi_agent_config)
         return await get_settings()
 
     def _resolve_transient_profile(req: TestLLMProfileRequest | ListLLMModelsRequest) -> dict[str, Any]:
         stored = store.get_profile_by_id(req.profile_id) if req.profile_id else None
-        protocol = ((req.protocol or "") or (stored["protocol"] if stored else "t3")).strip()
+        protocol = ((req.protocol or "") or (stored["protocol"] if stored else "pi")).strip()
         clear_key = bool(getattr(req, "clear_api_key", False))
         raw_key = (req.api_key or "").strip()
-        if clear_key or protocol in ("t3", "gemini_dock"):
+        if clear_key or protocol in ("pi", "t3", "gemini_dock"):
             effective_key = ""
         elif raw_key:
             effective_key = raw_key
@@ -997,16 +1009,17 @@ def create_app(
         eff_requires_key = (
             req_requires_key
             if req_requires_key is not None
-            else (stored.get("requires_api_key", protocol != "openai_compatible") if stored else protocol != "openai_compatible")
+            else (stored.get("requires_api_key", protocol not in ("pi", "openai_compatible")) if stored else protocol not in ("pi", "openai_compatible"))
         )
         req_model = getattr(req, "model", None)
         req_effort = getattr(req, "reasoning_effort", None)
         req_t3_opts = getattr(req, "t3_options", None)
+        default_prov = cfg.pi_provider if protocol == "pi" else cfg.t3_provider
 
         return {
             "id": req.profile_id or "transient",
             "protocol": protocol,
-            "provider": ((req.provider or "") or (stored.get("provider") if stored else "") or cfg.t3_provider).strip(),
+            "provider": ((req.provider or "") or (stored.get("provider") if stored else "") or default_prov).strip(),
             "model": ((req_model or "") or (stored.get("model") if stored else "")).strip(),
             "base_url": ((req.base_url or "") or (stored.get("base_url") if stored else "")).strip(),
             "api_key": effective_key,
@@ -1030,7 +1043,9 @@ def create_app(
             profile,
             transport=llm_transport,
             t3_ask_fn=t3_ask_fn,
+            pi_ask_fn=pi_ask_fn,
             gemini_dock_check_fn=gemini_dock_check_fn,
+            store=store,
         )
 
     @app.post("/api/llm/models")
@@ -1776,9 +1791,9 @@ def create_app(
 
         def _pick_fast_override_profile() -> dict[str, Any]:
             cand = store.resolve_llm_profile("overview")
-            if cand["protocol"] not in ("t3", "gemini_dock"):
+            if cand["protocol"] not in ("pi", "t3", "gemini_dock"):
                 return cand
-            if profile["protocol"] not in ("t3", "gemini_dock"):
+            if profile["protocol"] not in ("pi", "t3", "gemini_dock"):
                 return profile
             for p in store.get_runtime_ai_config().get("llm_profiles") or []:
                 if p.get("protocol") in ("openai_compatible", "gemini", "anthropic"):
@@ -1806,7 +1821,7 @@ def create_app(
             fast_parts: list[str] = []
             fast_sys = system_instruction + "\n\n【立刻回答模式】请跳过耗时的脚本重算与外网查证，基于当前已掌握的上下文立刻给出结论前置、简洁准确的快速回答。"
             fast_history = [*history_turns, {"role": "user", "content": context_prompt}]
-            if fast_profile["protocol"] not in ("t3", "gemini_dock"):
+            if fast_profile["protocol"] not in ("pi", "t3", "gemini_dock"):
                 async for delta in stream_llm_reply(
                     profile=fast_profile,
                     system_instruction=fast_sys,
@@ -1824,7 +1839,9 @@ def create_app(
                 title=f"立刻回答 · {thread['title'][:24]}",
                 transport=llm_transport,
                 t3_ask_fn=t3_ask_fn,
+                pi_ask_fn=pi_ask_fn,
                 gemini_dock_ask_fn=gemini_dock_ask_fn,
+                store=store,
             )
             if fallback_txt:
                 await event_q.put(("delta", {"text": fallback_txt}))
@@ -1916,6 +1933,107 @@ def create_app(
                         if rep:
                             full_parts.append(rep)
                             await event_q.put(("delta", {"text": rep}))
+                elif protocol == "pi":
+                    pi_cfg = store.get_pi_agent_config()
+                    pi_sid = (
+                        str(t3_tid)
+                        if (t3_tid and str(t3_tid).startswith("pi-"))
+                        else f"pi-qa-{tid_str}"
+                    )
+                    pi_provider = (profile.get("provider") or pi_cfg.get("provider") or cfg.pi_provider).strip()
+                    pi_model = (eff_model or pi_cfg.get("model") or cfg.pi_model).strip()
+                    pi_thinking = str(profile.get("reasoning_effort") or pi_cfg.get("thinking") or cfg.pi_thinking).strip()
+                    pi_skills = tuple(
+                        str(s).strip()
+                        for s in (pi_cfg.get("skills") or ())
+                        if str(s).strip()
+                    )
+                    pi_use_tools = bool(pi_cfg.get("read_only_tools_for_qa", True))
+                    pi_allow_fb = bool(pi_cfg.get("auto_fallback", True))
+
+                    async def _on_pi_delta(delta: str) -> None:
+                        if not answer_now_event.is_set() and delta:
+                            full_parts.append(delta)
+                            await event_q.put(("delta", {"text": delta}))
+
+                    async def _on_pi_trace(line: str) -> None:
+                        if answer_now_event.is_set() or not line:
+                            return
+                        tool_traces.append(line)
+                        await event_q.put(
+                            (
+                                "status",
+                                {
+                                    "thread_id": tid_str,
+                                    "message_id": msg_id_str,
+                                    "stage": "tool_running",
+                                    "status": "running",
+                                    "can_answer_now": True,
+                                    "tool_trace": list(tool_traces[-6:]),
+                                },
+                            )
+                        )
+
+                    if pi_ask_fn is not None:
+                        pi_coro = pi_ask_fn(
+                            settings=cfg,
+                            system_instruction=system_instruction,
+                            prompt=context_prompt,
+                            title=thread["title"],
+                            session_id=pi_sid,
+                            provider=pi_provider,
+                            model=pi_model,
+                            thinking=pi_thinking,
+                            skills=pi_skills,
+                            read_only_tools=pi_use_tools,
+                            allow_fallback=pi_allow_fb,
+                            on_text_delta=_on_pi_delta,
+                            on_tool_trace=_on_pi_trace,
+                            cancel_event=answer_now_event,
+                        )
+                        interrupted, res = await _await_or_answer_now(pi_coro)
+                    else:
+                        res = await ask_via_pi(
+                            cfg,
+                            prompt=context_prompt,
+                            system_instruction=system_instruction,
+                            store=store,
+                            session_id=pi_sid,
+                            provider=pi_provider,
+                            model=pi_model,
+                            thinking=pi_thinking,
+                            skills=pi_skills,
+                            read_only_tools=pi_use_tools,
+                            no_tools=not pi_use_tools,
+                            include_invest_redlines=True,
+                            allow_fallback=pi_allow_fb,
+                            on_text_delta=_on_pi_delta,
+                            on_tool_trace=_on_pi_trace,
+                            cancel_event=answer_now_event,
+                            check_runner_fn=pi_auth_check_runner,
+                        )
+                        interrupted = answer_now_event.is_set() or bool(res.get("cancelled"))
+
+                    if interrupted:
+                        answered_fast_override = True
+                        full_parts.clear()
+                        fast_txt = await _stream_fast_override()
+                        if fast_txt:
+                            full_parts.append(fast_txt)
+                    else:
+                        res_sid = str((res or {}).get("session_id") or pi_sid)
+                        if res_sid:
+                            t3_tid = res_sid
+                            store.update_qa_thread(
+                                tid_str,
+                                t3_thread_id=res_sid,
+                                t3_thread_link=t3_link,
+                                backend_id=profile["id"],
+                            )
+                        reply_text = str((res or {}).get("reply") or "").strip()
+                        if reply_text and not full_parts:
+                            full_parts.append(reply_text)
+                            await event_q.put(("delta", {"text": reply_text}))
                 elif protocol == "t3":
                     t3_turn_started_ts = time.time()
                     t3_before_names = list_t3_html_attachment_names(cfg, t3_tid) if t3_tid else set()
@@ -2412,6 +2530,7 @@ def create_app(
             profile_id=req.profile_id,
             llm_transport=llm_transport,
             t3_ask_fn=t3_ask_fn,
+            pi_ask_fn=pi_ask_fn,
             gemini_dock_ask_fn=gemini_dock_ask_fn,
         )
 
@@ -2484,6 +2603,7 @@ def create_app(
             profile_id=req.profile_id,
             llm_transport=llm_transport,
             t3_ask_fn=t3_ask_fn,
+            pi_ask_fn=pi_ask_fn,
             gemini_dock_ask_fn=gemini_dock_ask_fn,
         )
 
@@ -2527,6 +2647,7 @@ def create_app(
             profile_id=req.profile_id,
             llm_transport=llm_transport,
             t3_ask_fn=t3_ask_fn,
+            pi_ask_fn=pi_ask_fn,
             gemini_dock_ask_fn=gemini_dock_ask_fn,
         )
 

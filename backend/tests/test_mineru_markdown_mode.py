@@ -230,7 +230,7 @@ def test_locate_quote_in_markdown_and_qa_ask_injects_page2(tmp_path: Path) -> No
         captured.append(str(kwargs.get("prompt") or ""))
         return {"reply": "ok", "thread_id": "t-1", "thread_link": ""}
 
-    app = create_app(settings, t3_ask_fn=_fake_t3_ask)
+    app = create_app(settings, pi_ask_fn=_fake_t3_ask)
     client = TestClient(app)
     w_resp = client.post(
         "/api/wikis",
@@ -685,7 +685,7 @@ def test_filing_qa_reuses_existing_md_for_general_and_page_scoped_queries(
         captured1.append(str(kwargs.get("prompt") or ""))
         return {"reply": "ok", "thread_id": "t-1", "thread_link": ""}
 
-    c1 = TestClient(create_app(s1, t3_ask_fn=_fake_t3_1))
+    c1 = TestClient(create_app(s1, pi_ask_fn=_fake_t3_1))
     assert c1.post(
         "/api/wikis",
         json={"id": "w_test", "name": "Test Wiki", "root_path": str(tmp_path / "general" / "wiki")},
@@ -720,7 +720,7 @@ def test_filing_qa_reuses_existing_md_for_general_and_page_scoped_queries(
         captured2.append(str(kwargs.get("prompt") or ""))
         return {"reply": "ok", "thread_id": "t-2", "thread_link": ""}
 
-    c2 = TestClient(create_app(s2, t3_ask_fn=_fake_t3_2))
+    c2 = TestClient(create_app(s2, pi_ask_fn=_fake_t3_2))
     assert c2.post(
         "/api/wikis",
         json={"id": "w_test2", "name": "Test Wiki 2", "root_path": str(tmp_path / "unmarked_qa" / "wiki")},

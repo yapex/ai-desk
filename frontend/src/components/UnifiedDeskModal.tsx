@@ -1061,9 +1061,9 @@ export function UnifiedDeskModal({
     }
   }
 
-  const handleRetryWithT3 = (question: string) => {
-    const t3Prof = config?.llm_profiles?.find((p) => p.protocol === 't3')
-    if (!t3Prof) {
+  const handleRetryWithPi = (question: string) => {
+    const piProf = config?.llm_profiles?.find((p) => p.protocol === 'pi')
+    if (!piProf) {
       onOpenRoutingSettings()
       return
     }
@@ -1071,7 +1071,7 @@ export function UnifiedDeskModal({
     void sendTurn({
       question,
       mode: 'research',
-      profileId: t3Prof.id,
+      profileId: piProf.id,
     })
   }
 
@@ -2463,11 +2463,11 @@ export function UnifiedDeskModal({
                                 onClick={() => {
                                   const idx = messages.findIndex((m) => m.id === msg.id)
                                   const prevUser = idx > 0 ? messages[idx - 1] : null
-                                  handleRetryWithT3(prevUser?.content || activeThread?.title || '')
+                                  handleRetryWithPi(prevUser?.content || activeThread?.title || '')
                                 }}
                                 className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700"
                               >
-                                改用 T3 Code 查证
+                                改用专属 Pi Agent 查证
                               </button>
                             </div>
                           </div>

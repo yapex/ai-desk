@@ -26,6 +26,7 @@ import type {
   LLMProfileInput,
   LLMTaskRoutes,
   PageMaterialsResponse,
+  PiAgentConfig,
   QACitation,
   QAMessage,
   QAMessageMeta,
@@ -107,6 +108,7 @@ export const api = {
     task_routes?: LLMTaskRoutes
     reader_prefs?: Partial<ReaderPrefs>
     filing_prefs?: Partial<FilingPrefs>
+    pi_agent_config?: Partial<PiAgentConfig>
   }) =>
     reqJson<AppConfig>('/api/settings', {
       method: 'PUT',

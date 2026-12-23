@@ -11,8 +11,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .config import DEFAULT_INVEST_SKILLS, Settings
+from .config import DEFAULT_INVEST_SKILLS, Settings, load_pi_model_catalog
 from .pi_auth import ensure_pi_route_ready
+
+
+class PiBridgeError(RuntimeError):
+    """Raised when an isolated Pi Agent turn fails or cannot start."""
 
 STEP_SKILL_MAP: dict[str, tuple[str, ...]] = {
     "prep": ("invest-shared", "data-pipeline"),
@@ -90,40 +94,52 @@ def build_pi_command(
     thinking: str | None = None,
     skills: tuple[str, ...] = DEFAULT_INVEST_SKILLS,
     read_only_tools: bool = False,
+    no_tools: bool = False,
+    no_session: bool = False,
+    system_prompt: str = "",
+    include_invest_redlines: bool = True,
 ) -> list[str]:
     """Build strictly isolated Pi CLI invocation using explicit allowlists."""
     agent_dir = Path(settings.pi_invest_agent_dir or (settings.data_dir / "pi-invest-agent"))
-    sessions_dir = agent_dir / "sessions"
     extra_ext_args = _prepare_isolated_agent_dir(settings, agent_dir, provider)
-    sessions_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
         settings.pi_bin,
         "--agent-dir",
         str(agent_dir),
-        "--session-dir",
-        str(sessions_dir),
-        "--session-id",
-        session_id,
+    ]
+    if no_session:
+        cmd.append("--no-session")
+    else:
+        sessions_dir = agent_dir / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--session-dir", str(sessions_dir), "--session-id", session_id])
+
+    cmd.extend([
         "--no-mcp",
         "--no-extensions",
         *extra_ext_args,
         "--no-context-files",
         "--no-skills",
-    ]
+    ])
     for skill_name in skills:
         skill_dir = settings.invest_skills_dir / skill_name
         if skill_dir.is_dir():
             cmd.extend(["--skill", str(skill_dir)])
 
-    if read_only_tools:
+    if no_tools:
+        cmd.append("--no-tools")
+    elif read_only_tools:
         cmd.extend(["--tools", "read,bash,grep,find,ls"])
     cmd.extend(["--provider", provider, "--model", model])
-    eff_thinking = (thinking if thinking is not None else settings.pi_thinking).strip()
-    if eff_thinking and eff_thinking.lower() != "off":
+    eff_thinking = (thinking if thinking is not None else settings.pi_thinking).strip().lower()
+    if eff_thinking:
         cmd.extend(["--thinking", eff_thinking])
-    cmd.extend(["--append-system-prompt", ISOLATED_SYSTEM_REDLINES])
-    cmd.extend(["--mode", "json", "-p", prompt])
+    if include_invest_redlines:
+        cmd.extend(["--append-system-prompt", ISOLATED_SYSTEM_REDLINES])
+    if system_prompt.strip():
+        cmd.extend(["--append-system-prompt", system_prompt.strip()])
+    cmd.extend(["--mode", "json", "-p", "--", prompt])
     return cmd
 
 
@@ -250,6 +266,10 @@ async def run_pi_json_turn(
     thinking: str | None = None,
     skills: tuple[str, ...] = DEFAULT_INVEST_SKILLS,
     read_only_tools: bool = False,
+    no_tools: bool = False,
+    no_session: bool = False,
+    system_prompt: str = "",
+    include_invest_redlines: bool = True,
     allow_fallback: bool = False,
     heartbeat_timeout_sec: float | None = None,
     on_text_delta: Callable[[str], Awaitable[None]] | None = None,
@@ -279,6 +299,10 @@ async def run_pi_json_turn(
         thinking=thinking,
         skills=skills,
         read_only_tools=read_only_tools,
+        no_tools=no_tools,
+        no_session=no_session,
+        system_prompt=system_prompt,
+        include_invest_redlines=include_invest_redlines,
     )
     hb_timeout = float(
         heartbeat_timeout_sec if heartbeat_timeout_sec is not None else settings.pi_heartbeat_timeout_sec
@@ -484,3 +508,149 @@ async def run_l0_report_gate(
             "engine": name,
             "output": f"L0 门禁执行异常：{exc}",
         }
+
+
+async def ask_via_pi(
+    settings: Settings,
+    *,
+    prompt: str,
+    system_instruction: str = "",
+    store: Any | None = None,
+    session_id: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+    skills: tuple[str, ...] | None = None,
+    read_only_tools: bool = False,
+    no_tools: bool = False,
+    no_session: bool = False,
+    include_invest_redlines: bool = True,
+    allow_fallback: bool | None = None,
+    heartbeat_timeout_sec: float | None = None,
+    on_text_delta: Callable[[str], Awaitable[None]] | None = None,
+    on_tool_trace: Callable[[str], Awaitable[None]] | None = None,
+    on_proc_started: Callable[[asyncio.subprocess.Process], None] | None = None,
+    check_runner_fn: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """High-level bridge invoking the isolated Pi Agent with saved config defaults."""
+    pi_cfg: dict[str, Any] = {}
+    if store is not None and hasattr(store, "get_pi_agent_config"):
+        try:
+            raw_cfg = store.get_pi_agent_config()
+            if isinstance(raw_cfg, dict):
+                pi_cfg = raw_cfg
+        except Exception:
+            pi_cfg = {}
+
+    eff_provider = (provider or pi_cfg.get("provider") or settings.pi_provider).strip()
+    eff_model = (model or pi_cfg.get("model") or settings.pi_model).strip()
+    eff_thinking = (
+        thinking if thinking is not None and thinking.strip() != "" else str(pi_cfg.get("thinking") or settings.pi_thinking)
+    ).strip()
+    eff_allow_fallback = (
+        bool(allow_fallback)
+        if allow_fallback is not None
+        else bool(pi_cfg.get("auto_fallback", True))
+    )
+    eff_skills: tuple[str, ...] = (
+        skills
+        if skills is not None
+        else tuple(str(s).strip() for s in (pi_cfg.get("skills") or DEFAULT_INVEST_SKILLS) if str(s).strip())
+    )
+    eff_hb = (
+        float(heartbeat_timeout_sec)
+        if heartbeat_timeout_sec is not None
+        else float(pi_cfg.get("heartbeat_timeout_sec") or settings.pi_heartbeat_timeout_sec)
+    )
+    agent_dir = Path(settings.pi_invest_agent_dir or (settings.data_dir / "pi-invest-agent"))
+    cwd = agent_dir / "workspace"
+    res = await run_pi_json_turn(
+        settings,
+        prompt=prompt,
+        cwd=cwd,
+        store=store,
+        session_id=session_id,
+        provider=eff_provider,
+        model=eff_model,
+        thinking=eff_thinking,
+        skills=eff_skills,
+        read_only_tools=read_only_tools,
+        no_tools=no_tools,
+        no_session=no_session,
+        system_prompt=system_instruction,
+        include_invest_redlines=include_invest_redlines,
+        allow_fallback=eff_allow_fallback,
+        heartbeat_timeout_sec=eff_hb,
+        on_text_delta=on_text_delta,
+        on_tool_trace=on_tool_trace,
+        on_proc_started=on_proc_started,
+        check_runner_fn=check_runner_fn,
+        cancel_event=cancel_event,
+    )
+    if not res.get("ok") and not res.get("cancelled"):
+        raise PiBridgeError(str(res.get("error") or "Pi Agent 执行失败"))
+    return {
+        "reply": str(res.get("reply") or ""),
+        "session_id": str(res.get("session_id") or session_id or ""),
+        "provider": str(res.get("provider") or eff_provider),
+        "model": str(res.get("model") or eff_model),
+        "used_fallback": bool(res.get("used_fallback", False)),
+        "tool_traces": list(res.get("tool_traces") or []),
+        "cancelled": bool(res.get("cancelled", False)),
+    }
+
+
+async def list_pi_cli_models(
+    settings: Settings,
+    *,
+    provider: str = "",
+) -> list[dict[str, str]]:
+    """Query `pi --list-models` (with fast catalog fallback in pytest or on CLI error)."""
+    filt = (provider or "").strip()
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                settings.pi_bin,
+                "--list-models",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            if proc.returncode == 0 and out_b:
+                parsed: list[dict[str, str]] = []
+                for idx, raw_ln in enumerate(out_b.decode("utf-8", errors="replace").splitlines()):
+                    ln = raw_ln.strip()
+                    if not ln or (idx == 0 and ln.lower().startswith("provider")):
+                        continue
+                    cols = ln.split()
+                    if len(cols) < 2:
+                        continue
+                    pname, mid = cols[0], cols[1]
+                    if filt and pname != filt:
+                        continue
+                    lbl = mid if filt else f"{pname}/{mid}"
+                    parsed.append({"id": mid, "label": lbl})
+                if parsed:
+                    return parsed
+        except (OSError, asyncio.TimeoutError):
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+
+    catalog = load_pi_model_catalog(settings.pi_auth_file)
+    out: list[dict[str, str]] = []
+    for entry in catalog:
+        pname = str(entry.get("provider") or "")
+        if filt and pname != filt:
+            continue
+        for m in entry.get("models") or []:
+            if isinstance(m, dict) and m.get("id"):
+                mid = str(m["id"])
+                lbl = str(m.get("label") or mid)
+                out.append({"id": mid, "label": lbl if filt else f"{pname}/{lbl}"})
+    return out

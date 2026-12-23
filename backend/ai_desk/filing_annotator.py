@@ -116,12 +116,14 @@ class FilingAnnotationManager:
         *,
         llm_transport: httpx.AsyncBaseTransport | None = None,
         t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.llm_transport = llm_transport
         self.t3_ask_fn = t3_ask_fn
+        self.pi_ask_fn = pi_ask_fn
         self.gemini_dock_ask_fn = gemini_dock_ask_fn
         self._global_sem = asyncio.Semaphore(8)
         self._doc_sems: dict[tuple[str, str, str], tuple[int, asyncio.Semaphore]] = {}
@@ -252,7 +254,9 @@ class FilingAnnotationManager:
                 temperature=0.15,
                 transport=self.llm_transport,
                 t3_ask_fn=self.t3_ask_fn,
+                pi_ask_fn=self.pi_ask_fn,
                 gemini_dock_ask_fn=self.gemini_dock_ask_fn,
+                store=self.store,
             )
 
             try:

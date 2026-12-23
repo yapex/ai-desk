@@ -71,9 +71,9 @@ def test_five_slot_default_routing_and_legacy_backfill(tmp_path: Path, monkeypat
         json={
             "task_routes": {
                 "overview": "builtin-magpie",
-                "qa": "builtin-t3",
-                "research": "builtin-t3",
-                "writeback": "builtin-t3",
+                "qa": "builtin-pi",
+                "research": "builtin-pi",
+                "writeback": "builtin-pi",
                 "annotate": "builtin-magpie-flash",
             }
         },
@@ -81,9 +81,9 @@ def test_five_slot_default_routing_and_legacy_backfill(tmp_path: Path, monkeypat
     assert put_r.status_code == 200
     assert put_r.json()["task_routes"] == {
         "overview": "builtin-magpie",
-        "qa": "builtin-t3",
-        "research": "builtin-t3",
-        "writeback": "builtin-t3",
+        "qa": "builtin-pi",
+        "research": "builtin-pi",
+        "writeback": "builtin-pi",
         "annotate": "builtin-magpie-flash",
     }
 
@@ -92,13 +92,13 @@ def test_five_slot_default_routing_and_legacy_backfill(tmp_path: Path, monkeypat
     saved = store.get_setting("ai_config", {}) or {}
     saved["task_routes"] = {
         "qa": "builtin-magpie",
-        "writeback": "builtin-t3",
+        "writeback": "builtin-pi",
         "annotate": "builtin-magpie-flash",
     }
     store.set_setting("ai_config", saved)
     reloaded = store.get_runtime_ai_config()["task_routes"]
     assert reloaded["qa"] == "builtin-magpie"
-    assert reloaded["writeback"] == "builtin-t3"
+    assert reloaded["writeback"] == "builtin-pi"
     assert reloaded["annotate"] == "builtin-magpie-flash"
     assert reloaded["overview"] == "builtin-magpie-flash"
     assert reloaded["research"] == "builtin-gemini-dock"
@@ -446,9 +446,9 @@ def test_writeback_draft_compiles_whole_research_thread(tmp_path: Path, monkeypa
             ),
         }
 
-    app = create_app(cfg, t3_ask_fn=fake_t3)
+    app = create_app(cfg, pi_ask_fn=fake_t3)
     client = TestClient(app)
-    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-t3"}})
+    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-pi"}})
 
     resp = client.post(
         "/api/writeback/draft",
@@ -541,9 +541,9 @@ def test_quick_save_whole_thread_synthesizes_and_commits_to_wiki(tmp_path: Path,
             ),
         }
 
-    app = create_app(cfg, t3_ask_fn=fake_t3)
+    app = create_app(cfg, pi_ask_fn=fake_t3)
     client = TestClient(app)
-    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-t3"}})
+    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-pi"}})
 
     bad = client.post(
         "/api/writeback/thread-quick-save",
@@ -591,9 +591,9 @@ def test_writeback_draft_whole_thread_fallback_preserves_compiled_content(tmp_pa
     async def fake_non_json(**_kwargs: Any) -> dict[str, Any]:
         return {"thread_id": "t3-wb-bad", "reply": "总结失败时的非 JSON 输出"}
 
-    app = create_app(cfg, t3_ask_fn=fake_non_json)
+    app = create_app(cfg, pi_ask_fn=fake_non_json)
     client = TestClient(app)
-    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-t3"}})
+    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-pi"}})
 
     resp = client.post(
         "/api/writeback/draft",

@@ -157,16 +157,21 @@ def test_wiki_qa_opt_in_ir_codes_and_invest_db_injection(tmp_path: Path, monkeyp
     captured: list[tuple[str, str]] = []
 
     async def fake_t3_ask(**kwargs: Any) -> dict[str, Any]:
-        captured.append((str(kwargs.get("prompt") or ""), str(kwargs.get("fallback_prompt") or "")))
+        captured.append(
+            (
+                f"{kwargs.get('system_instruction') or ''}\n\n{kwargs.get('prompt') or ''}",
+                str(kwargs.get("fallback_prompt") or ""),
+            )
+        )
         return {"reply": "ok", "thread_id": "t3-1", "thread_link": ""}
 
-    app = create_app(cfg, t3_ask_fn=fake_t3_ask)
+    app = create_app(cfg, pi_ask_fn=fake_t3_ask)
     client = TestClient(app)
 
-    # Ensure qa routes to t3 so fake_t3_ask captures exact prompt
+    # Ensure qa routes to builtin-pi so fake_t3_ask captures exact prompt
     client.put(
         "/api/settings",
-        json={"task_routes": {"overview": "builtin-t3", "qa": "builtin-t3"}},
+        json={"task_routes": {"overview": "builtin-pi", "qa": "builtin-pi"}},
     )
 
     # 1) Without ir_codes -> strict opt-in (MUST NOT inject ir-materials or invest-db)

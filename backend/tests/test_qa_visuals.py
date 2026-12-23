@@ -85,6 +85,20 @@ def test_live_t3_capture_serving_multiturn_and_png_exclusion(tmp_path: Path, mon
             "reply": "第二轮纯文字追问。",
         }
 
+    DeskStore(cfg).save_llm_config(
+        profiles=[
+            {
+                "id": "legacy-t3",
+                "name": "Legacy T3",
+                "protocol": "t3",
+                "provider": "antigravity",
+                "model": "gemini-4-hydrogen",
+                "requires_api_key": False,
+            }
+        ],
+        default_profile_id="legacy-t3",
+        task_routes={"qa": "legacy-t3"},
+    )
     app = create_app(cfg, t3_ask_fn=fake_t3)
     client = TestClient(app)
 

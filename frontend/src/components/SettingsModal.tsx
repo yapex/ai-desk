@@ -31,6 +31,7 @@ import type {
   LLMReasoningEffort,
   LLMTaskRoutes,
   LLMTaskSlot,
+  PiAgentConfig,
   WikiProfile,
 } from '../types'
 import {
@@ -52,7 +53,8 @@ interface SettingsModalProps {
 }
 
 const PROTOCOL_LABELS: Record<LLMProtocol, string> = {
-  t3: 'T3 Code（本机免配）',
+  pi: '专属 Pi Agent（本机隔离）',
+  t3: 'T3 Code（旧版兼容）',
   gemini_dock: 'GeminiDock（本机 Gemini.app）',
   openai_compatible: 'OpenAI 兼容',
   anthropic: 'Anthropic Claude',
@@ -60,6 +62,7 @@ const PROTOCOL_LABELS: Record<LLMProtocol, string> = {
 }
 
 const PROTOCOL_SHORT: Record<LLMProtocol, string> = {
+  pi: 'Pi',
   t3: 'T3',
   gemini_dock: 'GDock',
   openai_compatible: 'OAI',
@@ -75,7 +78,29 @@ const REASONING_EFFORT_OPTIONS: { value: LLMReasoningEffort; label: string }[] =
   { value: 'high', label: '深度' },
 ]
 
-const WEB_RESEARCH_PROTOCOLS = new Set<LLMProtocol>(['gemini_dock', 't3', 'gemini'])
+const PI_THINKING_CHOICES: { value: LLMReasoningEffort; label: string }[] = [
+  { value: 'off', label: 'off · 关闭思考（最快）' },
+  { value: 'minimal', label: 'minimal · 极简' },
+  { value: 'low', label: 'low · 轻度' },
+  { value: 'medium', label: 'medium · 中度' },
+  { value: 'high', label: 'high · 深度' },
+  { value: 'xhigh', label: 'xhigh · 极深（推荐备料）' },
+  { value: 'max', label: 'max · 最高' },
+]
+
+const DEFAULT_PI_AGENT_LOCAL: PiAgentConfig = {
+  provider: 'google-ai-ultra',
+  model: 'gemini-helium',
+  thinking: 'xhigh',
+  fallback_provider: 'magpie',
+  fallback_model: 'google/models/gemini-4-helium',
+  auto_fallback: true,
+  skills: ['invest-shared', 'data-pipeline', '3r-framework', 'risk-scan', 'earnings-teardown'],
+  read_only_tools_for_qa: true,
+  heartbeat_timeout_sec: 180,
+}
+
+const WEB_RESEARCH_PROTOCOLS = new Set<LLMProtocol>(['gemini_dock', 'pi', 'gemini'])
 
 const TASK_ROUTE_META: { slot: LLMTaskSlot; title: string; desc: string }[] = [
   {
@@ -91,7 +116,7 @@ const TASK_ROUTE_META: { slot: LLMTaskSlot; title: string; desc: string }[] = [
   {
     slot: 'research',
     title: '外网深挖研究（联网查证）',
-    desc: '仅支持具备真实联网能力的后端（GeminiDock / T3 Code / Gemini 原生），默认异步排队不阻塞阅读',
+    desc: '支持 GeminiDock / 专属 Pi Agent / Gemini 原生等具备深度检索能力的后端，默认异步排队不阻塞阅读',
   },
   {
     slot: 'writeback',
@@ -156,8 +181,14 @@ export function SettingsModal({
   const [initialPartition] = useState(() => partitionSettingsProfiles(config))
   const [tab, setTab] = useState<'backends' | 'routing' | 'filings' | 'wikis' | 'agent'>(initialTab)
   const [authStatus, setAuthStatus] = useState<AgentAuthStatus | null>(null)
+  const [reauthBusy, setReauthBusy] = useState(false)
   const [curatorStatus, setCuratorStatus] = useState<CuratorStatusResponse | null>(null)
   const [curatorBusy, setCuratorBusy] = useState(false)
+  const [piAgentConfig, setPiAgentConfig] = useState<PiAgentConfig>(() => ({
+    ...DEFAULT_PI_AGENT_LOCAL,
+    ...(config.pi_agent_config || {}),
+    skills: [...(config.pi_agent_config?.skills || DEFAULT_PI_AGENT_LOCAL.skills)],
+  }))
 
   useEffect(() => {
     if (tab !== 'agent') return
@@ -212,10 +243,38 @@ export function SettingsModal({
 
   const selected = profiles.find((p) => p.id === selectedId) || profiles[0]
   const templates = filterVisibleTemplates(config.llm_provider_templates)
+  const piCatalog = config.pi_model_catalog || []
+  const piSkills = config.pi_available_skills || []
 
   const patchSelected = (patch: Partial<DraftProfile>) => {
     if (!selected) return
     setProfiles((prev) => prev.map((p) => (p.id === selected.id ? { ...p, ...patch } : p)))
+    if (selected.id === 'builtin-pi' || selected.protocol === 'pi') {
+      setPiAgentConfig((prev) => ({
+        ...prev,
+        provider: patch.provider !== undefined ? patch.provider : prev.provider,
+        model: patch.model !== undefined ? patch.model : prev.model,
+        thinking: patch.reasoning_effort !== undefined ? patch.reasoning_effort : prev.thinking,
+      }))
+    }
+  }
+
+  const patchPiConfig = (patch: Partial<PiAgentConfig>) => {
+    setPiAgentConfig((prev) => ({ ...prev, ...patch }))
+    if (patch.provider !== undefined || patch.model !== undefined || patch.thinking !== undefined) {
+      setProfiles((prev) =>
+        prev.map((p) =>
+          p.id === 'builtin-pi' || (p.protocol === 'pi' && !prev.some((x) => x.id === 'builtin-pi'))
+            ? {
+                ...p,
+                provider: patch.provider !== undefined ? patch.provider : p.provider,
+                model: patch.model !== undefined ? patch.model : p.model,
+                reasoning_effort: patch.thinking !== undefined ? patch.thinking : p.reasoning_effort,
+              }
+            : p
+        )
+      )
+    }
   }
 
   const handleAddTemplate = (tpl: LLMProviderTemplate) => {
@@ -225,13 +284,18 @@ export function SettingsModal({
       name: tpl.label,
       protocol: tpl.protocol,
       template_id: tpl.id,
-      provider: tpl.protocol === 't3' ? config.t3_provider : '',
+      provider:
+        tpl.protocol === 'pi'
+          ? tpl.default_provider || piAgentConfig.provider || 'google-ai-ultra'
+          : tpl.protocol === 't3'
+            ? config.t3_provider
+            : '',
       model: tpl.default_model || '',
       base_url: tpl.base_url,
       has_api_key: false,
       api_key_masked: '',
       requires_api_key: tpl.requires_api_key,
-      reasoning_effort: tpl.reasoning_effort ?? '',
+      reasoning_effort: tpl.reasoning_effort ?? (tpl.protocol === 'pi' ? 'xhigh' : ''),
       t3_options: {},
       api_key_input: '',
       clear_api_key: false,
@@ -254,9 +318,13 @@ export function SettingsModal({
       const updated = await api.updateSettings({
         ...payload,
         filing_prefs: filingPrefs,
+        pi_agent_config: piAgentConfig,
       })
       onUpdated(updated)
-      setMessage({ text: '工作台配置已保存并跨端同步' })
+      if (updated.pi_agent_config) {
+        setPiAgentConfig(updated.pi_agent_config)
+      }
+      setMessage({ text: '工作台与 Pi Agent 配置已保存并同步' })
     } catch (err) {
       setMessage({ text: err instanceof Error ? err.message : '保存失败', isError: true })
     } finally {
@@ -403,7 +471,7 @@ export function SettingsModal({
                 ['routing', '场景路由', Route],
                 ['filings', '财报划线', FileSpreadsheet],
                 ['wikis', 'Wiki 挂载', Database],
-                ['agent', 'Agent 与沉淀', Sparkles],
+                ['agent', 'Pi Agent 配置', Sparkles],
               ] as const
             ).map(([id, label, Icon]) => (
               <button
@@ -566,7 +634,7 @@ export function SettingsModal({
                     </label>
                   </div>
 
-                  {selected.protocol !== 't3' && (
+                  {selected.protocol !== 'pi' && selected.protocol !== 't3' && (
                     <label className="block space-y-1 text-xs">
                       <span className="opacity-65">
                         Base URL {selected.protocol === 'gemini_dock' ? '(留空默认 http://127.0.0.1:8790)' : ''}
@@ -586,9 +654,71 @@ export function SettingsModal({
                     </label>
                   )}
 
+                  {selected.protocol === 'pi' && (
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="block space-y-1 text-xs">
+                        <span className="opacity-65">Pi Provider</span>
+                        {piCatalog.length > 0 ? (
+                          <select
+                            value={selected.provider}
+                            onChange={(e) => {
+                              const nextProv = e.target.value
+                              const entry = piCatalog.find((c) => c.provider === nextProv)
+                              const firstMod = entry?.models?.[0]?.id
+                              patchSelected({
+                                provider: nextProv,
+                                model:
+                                  firstMod && !entry?.models?.some((m) => m.id === selected.model)
+                                    ? firstMod
+                                    : selected.model,
+                              })
+                            }}
+                            className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                            style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                          >
+                            {piCatalog.map((c) => (
+                              <option key={c.provider} value={c.provider}>
+                                {c.provider} · {c.label}
+                              </option>
+                            ))}
+                            {!piCatalog.some((c) => c.provider === selected.provider) && selected.provider && (
+                              <option value={selected.provider}>{selected.provider}</option>
+                            )}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            value={selected.provider}
+                            onChange={(e) => patchSelected({ provider: e.target.value })}
+                            placeholder="google-ai-ultra / magpie"
+                            className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                            style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                          />
+                        )}
+                      </label>
+                      <label className="block space-y-1 text-xs">
+                        <span className="opacity-65">思考深度 (--thinking)</span>
+                        <select
+                          value={selected.reasoning_effort || 'xhigh'}
+                          onChange={(e) =>
+                            patchSelected({ reasoning_effort: e.target.value as LLMReasoningEffort })
+                          }
+                          className="w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
+                          style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                        >
+                          {PI_THINKING_CHOICES.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  )}
+
                   {selected.protocol === 't3' && (
                     <label className="block space-y-1 text-xs">
-                      <span className="opacity-65">T3 Provider</span>
+                      <span className="opacity-65">T3 Provider（旧版兼容）</span>
                       <input
                         type="text"
                         value={selected.provider}
@@ -620,6 +750,29 @@ export function SettingsModal({
                       className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
                       style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
                     />
+                    {selected.protocol === 'pi' && (() => {
+                      const currProvModels =
+                        piCatalog.find((c) => c.provider === selected.provider)?.models || []
+                      if (currProvModels.length === 0) return null
+                      return (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {currProvModels.slice(0, 12).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => patchSelected({ model: m.id })}
+                              className="rounded border px-2 py-0.5 text-[10px] hover:border-[var(--wd-accent)]"
+                              style={{
+                                borderColor: selected.model === m.id ? 'var(--wd-accent)' : 'var(--wd-border)',
+                                backgroundColor: selected.model === m.id ? 'var(--wd-accent-soft)' : 'var(--wd-surface)',
+                              }}
+                            >
+                              {m.id}
+                            </button>
+                          ))}
+                        </div>
+                      )
+                    })()}
                     {fetchedModels[selected.id] && fetchedModels[selected.id].length > 0 && (
                       <div className="flex flex-wrap gap-1 pt-1">
                         {fetchedModels[selected.id].slice(0, 10).map((m) => (
@@ -657,7 +810,7 @@ export function SettingsModal({
                     </label>
                   )}
 
-                  {selected.protocol !== 't3' && selected.protocol !== 'gemini_dock' && (
+                  {selected.protocol !== 'pi' && selected.protocol !== 't3' && selected.protocol !== 'gemini_dock' && (
                     <div className="space-y-1 text-xs">
                       <div className="flex items-center justify-between">
                         <span className="flex items-center gap-1 opacity-65">
@@ -949,7 +1102,7 @@ export function SettingsModal({
               {(() => {
                 const effRouteId = taskRoutes.annotate || defaultProfileId
                 const effProf = profiles.find((p) => p.id === effRouteId)
-                const isSlowAgent = effProf?.protocol === 't3' || effProf?.protocol === 'gemini_dock'
+                const isSlowAgent = effProf?.protocol === 'pi' || effProf?.protocol === 't3' || effProf?.protocol === 'gemini_dock'
                 return (
                   <div
                     className="rounded-xl border p-4 space-y-2"
@@ -1114,29 +1267,262 @@ export function SettingsModal({
             </div>
           )}
           {tab === 'agent' && (
-            <div className="space-y-5 text-xs">
+            <div className="space-y-4 text-xs">
+              {/* 1. Primary Pi Agent Routing */}
+              <section
+                className="rounded-xl border p-4 space-y-3"
+                style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+              >
+                <div>
+                  <div className="text-sm font-bold">专属 Pi Agent · 主路由与思考档位</div>
+                  <div className="opacity-65 mt-0.5">
+                    独立于外部会话配置，运行在 AI Desk 隔离目录中；保存后自动同步「模型后端」中的 builtin-pi 档案。
+                  </div>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <label className="space-y-1">
+                    <span className="font-medium opacity-75">主 Provider</span>
+                    <select
+                      value={piAgentConfig.provider}
+                      onChange={(e) => {
+                        const nextProv = e.target.value
+                        const entry = piCatalog.find((c) => c.provider === nextProv)
+                        const firstMod = entry?.models?.[0]?.id
+                        patchPiConfig({
+                          provider: nextProv,
+                          model:
+                            firstMod && !entry?.models?.some((m) => m.id === piAgentConfig.model)
+                              ? firstMod
+                              : piAgentConfig.model,
+                        })
+                      }}
+                      className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                    >
+                      {piCatalog.map((c) => (
+                        <option key={c.provider} value={c.provider}>
+                          {c.provider}
+                        </option>
+                      ))}
+                      {!piCatalog.some((c) => c.provider === piAgentConfig.provider) && (
+                        <option value={piAgentConfig.provider}>{piAgentConfig.provider}</option>
+                      )}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium opacity-75">主 Model ID</span>
+                    <input
+                      type="text"
+                      value={piAgentConfig.model}
+                      onChange={(e) => patchPiConfig({ model: e.target.value })}
+                      className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium opacity-75">思考深度 (--thinking)</span>
+                    <select
+                      value={piAgentConfig.thinking || 'xhigh'}
+                      onChange={(e) => patchPiConfig({ thinking: e.target.value as LLMReasoningEffort })}
+                      className="w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
+                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                    >
+                      {PI_THINKING_CHOICES.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                {(() => {
+                  const ms = piCatalog.find((c) => c.provider === piAgentConfig.provider)?.models || []
+                  if (!ms.length) return null
+                  return (
+                    <div className="flex flex-wrap gap-1.5">
+                      {ms.slice(0, 12).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => patchPiConfig({ model: m.id })}
+                          className="rounded-md border px-2 py-0.5 text-[10px] hover:border-[var(--wd-accent)]"
+                          style={{
+                            borderColor: piAgentConfig.model === m.id ? 'var(--wd-accent)' : 'var(--wd-border)',
+                            backgroundColor: piAgentConfig.model === m.id ? 'var(--wd-accent-soft)' : 'var(--wd-surface)',
+                          }}
+                        >
+                          {m.id}
+                        </button>
+                      ))}
+                    </div>
+                  )
+                })()}
+              </section>
+
+              {/* 2. Fallback & Guardrails */}
+              <section
+                className="rounded-xl border p-4 space-y-3"
+                style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+              >
+                <div className="text-sm font-bold">自动降级与运行守卫</div>
+                <div className="flex flex-wrap gap-5">
+                  <label className="flex cursor-pointer items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      checked={piAgentConfig.auto_fallback}
+                      onChange={(e) => patchPiConfig({ auto_fallback: e.target.checked })}
+                      className="accent-amber-600"
+                    />
+                    <span>Google 7 天授权过期时自动切备用路由</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      checked={piAgentConfig.read_only_tools_for_qa}
+                      onChange={(e) => patchPiConfig({ read_only_tools_for_qa: e.target.checked })}
+                      className="accent-amber-600"
+                    />
+                    <span>问答模式允许只读工具（read/bash/grep/find/ls）</span>
+                  </label>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <label className="space-y-1">
+                    <span className="font-medium opacity-75">备用 Provider</span>
+                    <input
+                      type="text"
+                      value={piAgentConfig.fallback_provider}
+                      onChange={(e) => patchPiConfig({ fallback_provider: e.target.value })}
+                      className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium opacity-75">备用 Model ID</span>
+                    <input
+                      type="text"
+                      value={piAgentConfig.fallback_model}
+                      onChange={(e) => patchPiConfig({ fallback_model: e.target.value })}
+                      className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium opacity-75">心跳超时（秒，30–900）</span>
+                    <input
+                      type="number"
+                      min={30}
+                      max={900}
+                      value={piAgentConfig.heartbeat_timeout_sec}
+                      onChange={(e) =>
+                        patchPiConfig({
+                          heartbeat_timeout_sec: Math.max(30, Math.min(900, Number(e.target.value) || 180)),
+                        })
+                      }
+                      className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                    />
+                  </label>
+                </div>
+              </section>
+
+              {/* 3. Invest Skill Allowlist */}
+              <section
+                className="rounded-xl border p-4 space-y-2.5"
+                style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+              >
+                <div>
+                  <div className="text-sm font-bold">挂载投研 Skill 白名单</div>
+                  <div className="opacity-65 mt-0.5">
+                    仅加载勾选的 Skill；严格禁连双库写入、MCP 与外部通用插件。
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(piSkills.length > 0
+                    ? piSkills
+                    : DEFAULT_PI_AGENT_LOCAL.skills.map((id) => ({ id, label: id, default: '1' }))
+                  ).map((sk) => {
+                    const checked = piAgentConfig.skills.includes(sk.id)
+                    return (
+                      <button
+                        key={sk.id}
+                        type="button"
+                        onClick={() =>
+                          patchPiConfig({
+                            skills: checked
+                              ? piAgentConfig.skills.filter((x) => x !== sk.id)
+                              : [...piAgentConfig.skills, sk.id],
+                          })
+                        }
+                        className="rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors"
+                        style={
+                          checked
+                            ? {
+                                backgroundColor: 'var(--wd-accent-soft)',
+                                borderColor: 'var(--wd-accent)',
+                                color: 'var(--wd-accent)',
+                              }
+                            : {
+                                backgroundColor: 'var(--wd-surface)',
+                                borderColor: 'var(--wd-border)',
+                                opacity: 0.65,
+                              }
+                        }
+                        title={sk.id}
+                      >
+                        {checked ? '✓ ' : ''}
+                        {sk.id}
+                        {sk.label && sk.label !== sk.id ? `（${sk.label}）` : ''}
+                      </button>
+                    )
+                  })}
+                </div>
+              </section>
+
+              {/* 4. Google OAuth 7-Day Guard */}
               <section
                 className="rounded-xl border p-4 space-y-2.5"
                 style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="text-sm font-bold">Pi 投研 Agent · Google 7 天授权守卫</div>
+                    <div className="text-sm font-bold">Google AI Ultra · 7 天授权守卫</div>
                     <div className="opacity-65 mt-0.5">
-                      隔离配置目录运行，仅挂载投研 Skill 白名单，严禁直写双库。
+                      使用 google-ai-ultra 时提前检测过期状态，避免任务卡顿。
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 hover:bg-black/5"
-                    style={{ borderColor: 'var(--wd-border)' }}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    刷新状态
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 hover:bg-black/5"
+                      style={{ borderColor: 'var(--wd-border)' }}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      刷新状态
+                    </button>
+                    <button
+                      type="button"
+                      disabled={reauthBusy}
+                      onClick={async () => {
+                        setReauthBusy(true)
+                        try {
+                          const job = await api.startAgentReauth(false)
+                          setMessage({ text: job.message || '已启动 Google OAuth 重新授权，请在弹出的浏览器完成登录' })
+                        } catch (err) {
+                          setMessage({ text: err instanceof Error ? err.message : '启动授权失败', isError: true })
+                        } finally {
+                          setReauthBusy(false)
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold hover:bg-black/5 disabled:opacity-50"
+                      style={{ borderColor: 'var(--wd-accent)', color: 'var(--wd-accent)' }}
+                    >
+                      {reauthBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
+                      一键重新授权
+                    </button>
+                  </div>
                 </div>
                 <div className="rounded-lg border px-3 py-2" style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}>
                   <div>
@@ -1145,7 +1531,7 @@ export function SettingsModal({
                   </div>
                   <div className="opacity-70 mt-1">{authStatus?.message || ''}</div>
                   <div className="opacity-60 mt-1">
-                    备用路由：<code>{authStatus?.fallback_provider || 'magpie'}/{authStatus?.fallback_model || 'group/senior'}</code>
+                    当前备用路由：<code>{piAgentConfig.fallback_provider}/{piAgentConfig.fallback_model}</code>
                   </div>
                 </div>
               </section>
@@ -1292,7 +1678,7 @@ export function SettingsModal({
             >
               关闭
             </button>
-            {tab !== 'wikis' && tab !== 'agent' && (
+            {tab !== 'wikis' && (
               <button
                 type="button"
                 disabled={saving}

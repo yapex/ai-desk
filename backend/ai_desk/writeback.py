@@ -1158,6 +1158,7 @@ async def generate_writeback_draft(
     profile_id: str | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     wiki = store.get_wiki(wiki_id)
@@ -1283,7 +1284,9 @@ async def generate_writeback_draft(
         temperature=0.2,
         transport=llm_transport,
         t3_ask_fn=t3_ask_fn,
+        pi_ask_fn=pi_ask_fn,
         gemini_dock_ask_fn=gemini_dock_ask_fn,
+        store=store,
     )
 
     parsed: dict[str, Any]
@@ -2135,6 +2138,7 @@ async def quick_save_thread_to_wiki(
     profile_id: str | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """One-click summarize an entire multi-turn Q&A thread and commit it into the target Wiki."""
@@ -2152,6 +2156,7 @@ async def quick_save_thread_to_wiki(
         profile_id=profile_id,
         llm_transport=llm_transport,
         t3_ask_fn=t3_ask_fn,
+        pi_ask_fn=pi_ask_fn,
         gemini_dock_ask_fn=gemini_dock_ask_fn,
     )
     d = draft_res["draft"]

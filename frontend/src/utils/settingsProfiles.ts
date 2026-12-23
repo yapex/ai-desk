@@ -14,7 +14,7 @@ export interface DraftProfile extends LLMProfilePublic {
 }
 
 export const SELECTABLE_PROTOCOLS: readonly LLMProtocol[] = [
-  't3',
+  'pi',
   'gemini_dock',
   'openai_compatible',
   'anthropic',
@@ -24,7 +24,7 @@ export const SELECTABLE_PROTOCOLS: readonly LLMProtocol[] = [
 export function filterVisibleTemplates(
   templates: LLMProviderTemplate[] | undefined | null
 ): LLMProviderTemplate[] {
-  return templates ? [...templates] : []
+  return templates ? templates.filter((t) => t.protocol !== 't3') : []
 }
 
 function toDraftProfile(profile: LLMProfilePublic): DraftProfile {
@@ -47,18 +47,18 @@ export function partitionSettingsProfiles(config: AppConfig): {
 
   if (drafts.length === 0) {
     drafts.push({
-      id: 'builtin-t3',
-      name: 'T3 Code（本机免配）',
-      protocol: 't3',
-      template_id: 't3',
-      provider: config.t3_provider,
-      model: config.t3_model,
+      id: 'builtin-pi',
+      name: '专属 Pi Agent（本机隔离）',
+      protocol: 'pi',
+      template_id: 'pi',
+      provider: config.pi_agent_config?.provider || config.pi_provider || 'google-ai-ultra',
+      model: config.pi_agent_config?.model || config.pi_model || 'gemini-helium',
       base_url: '',
       has_api_key: false,
       api_key_masked: '',
       requires_api_key: false,
-      reasoning_effort: '',
-      t3_options: { ...(config.t3_options || {}) },
+      reasoning_effort: (config.pi_agent_config?.thinking || config.pi_thinking || 'xhigh') as DraftProfile['reasoning_effort'],
+      t3_options: {},
       api_key_input: '',
       clear_api_key: false,
     })

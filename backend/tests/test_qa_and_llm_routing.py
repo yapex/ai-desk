@@ -148,12 +148,13 @@ def test_t3_and_gemini_dock_qa_routing(tmp_path: Path, monkeypatch) -> None:
         json.dumps([{"id": "w1", "name": "W1", "root_path": str(w1)}]),
     )
 
-    async def fake_t3(**kwargs):
+    async def fake_pi(**kwargs):
         return {
             "ok": True,
-            "thread_id": "t3_mock_1",
-            "thread_link": "t3://thread/t3_mock_1",
-            "reply": "来自 T3 的回复",
+            "session_id": "pi_mock_1",
+            "reply": "来自 Pi Agent 的回复",
+            "provider": "google-ai-ultra",
+            "model": "gemini-helium",
         }
 
     async def fake_gd(**kwargs):
@@ -161,20 +162,20 @@ def test_t3_and_gemini_dock_qa_routing(tmp_path: Path, monkeypatch) -> None:
 
     app = create_app(
         Settings(data_dir=data_dir),
-        t3_ask_fn=fake_t3,
+        pi_ask_fn=fake_pi,
         gemini_dock_ask_fn=fake_gd,
     )
     client = TestClient(app)
 
-    # Default is builtin-t3
-    r_t3 = client.post(
+    # Default is builtin-pi
+    r_pi = client.post(
         "/api/qa/ask",
-        json={"scope_type": "wiki", "scope_id": "w1", "question": "测试 T3"},
+        json={"scope_type": "wiki", "scope_id": "w1", "question": "测试 Pi Agent"},
     )
-    evs_t3 = _parse_sse(r_t3.text)
-    done_t3 = next(p for n, p in evs_t3 if n == "done")
-    assert done_t3["message"]["content"] == "来自 T3 的回复"
-    assert done_t3["t3_thread_id"] == "t3_mock_1"
+    evs_pi = _parse_sse(r_pi.text)
+    done_pi = next(p for n, p in evs_pi if n == "done")
+    assert done_pi["message"]["content"] == "来自 Pi Agent 的回复"
+    assert done_pi["t3_thread_id"] == "pi_mock_1"
 
     # Switch to builtin-gemini-dock
     r_gd = client.post(
@@ -390,12 +391,13 @@ async def test_qa_ask_persists_reply_after_sse_client_disconnects(
         await release.wait()
         return {
             "ok": True,
+            "session_id": "pi_bg_1",
             "thread_id": "t3_bg_1",
             "thread_link": "t3://t3_bg_1",
             "reply": "断线后依然落库的回复",
         }
 
-    app = create_app(Settings(data_dir=data_dir), t3_ask_fn=slow_t3)
+    app = create_app(Settings(data_dir=data_dir), pi_ask_fn=slow_t3)
     body_bytes = json.dumps(
         {"scope_type": "wiki", "scope_id": "w1", "question": "测试刷新断线"}
     ).encode("utf-8")

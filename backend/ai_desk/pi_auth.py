@@ -119,11 +119,19 @@ async def check_pi_google_auth(
     runner_fn: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
 ) -> dict[str, Any]:
     """Check Pi Google OAuth health and 7-day grant window without leaking secrets."""
-    target_provider = (provider or settings.pi_provider or "google-ai-ultra").strip()
+    pi_cfg: dict[str, Any] = {}
+    if store is not None and hasattr(store, "get_pi_agent_config"):
+        try:
+            raw_cfg = store.get_pi_agent_config()
+            if isinstance(raw_cfg, dict):
+                pi_cfg = raw_cfg
+        except Exception:
+            pi_cfg = {}
+    target_provider = (provider or pi_cfg.get("provider") or settings.pi_provider or "google-ai-ultra").strip()
     now_dt = _now_utc()
     checked_at = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
-    fallback_provider = settings.pi_fallback_provider
-    fallback_model = settings.pi_fallback_model
+    fallback_provider = str(pi_cfg.get("fallback_provider") or settings.pi_fallback_provider).strip()
+    fallback_model = str(pi_cfg.get("fallback_model") or settings.pi_fallback_model).strip()
 
     base: dict[str, Any] = {
         "provider": target_provider,
@@ -231,8 +239,18 @@ async def ensure_pi_route_ready(
     check_runner_fn: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
 ) -> dict[str, Any]:
     """Fail-fast gate before invoking Pi CLI; returns explicit route metadata."""
-    eff_provider = (provider or settings.pi_provider or "google-ai-ultra").strip()
-    eff_model = (model or settings.pi_model or "gemini-4-neon").strip()
+    pi_cfg: dict[str, Any] = {}
+    if store is not None and hasattr(store, "get_pi_agent_config"):
+        try:
+            raw_cfg = store.get_pi_agent_config()
+            if isinstance(raw_cfg, dict):
+                pi_cfg = raw_cfg
+        except Exception:
+            pi_cfg = {}
+    eff_provider = (provider or pi_cfg.get("provider") or settings.pi_provider or "google-ai-ultra").strip()
+    eff_model = (model or pi_cfg.get("model") or settings.pi_model or "gemini-helium").strip()
+    eff_fb_provider = str(pi_cfg.get("fallback_provider") or settings.pi_fallback_provider).strip()
+    eff_fb_model = str(pi_cfg.get("fallback_model") or settings.pi_fallback_model).strip()
 
     if eff_provider != "google-ai-ultra":
         return {
@@ -258,8 +276,8 @@ async def ensure_pi_route_ready(
 
     if allow_fallback:
         return {
-            "provider": settings.pi_fallback_provider,
-            "model": settings.pi_fallback_model,
+            "provider": eff_fb_provider,
+            "model": eff_fb_model,
             "used_fallback": True,
             "fallback_reason": status["message"],
             "auth_status": status,

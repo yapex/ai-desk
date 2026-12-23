@@ -457,6 +457,19 @@ class ResearchOrchestrator:
                     log_tail="\n".join(trace_lines)[-2000:],
                 )
 
+        pi_cfg = (
+            self._store.get_pi_agent_config()
+            if hasattr(self._store, "get_pi_agent_config")
+            else {}
+        )
+        eff_thinking = str(pi_cfg.get("thinking") or self._settings.pi_thinking)
+        eff_skills = tuple(
+            str(s).strip()
+            for s in (pi_cfg.get("skills") or STEP_SKILL_MAP["prep"])
+            if str(s).strip()
+        )
+        prep_skills = tuple(dict.fromkeys((*STEP_SKILL_MAP["prep"], *eff_skills))) if "data-pipeline" in eff_skills else STEP_SKILL_MAP["prep"]
+        eff_allow_fb = bool(allow_fallback or pi_cfg.get("auto_fallback", False))
         if self._pi_runner_fn is not None:
             pi_res = await self._pi_runner_fn(
                 step_key="prep",
@@ -464,9 +477,9 @@ class ResearchOrchestrator:
                 prompt=prompt,
                 work_dir=work_dir,
                 report_file=bundle_out,
-                allow_fallback=allow_fallback,
+                allow_fallback=eff_allow_fb,
                 cancel_event=cancel_ev,
-                thinking=self._settings.pi_thinking,
+                thinking=eff_thinking,
             )
         else:
             pi_res = await run_pi_json_turn(
@@ -474,9 +487,10 @@ class ResearchOrchestrator:
                 prompt=prompt,
                 cwd=work_dir,
                 store=self._store,
-                skills=STEP_SKILL_MAP["prep"],
-                thinking=self._settings.pi_thinking,
-                allow_fallback=allow_fallback,
+                skills=prep_skills,
+                thinking=eff_thinking,
+                allow_fallback=eff_allow_fb,
+                heartbeat_timeout_sec=float(pi_cfg.get("heartbeat_timeout_sec") or self._settings.pi_heartbeat_timeout_sec),
                 on_tool_trace=_on_trace,
                 cancel_event=cancel_ev,
                 check_runner_fn=self._pi_auth_check_runner,
@@ -698,8 +712,22 @@ class ResearchOrchestrator:
                     step_key=sk, symbol=symbol, prompt=prompt, work_dir=work_dir, report_file=report_file, allow_fallback=allow_fallback, cancel_event=cancel_ev
                 )
             else:
+                pi_cfg = (
+                    self._store.get_pi_agent_config()
+                    if hasattr(self._store, "get_pi_agent_config")
+                    else {}
+                )
                 res = await run_pi_json_turn(
-                    self._settings, prompt=prompt, cwd=work_dir, store=self._store, skills=STEP_SKILL_MAP[sk], allow_fallback=allow_fallback, cancel_event=cancel_ev, check_runner_fn=self._pi_auth_check_runner
+                    self._settings,
+                    prompt=prompt,
+                    cwd=work_dir,
+                    store=self._store,
+                    skills=STEP_SKILL_MAP[sk],
+                    thinking=str(pi_cfg.get("thinking") or self._settings.pi_thinking),
+                    allow_fallback=bool(allow_fallback or pi_cfg.get("auto_fallback", False)),
+                    heartbeat_timeout_sec=float(pi_cfg.get("heartbeat_timeout_sec") or self._settings.pi_heartbeat_timeout_sec),
+                    cancel_event=cancel_ev,
+                    check_runner_fn=self._pi_auth_check_runner,
                 )
             if res.get("ok"):
                 if not report_file.is_file() and res.get("reply"):
@@ -971,13 +999,20 @@ class ResearchOrchestrator:
                             log_tail="\n".join(step_trace_lines)[-2000:],
                         )
 
+                pi_cfg = (
+                    self._store.get_pi_agent_config()
+                    if hasattr(self._store, "get_pi_agent_config")
+                    else {}
+                )
                 res = await run_pi_json_turn(
                     self._settings,
                     prompt=prompt,
                     cwd=work_dir,
                     store=self._store,
                     skills=STEP_SKILL_MAP.get(sk, STEP_SKILL_MAP["teardown"]),
-                    allow_fallback=allow_fallback,
+                    thinking=str(pi_cfg.get("thinking") or self._settings.pi_thinking),
+                    allow_fallback=bool(allow_fallback or pi_cfg.get("auto_fallback", False)),
+                    heartbeat_timeout_sec=float(pi_cfg.get("heartbeat_timeout_sec") or self._settings.pi_heartbeat_timeout_sec),
                     on_tool_trace=_on_pi_trace,
                     cancel_event=cancel_ev,
                     check_runner_fn=self._pi_auth_check_runner,

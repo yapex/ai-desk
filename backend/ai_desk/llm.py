@@ -19,6 +19,7 @@ from .gemini_dock_bridge import (
     check_gemini_dock_health,
     detect_gemini_dock_model,
 )
+from .pi_invest_agent import PiBridgeError, ask_via_pi, list_pi_cli_models
 from .t3_bridge import T3BridgeError, ask_via_t3
 
 
@@ -534,13 +535,59 @@ async def test_llm_profile(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_check_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    store: Any | None = None,
 ) -> dict[str, Any]:
-    protocol = (profile.get("protocol") or "t3").strip()
-    model = (profile.get("model") or (cfg.t3_model if protocol == "t3" else "")).strip()
+    protocol = (profile.get("protocol") or "pi").strip()
+    model = (
+        profile.get("model")
+        or (cfg.pi_model if protocol == "pi" else (cfg.t3_model if protocol == "t3" else ""))
+    ).strip()
     t0 = time.monotonic()
 
     try:
+        if protocol == "pi":
+            provider = (profile.get("provider") or cfg.pi_provider).strip()
+            if pi_ask_fn is not None:
+                res = await pi_ask_fn(
+                    settings=cfg,
+                    prompt="Reply with OK only.",
+                    title="AI Desk Pi 连接测试",
+                    provider=provider,
+                    model=model,
+                    thinking="off",
+                    no_tools=True,
+                    no_session=True,
+                    allow_fallback=True,
+                )
+            else:
+                res = await ask_via_pi(
+                    cfg,
+                    prompt="Reply with OK only.",
+                    store=store,
+                    provider=provider,
+                    model=model,
+                    thinking="off",
+                    no_tools=True,
+                    no_session=True,
+                    include_invest_redlines=False,
+                    allow_fallback=True,
+                    heartbeat_timeout_sec=45.0,
+                )
+            reply = (res.get("reply") or "").strip()
+            if not reply:
+                raise PiBridgeError("Pi Agent 未返回内容")
+            used_fb = bool(res.get("used_fallback", False))
+            latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+            return {
+                "ok": True,
+                "latency_ms": latency_ms,
+                "protocol": protocol,
+                "model": str(res.get("model") or model),
+                "reply_preview": (f"{reply[:100]}（已自动切备用路由）" if used_fb else reply[:120]),
+                "error": None,
+            }
         if protocol == "gemini_dock":
             dock_url = (profile.get("base_url") or "").strip() or None
             if gemini_dock_check_fn is not None:
@@ -643,6 +690,9 @@ async def list_remote_models(
             out.append({"id": detected, "label": f"当前 Gemini.app 模型 ({detected})"})
         out.append({"id": DEFAULT_GEMINI_DOCK_MODEL, "label": "跟随 Gemini.app 当前所选模型"})
         return out
+
+    if protocol == "pi":
+        return await list_pi_cli_models(cfg, provider=(profile.get("provider") or "").strip())
 
     if protocol == "t3":
         provider = (profile.get("provider") or cfg.t3_provider).strip()
@@ -750,11 +800,49 @@ async def complete_llm_prompt(
     max_tokens: int = 4096,
     transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     gemini_dock_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    store: Any | None = None,
 ) -> str:
-    """Invoke any configured LLM backend (t3 / gemini_dock / streaming HTTP) and return the full reply text."""
-    protocol = (profile.get("protocol") or "t3").strip()
+    """Invoke any configured LLM backend (pi / gemini_dock / streaming HTTP / legacy t3) and return the full reply text."""
+    protocol = (profile.get("protocol") or "pi").strip()
     eff_model = (model_override or profile.get("model") or "").strip()
+
+    if protocol == "pi":
+        provider = (profile.get("provider") or cfg.pi_provider).strip()
+        model = eff_model or cfg.pi_model
+        thinking = str(profile.get("reasoning_effort") or "low").strip()
+        if pi_ask_fn is not None:
+            res = await pi_ask_fn(
+                settings=cfg,
+                system_instruction=system_instruction,
+                prompt=prompt,
+                title=title,
+                provider=provider,
+                model=model,
+                thinking=thinking,
+                no_tools=True,
+                no_session=True,
+                allow_fallback=True,
+            )
+        else:
+            res = await ask_via_pi(
+                cfg,
+                prompt=prompt,
+                system_instruction=system_instruction,
+                store=store,
+                provider=provider,
+                model=model,
+                thinking=thinking,
+                no_tools=True,
+                no_session=True,
+                include_invest_redlines=False,
+                allow_fallback=True,
+            )
+        reply = str(res.get("reply") or "").strip()
+        if not reply:
+            raise PiBridgeError("Pi Agent 未返回内容")
+        return reply
 
     if protocol == "t3":
         provider = (profile.get("provider") or cfg.t3_provider).strip()

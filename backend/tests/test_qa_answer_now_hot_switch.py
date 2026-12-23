@@ -194,7 +194,7 @@ async def test_research_qa_context_uses_wiki_prefix_and_research_report_kind(tmp
     assert "[[warren_buffett_wiki:" not in prompt
 
 
-@pytest.mark.parametrize("slow_protocol", ["t3", "gemini_dock"])
+@pytest.mark.parametrize("slow_protocol", ["pi", "gemini_dock", "t3"])
 def test_qa_answer_now_works_on_production_t3_and_geminidock_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -263,6 +263,7 @@ def test_qa_answer_now_works_on_production_t3_and_geminidock_paths(
         llm_transport=httpx.MockTransport(fast_sse_handler),
         gemini_dock_transport=httpx.MockTransport(gd_handler),
         gd_poll_interval_sec=0.05,
+        pi_ask_fn=slow_fn if slow_protocol == "pi" else None,
         t3_ask_fn=slow_fn if slow_protocol == "t3" else None,
         # Notice: qa_deep_runner is None (production path!)
     )

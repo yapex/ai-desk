@@ -137,7 +137,7 @@ def test_complete_quick_save_persists_note_transcript_chart_external_links_and_i
         scope_id="warren_buffett_wiki",
         page_path="index.md",
         title="巴菲特买卖苹果复盘",
-        backend_id="builtin-t3",
+        backend_id="builtin-pi",
     )
     store.append_qa_message(thread_id=th["id"], role="user", content="最初何时买苹果？", mode="research")
     store.append_qa_message(
@@ -193,9 +193,9 @@ def test_complete_quick_save_persists_note_transcript_chart_external_links_and_i
             ),
         }
 
-    app = create_app(cfg, t3_ask_fn=fake_t3)
+    app = create_app(cfg, pi_ask_fn=fake_t3)
     client = TestClient(app)
-    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-t3"}})
+    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-pi"}})
 
     resp = client.post(
         "/api/writeback/thread-quick-save",
@@ -359,7 +359,7 @@ def test_yapex_ob_quick_save_routes_html_charts_via_wiki_py_asset_cli(
         scope_id="yapex_ob",
         page_path="entities/苹果.md",
         title="苹果估值复盘",
-        backend_id="builtin-t3",
+        backend_id="builtin-pi",
     )
     store.append_qa_message(thread_id=th["id"], role="user", content="苹果回购效率变化？", mode="qa")
     store.append_qa_message(
@@ -404,9 +404,9 @@ def test_yapex_ob_quick_save_routes_html_charts_via_wiki_py_asset_cli(
             ),
         }
 
-    app = create_app(cfg, t3_ask_fn=fake_t3)
+    app = create_app(cfg, pi_ask_fn=fake_t3)
     client = TestClient(app)
-    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-t3"}})
+    client.put("/api/settings", json={"task_routes": {"writeback": "builtin-pi"}})
 
     resp = client.post(
         "/api/writeback/thread-quick-save",

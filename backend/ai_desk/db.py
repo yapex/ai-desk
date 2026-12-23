@@ -15,11 +15,13 @@ from typing import Any, Iterator
 from .config import (
     DEFAULT_CURATOR_PREFS,
     DEFAULT_FILING_PREFS,
+    DEFAULT_PI_AGENT_CONFIG,
     FILING_CATEGORIES,
     FILING_SCAN_MODES,
     LLM_PROTOCOLS,
     LLM_REASONING_EFFORTS,
     LLM_TASK_SLOTS,
+    PI_THINKING_OPTIONS,
     WEB_RESEARCH_PROTOCOLS,
     Settings,
     default_wiki_profiles,
@@ -576,7 +578,26 @@ class DeskStore:
             protocol = "openai_compatible"
         name = str(raw.get("name") or pid).strip() or pid
         model = str(raw.get("model") or "").strip()
-        template_id = str(raw.get("template_id") or ("t3" if protocol == "t3" else "")).strip()
+        template_id = str(raw.get("template_id") or ("pi" if protocol == "pi" else ("t3" if protocol == "t3" else ""))).strip()
+        if protocol == "pi":
+            provider = str(raw.get("provider") or self.settings.pi_provider).strip()
+            pi_model = model or self.settings.pi_model
+            raw_think = str(raw.get("reasoning_effort") if raw.get("reasoning_effort") is not None else self.settings.pi_thinking).strip().lower()
+            if raw_think not in PI_THINKING_OPTIONS:
+                raw_think = self.settings.pi_thinking
+            return {
+                "id": pid,
+                "name": name,
+                "protocol": "pi",
+                "template_id": template_id or "pi",
+                "provider": provider,
+                "model": pi_model,
+                "base_url": "",
+                "api_key": "",
+                "requires_api_key": False,
+                "reasoning_effort": raw_think,
+                "t3_options": {},
+            }
         if protocol == "t3":
             provider = str(raw.get("provider") or self.settings.t3_provider).strip()
             t3_model = model or self.settings.t3_model
@@ -634,11 +655,73 @@ class DeskStore:
             "t3_options": {},
         }
 
+    def _sanitize_pi_agent_config(self, raw: dict[str, Any] | None) -> dict[str, Any]:
+        base = dict(DEFAULT_PI_AGENT_CONFIG)
+        base["provider"] = self.settings.pi_provider or base["provider"]
+        base["model"] = self.settings.pi_model or base["model"]
+        base["thinking"] = self.settings.pi_thinking or base["thinking"]
+        base["fallback_provider"] = self.settings.pi_fallback_provider or base["fallback_provider"]
+        base["fallback_model"] = self.settings.pi_fallback_model or base["fallback_model"]
+        base["heartbeat_timeout_sec"] = int(max(30, min(900, round(float(self.settings.pi_heartbeat_timeout_sec or 180)))))
+        if not isinstance(raw, dict):
+            base["skills"] = list(base["skills"])
+            return base
+        for key in ("provider", "model", "fallback_provider", "fallback_model"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                base[key] = val.strip()
+        think = str(raw.get("thinking") if raw.get("thinking") is not None else base["thinking"]).strip().lower()
+        base["thinking"] = think if think in PI_THINKING_OPTIONS else str(base["thinking"])
+        if isinstance(raw.get("auto_fallback"), bool):
+            base["auto_fallback"] = raw["auto_fallback"]
+        if isinstance(raw.get("read_only_tools_for_qa"), bool):
+            base["read_only_tools_for_qa"] = raw["read_only_tools_for_qa"]
+        if isinstance(raw.get("heartbeat_timeout_sec"), (int, float)):
+            base["heartbeat_timeout_sec"] = max(30, min(900, int(raw["heartbeat_timeout_sec"])))
+        raw_skills = raw.get("skills")
+        if isinstance(raw_skills, list):
+            cleaned_skills: list[str] = []
+            for item in raw_skills:
+                s = str(item or "").strip()
+                if s and s not in cleaned_skills and re.fullmatch(r"[A-Za-z0-9._-]+", s):
+                    cleaned_skills.append(s)
+            base["skills"] = cleaned_skills
+        else:
+            base["skills"] = list(base["skills"])
+        return base
+
+    def get_pi_agent_config(self) -> dict[str, Any]:
+        saved = self.get_setting("pi_agent_config", {})
+        return self._sanitize_pi_agent_config(saved if isinstance(saved, dict) else {})
+
+    def save_pi_agent_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(self.get_pi_agent_config())
+        if isinstance(patch, dict):
+            merged.update(patch)
+        sanitized = self._sanitize_pi_agent_config(merged)
+        self.set_setting("pi_agent_config", sanitized)
+
+        # Keep builtin-pi backend profile synchronized with pi_agent_config
+        saved_ai = self.get_setting("ai_config", None)
+        if isinstance(saved_ai, dict) and isinstance(saved_ai.get("llm_profiles"), list):
+            changed = False
+            for prof in saved_ai["llm_profiles"]:
+                if isinstance(prof, dict) and (prof.get("id") == "builtin-pi" or prof.get("protocol") == "pi"):
+                    prof["provider"] = sanitized["provider"]
+                    prof["model"] = sanitized["model"]
+                    prof["reasoning_effort"] = sanitized["thinking"]
+                    changed = True
+                    break
+            if changed:
+                self.set_setting("ai_config", saved_ai)
+        return sanitized
+
     def get_runtime_ai_config(self) -> dict[str, Any]:
         saved = self.get_setting("ai_config", {}) or {}
-        legacy_ai_mode = (saved.get("ai_mode") or self.settings.ai_mode or "t3").strip()
-        if legacy_ai_mode not in ("t3", "gemini_direct"):
-            legacy_ai_mode = "t3"
+        pi_cfg = self.get_pi_agent_config()
+        legacy_ai_mode = (saved.get("ai_mode") or self.settings.ai_mode or "pi").strip()
+        if legacy_ai_mode not in ("pi", "t3", "gemini_direct"):
+            legacy_ai_mode = "pi"
         legacy_gem_key = (saved.get("gemini_api_key") or self.settings.gemini_api_key or "").strip()
         legacy_gem_model = (saved.get("gemini_model") or self.settings.gemini_model).strip()
         legacy_gem_base = (saved.get("gemini_base_url") or self.settings.gemini_base_url).strip().rstrip("/")
@@ -648,6 +731,46 @@ class DeskStore:
 
         raw_profiles = saved.get("llm_profiles")
         if isinstance(raw_profiles, list) and len(raw_profiles) > 0:
+            # One-time seamless migration: replace legacy builtin-t3 with dedicated builtin-pi
+            if (
+                not saved.get("pi_migrated")
+                and any(isinstance(p, dict) and p.get("id") == "builtin-t3" for p in raw_profiles)
+                and not any(isinstance(p, dict) and p.get("id") == "builtin-pi" for p in raw_profiles)
+            ):
+                migrated_list: list[dict[str, Any]] = []
+                for p in raw_profiles:
+                    if isinstance(p, dict) and p.get("id") == "builtin-t3":
+                        migrated_list.append(
+                            self._normalize_profile_record(
+                                {
+                                    "id": "builtin-pi",
+                                    "name": "专属 Pi Agent（本机隔离）",
+                                    "protocol": "pi",
+                                    "template_id": "pi",
+                                    "provider": pi_cfg["provider"],
+                                    "model": pi_cfg["model"],
+                                    "reasoning_effort": pi_cfg["thinking"],
+                                    "requires_api_key": False,
+                                },
+                                len(migrated_list),
+                            )
+                        )
+                    elif isinstance(p, dict):
+                        migrated_list.append(p)
+                saved["llm_profiles"] = migrated_list
+                if saved.get("default_profile_id") == "builtin-t3":
+                    saved["default_profile_id"] = "builtin-pi"
+                raw_tr = saved.get("task_routes")
+                if isinstance(raw_tr, dict):
+                    for sk, sv in list(raw_tr.items()):
+                        if sv == "builtin-t3":
+                            raw_tr[sk] = "builtin-pi"
+                if saved.get("ai_mode") == "t3":
+                    saved["ai_mode"] = "pi"
+                saved["pi_migrated"] = True
+                raw_profiles = migrated_list
+                self.set_setting("ai_config", saved)
+
             profiles = [
                 self._normalize_profile_record(p, i)
                 for i, p in enumerate(raw_profiles)
@@ -660,13 +783,13 @@ class DeskStore:
             profiles = [
                 self._normalize_profile_record(
                     {
-                        "id": "builtin-t3",
-                        "name": "T3 Code（本机免配）",
-                        "protocol": "t3",
-                        "template_id": "t3",
-                        "provider": legacy_t3_prov,
-                        "model": legacy_t3_model,
-                        "t3_options": legacy_t3_opts,
+                        "id": "builtin-pi",
+                        "name": "专属 Pi Agent（本机隔离）",
+                        "protocol": "pi",
+                        "template_id": "pi",
+                        "provider": pi_cfg["provider"],
+                        "model": pi_cfg["model"],
+                        "reasoning_effort": pi_cfg["thinking"],
                         "requires_api_key": False,
                     },
                     0,
@@ -725,7 +848,7 @@ class DeskStore:
                     4,
                 ),
             ]
-            default_profile_id = "builtin-gemini" if legacy_ai_mode == "gemini_direct" else "builtin-t3"
+            default_profile_id = "builtin-gemini" if legacy_ai_mode == "gemini_direct" else "builtin-pi"
         else:
             valid_ids = {p["id"] for p in profiles}
             cand_default = str(saved.get("default_profile_id") or "").strip()
@@ -761,14 +884,18 @@ class DeskStore:
         t3_prof = def_prof if def_prof["protocol"] == "t3" else next((p for p in profiles if p["protocol"] == "t3"), None)
         gem_prof = def_prof if def_prof["protocol"] == "gemini" else next((p for p in profiles if p["protocol"] == "gemini"), None)
 
+        ai_mode_out = "pi" if def_prof["protocol"] == "pi" else ("t3" if def_prof["protocol"] == "t3" else "gemini_direct")
         return {
-            "ai_mode": "t3" if def_prof["protocol"] == "t3" else "gemini_direct",
+            "ai_mode": ai_mode_out,
             "gemini_api_key": (gem_prof["api_key"] if gem_prof else legacy_gem_key),
             "gemini_model": (gem_prof["model"] if gem_prof and gem_prof["model"] else legacy_gem_model),
             "gemini_base_url": (gem_prof["base_url"] if gem_prof and gem_prof["base_url"] else legacy_gem_base),
             "t3_provider": (t3_prof["provider"] if t3_prof else legacy_t3_prov),
             "t3_model": (t3_prof["model"] if t3_prof else legacy_t3_model),
             "t3_options": (t3_prof["t3_options"] if t3_prof else legacy_t3_opts),
+            "pi_provider": pi_cfg["provider"],
+            "pi_model": pi_cfg["model"],
+            "pi_thinking": pi_cfg["thinking"],
             "llm_profiles": profiles,
             "default_profile_id": default_profile_id,
             "task_routes": task_routes,
@@ -830,7 +957,7 @@ class DeskStore:
             clear_key = bool(raw.get("clear_api_key"))
             incoming_key = raw.get("api_key")
             protocol = str(raw.get("protocol") or "openai_compatible").strip()
-            if protocol in ("t3", "gemini_dock") or clear_key:
+            if protocol in ("pi", "t3", "gemini_dock") or clear_key:
                 merged_raw["api_key"] = ""
             elif isinstance(incoming_key, str) and incoming_key.strip():
                 merged_raw["api_key"] = incoming_key.strip()
@@ -861,6 +988,9 @@ class DeskStore:
         }
 
         def_prof = next(p for p in normalized if p["id"] == final_default)
+        pi_prof = next((p for p in normalized if p["id"] == "builtin-pi"), None) or next(
+            (p for p in normalized if p["protocol"] == "pi"), None
+        )
         t3_prof = def_prof if def_prof["protocol"] == "t3" else next((p for p in normalized if p["protocol"] == "t3"), None)
         gem_prof = def_prof if def_prof["protocol"] == "gemini" else next((p for p in normalized if p["protocol"] == "gemini"), None)
 
@@ -868,7 +998,8 @@ class DeskStore:
         saved["llm_profiles"] = normalized
         saved["default_profile_id"] = final_default
         saved["task_routes"] = final_routes
-        saved["ai_mode"] = "t3" if def_prof["protocol"] == "t3" else "gemini_direct"
+        saved["ai_mode"] = "pi" if def_prof["protocol"] == "pi" else ("t3" if def_prof["protocol"] == "t3" else "gemini_direct")
+        saved["pi_migrated"] = True
         if t3_prof:
             saved["t3_provider"] = t3_prof["provider"]
             saved["t3_model"] = t3_prof["model"]
@@ -878,6 +1009,12 @@ class DeskStore:
             saved["gemini_model"] = gem_prof["model"]
             saved["gemini_base_url"] = gem_prof["base_url"]
         self.set_setting("ai_config", saved)
+        if pi_prof:
+            cur_pi = self.get_pi_agent_config()
+            cur_pi["provider"] = pi_prof["provider"] or cur_pi["provider"]
+            cur_pi["model"] = pi_prof["model"] or cur_pi["model"]
+            cur_pi["thinking"] = pi_prof.get("reasoning_effort") or cur_pi["thinking"]
+            self.set_setting("pi_agent_config", cur_pi)
         return self.get_runtime_ai_config()
 
     def save_reader_prefs(self, prefs: dict[str, Any]) -> dict[str, Any]:
@@ -973,7 +1110,7 @@ class DeskStore:
         ]
         qa_prof = self.resolve_llm_profile("qa")
         active_qa_needs_key = bool(
-            qa_prof["protocol"] not in ("t3", "gemini_dock")
+            qa_prof["protocol"] not in ("pi", "t3", "gemini_dock")
             and qa_prof.get("requires_api_key", True)
             and not (qa_prof.get("api_key") or "").strip()
         )
@@ -986,6 +1123,10 @@ class DeskStore:
             "t3_provider": ai["t3_provider"],
             "t3_model": ai["t3_model"],
             "t3_options": ai["t3_options"],
+            "pi_provider": ai["pi_provider"],
+            "pi_model": ai["pi_model"],
+            "pi_thinking": ai["pi_thinking"],
+            "pi_agent_config": self.get_pi_agent_config(),
             "llm_profiles": public_profiles,
             "default_profile_id": ai["default_profile_id"],
             "task_routes": ai["task_routes"],
