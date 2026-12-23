@@ -1,6 +1,7 @@
 import { ArrowLeft, ExternalLink, Loader2, Rocket, Sparkles } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { GFM_MARKDOWN_COMPONENTS } from '../utils/markdownComponents'
 import type { ReaderPrefs, VicDigestDetail, VicOpportunityItem } from '../types'
 
 interface VicDigestViewProps {
@@ -197,13 +198,15 @@ export function VicDigestView({
                   }}
                 >
                   <div
-                    className={`wiki-prose ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
+                    className={`wiki-prose min-w-0 ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
                     style={{
                       fontSize: `${Math.min(prefs.font_size, 16)}px`,
                       lineHeight: prefs.line_height,
                     }}
                   >
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{detail.digest_markdown}</ReactMarkdown>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={GFM_MARKDOWN_COMPONENTS}>
+                      {detail.digest_markdown}
+                    </ReactMarkdown>
                   </div>
                 </section>
               )}

@@ -3,6 +3,7 @@ import { ArrowLeft, CheckCircle2, FileCheck2, Loader2, Sparkles, Upload } from '
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { ArchiveRunReports, ReaderPrefs } from '../types'
+import { GFM_MARKDOWN_COMPONENTS } from '../utils/markdownComponents'
 
 interface ResearchReportViewProps {
   data: ArchiveRunReports | null
@@ -53,7 +54,7 @@ export function ResearchReportView({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col relative" style={{ backgroundColor: 'var(--wd-bg)' }}>
+    <div className="relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-x-hidden" style={{ backgroundColor: 'var(--wd-bg)' }}>
       {/* Clean full-width reader sub-bar — zero docked right QA sidebar */}
       <header
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 sm:px-5"
@@ -130,8 +131,8 @@ export function ResearchReportView({
       </header>
 
       {/* Full-width editorial report body */}
-      <div className="flex-1 overflow-y-auto px-4 py-6 pb-28 sm:px-6" onMouseUp={handleMouseUp}>
-        <div className="mx-auto max-w-3xl">
+      <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-4 py-6 pb-28 sm:px-6" onMouseUp={handleMouseUp}>
+        <div className="mx-auto w-full min-w-0 max-w-3xl">
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-20 text-xs opacity-65">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -148,13 +149,15 @@ export function ResearchReportView({
             </div>
           ) : (
             <article
-              className={`wiki-prose ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
+              className={`wiki-prose w-full min-w-0 ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
               style={{
                 fontSize: `${prefs.font_size}px`,
                 lineHeight: prefs.line_height,
               }}
             >
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeDoc.content}</ReactMarkdown>
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={GFM_MARKDOWN_COMPONENTS}>
+                {activeDoc.content}
+              </ReactMarkdown>
             </article>
           )}
         </div>

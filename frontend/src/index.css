@@ -56,6 +56,8 @@ html,
 body,
 #root {
   height: 100%;
+  max-width: 100%;
+  overflow-x: clip;
   margin: 0;
   padding: 0;
   background: var(--wd-bg);
@@ -66,10 +68,13 @@ body,
 
 /* Editorial Markdown Styling */
 .wiki-prose {
+  min-width: 0;
+  max-width: 100%;
   font-size: var(--wd-font-size, 17px);
   line-height: var(--wd-line-height, 1.8);
   color: var(--wd-ink);
   word-break: break-word;
+  overflow-wrap: break-word;
 }
 
 .wiki-prose.font-serif {
@@ -187,6 +192,7 @@ body,
 }
 
 .wiki-prose pre {
+  max-width: 100%;
   margin: 1em 0;
   padding: 0.9em 1em;
   border-radius: 10px;
@@ -204,8 +210,12 @@ body,
 }
 
 .wiki-table-scroll {
+  display: block;
+  width: 100%;
+  max-width: 100%;
   margin: 1em 0;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
   border: 1px solid var(--wd-border);
   border-radius: 10px;
@@ -240,6 +250,17 @@ body,
 
 .wiki-prose tbody tr:last-child td {
   border-bottom: none;
+}
+
+@media (max-width: 640px) {
+  .wiki-prose table {
+    font-size: 0.8em;
+  }
+
+  .wiki-prose th,
+  .wiki-prose td {
+    padding: 0.45em 0.65em;
+  }
 }
 
 .wiki-prose img {

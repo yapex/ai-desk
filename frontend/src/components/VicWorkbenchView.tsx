@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { GFM_MARKDOWN_COMPONENTS } from '../utils/markdownComponents'
 import { api } from '../api/client'
 import type {
   ReaderPrefs,
@@ -945,10 +946,10 @@ export function VicWorkbenchView({
                         <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--wd-border)' }}>
                           <div className="text-[11px] font-bold opacity-65">VIC 原文</div>
                           <article
-                            className={`wiki-prose ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
+                            className={`wiki-prose min-w-0 ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
                             style={{ fontSize: `${Math.min(prefs.font_size, 15)}px`, lineHeight: prefs.line_height }}
                           >
-                            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                            <ReactMarkdown remarkPlugins={[remarkGfm]} components={GFM_MARKDOWN_COMPONENTS}>
                               {detail.original_markdown}
                             </ReactMarkdown>
                           </article>
@@ -981,20 +982,22 @@ export function VicWorkbenchView({
                     </div>
                   )}
                   <article
-                    className={`wiki-prose ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
+                    className={`wiki-prose min-w-0 ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
                     style={{ fontSize: `${Math.min(prefs.font_size, 15)}px`, lineHeight: prefs.line_height }}
                   >
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={GFM_MARKDOWN_COMPONENTS}>
                       {detail.original_markdown || '暂无本地原文文件'}
                     </ReactMarkdown>
                   </article>
                 </div>
               ) : detail && detailMode === 'deep' ? (
                 <article
-                  className={`wiki-prose ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
+                  className={`wiki-prose min-w-0 ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
                   style={{ fontSize: `${Math.min(prefs.font_size, 16)}px`, lineHeight: prefs.line_height }}
                 >
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{detail.deep_markdown}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={GFM_MARKDOWN_COMPONENTS}>
+                    {detail.deep_markdown}
+                  </ReactMarkdown>
                 </article>
               ) : null}
             </div>
@@ -1050,10 +1053,12 @@ export function VicWorkbenchView({
                 </div>
               ) : digestData?.digest_markdown ? (
                 <article
-                  className={`wiki-prose ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
+                  className={`wiki-prose min-w-0 ${prefs.font_family === 'serif' ? 'font-serif' : ''}`}
                   style={{ fontSize: `${Math.min(prefs.font_size, 15)}px`, lineHeight: prefs.line_height }}
                 >
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{digestData.digest_markdown}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={GFM_MARKDOWN_COMPONENTS}>
+                    {digestData.digest_markdown}
+                  </ReactMarkdown>
                 </article>
               ) : (
                 <div className="py-12 text-center text-xs opacity-60">暂无该批次日报内容</div>
