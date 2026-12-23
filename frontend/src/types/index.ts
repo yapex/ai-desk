@@ -447,6 +447,29 @@ export interface QAThread {
 
 export type InboxReviewStatus = 'pending' | 'ingested' | 'rejected'
 
+export type InboxBatchAction = 'delete' | 'pin' | 'unpin' | 'set_status' | 'ingest'
+
+export interface InboxBatchItemResult {
+  doc_id: string
+  status: 'ok' | 'skipped' | 'error'
+  reason?: string
+  doc?: InboxDoc
+  run_id?: string
+  wiki_id?: string
+  target_paths?: string[]
+}
+
+export interface InboxBatchResponse {
+  action: InboxBatchAction
+  requested: number
+  succeeded: number
+  skipped: number
+  failed: number
+  results: InboxBatchItemResult[]
+  deleted_ids?: string[]
+  counts: InboxStatusCounts
+}
+
 export interface InboxStatusCounts {
   all: number
   pending: number

@@ -7,9 +7,13 @@ import {
   FileCode2,
   FileText,
   History,
+  ListChecks,
+  Loader2,
   PanelLeft,
   Pin,
+  PinOff,
   Plus,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -19,13 +23,27 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import type {
+  InboxBatchAction,
   InboxDoc,
   InboxReviewStatus,
   InboxStatusCounts,
   ReaderPrefs,
   WikiProfile,
 } from '../types'
+import {
+  formatBatchActionResult,
+  invertVisibleSelection,
+  pruneSelectedIds,
+  summarizeBatchSelection,
+  toggleDocSelection,
+  toggleSelectAllVisible,
+} from '../utils/inboxBatch'
 import { stripFrontmatter } from '../utils/markdown'
+import {
+  InboxBatchDeleteModal,
+  InboxBatchIngestModal,
+  type BatchIngestCompleteSummary,
+} from './InboxBatchModals'
 import { MarkdownArticle } from './MarkdownArticle'
 
 interface InboxViewProps {
@@ -53,6 +71,8 @@ interface InboxViewProps {
   onApproveIngest: (doc: InboxDoc, hasQANotes: boolean) => void
   onOpenIngestReport: (runId: string) => void
   onJumpToWikiPage: (wikiId: string, relPath: string) => void
+  onWikiMutated?: (wikiId: string) => Promise<void>
+  onNotifyToast?: (text: string, actionLabel?: string, onAction?: () => void) => void
   onRegisterSwipeDocument?: (doc: Document) => () => void
 }
 
@@ -102,6 +122,8 @@ export function InboxView({
   onApproveIngest,
   onOpenIngestReport,
   onJumpToWikiPage,
+  onWikiMutated,
+  onNotifyToast,
   onRegisterSwipeDocument,
 }: InboxViewProps) {
   const [searchQ, setSearchQ] = useState('')
@@ -116,6 +138,15 @@ export function InboxView({
   const [actionErr, setActionErr] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
 
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [lastAnchorId, setLastAnchorId] = useState<string | null>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
+  const [batchDeleteErr, setBatchDeleteErr] = useState<string | null>(null)
+  const [batchIngestOpen, setBatchIngestOpen] = useState(false)
+  const [batchNotice, setBatchNotice] = useState<string | null>(null)
+
   const [selectionPopup, setSelectionPopup] = useState<{
     quote: string
     x: number
@@ -125,8 +156,52 @@ export function InboxView({
   const mdRef = useRef<HTMLDivElement>(null)
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const iframeCleanupRef = useRef<(() => void) | null>(null)
+  const selectAllCheckboxRef = useRef<HTMLInputElement>(null)
   const onSelectionChangeCoarseRef = useRef(onSelectionChangeCoarse)
   onSelectionChangeCoarseRef.current = onSelectionChangeCoarse
+
+  const visibleIds = docs.map((d) => d.doc_id)
+  const selectionSummary = summarizeBatchSelection(docs, selectedIds)
+  const selectedDocs = docs.filter((d) => selectionSummary.selectedVisibleIds.includes(d.doc_id))
+  const eligibleIngestDocs = docs.filter((d) =>
+    selectionSummary.eligibleIngestIds.includes(d.doc_id)
+  )
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      const next = pruneSelectedIds(prev, docs.map((d) => d.doc_id))
+      if (next.length === prev.length && next.every((id, idx) => id === prev[idx])) {
+        return prev
+      }
+      return next
+    })
+  }, [docs])
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = selectionSummary.someVisibleSelected
+    }
+  }, [selectionSummary.someVisibleSelected])
+
+  useEffect(() => {
+    if (!batchMode) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !activeDoc &&
+        !importOpen &&
+        !batchDeleteOpen &&
+        !batchIngestOpen &&
+        !batchBusy
+      ) {
+        setBatchMode(false)
+        setSelectedIds([])
+        setLastAnchorId(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [batchMode, activeDoc, importOpen, batchDeleteOpen, batchIngestOpen, batchBusy])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -346,6 +421,135 @@ export function InboxView({
     }
   }
 
+  const handleToggleBatchMode = () => {
+    if (batchBusy) return
+    setActionErr(null)
+    setBatchNotice(null)
+    if (batchMode) {
+      setBatchMode(false)
+      setSelectedIds([])
+      setLastAnchorId(null)
+    } else {
+      setBatchMode(true)
+      setSelectedIds([])
+      setLastAnchorId(null)
+    }
+  }
+
+  const handleToggleCardSelect = (docId: string, shiftKey: boolean) => {
+    if (batchBusy) return
+    const next = toggleDocSelection(selectedIds, docId, visibleIds, lastAnchorId, shiftKey)
+    setSelectedIds(next.selectedIds)
+    setLastAnchorId(next.anchorId)
+  }
+
+  const handleRunBatchSimple = async (
+    action: Exclude<InboxBatchAction, 'delete' | 'ingest'>,
+    docIds: string[],
+    reviewStatus?: 'pending' | 'rejected'
+  ) => {
+    if (docIds.length === 0 || batchBusy) return
+    setBatchBusy(true)
+    setActionErr(null)
+    setBatchNotice(null)
+    try {
+      const res = await api.batchInboxDocs({
+        action,
+        doc_ids: docIds,
+        review_status: reviewStatus,
+      })
+      const msg = formatBatchActionResult({
+        action,
+        review_status: reviewStatus,
+        succeeded: res.succeeded,
+        skipped: res.skipped,
+        failed: res.failed,
+      })
+      setBatchNotice(msg)
+      onNotifyToast?.(msg)
+      if (res.failed > 0) {
+        const failedIds = res.results.filter((r) => r.status === 'error').map((r) => r.doc_id)
+        setSelectedIds(failedIds)
+      } else {
+        setSelectedIds([])
+        setLastAnchorId(null)
+      }
+      await onRefreshList(searchQ, statusFilter)
+    } catch (err) {
+      setActionErr(err instanceof Error ? `批量操作失败：${err.message}` : '批量操作失败')
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  const handleConfirmBatchDelete = async () => {
+    const ids = selectionSummary.selectedVisibleIds
+    if (ids.length === 0 || batchBusy) return
+    setBatchBusy(true)
+    setBatchDeleteErr(null)
+    setActionErr(null)
+    setBatchNotice(null)
+    try {
+      const res = await api.batchInboxDocs({
+        action: 'delete',
+        doc_ids: ids,
+      })
+      if (activeDoc && res.deleted_ids?.includes(activeDoc.doc_id)) {
+        onCloseDoc()
+      }
+      const msg = formatBatchActionResult({
+        action: 'delete',
+        succeeded: res.succeeded,
+        skipped: res.skipped,
+        failed: res.failed,
+      })
+      setBatchDeleteOpen(false)
+      setBatchNotice(msg)
+      onNotifyToast?.(msg)
+      if (res.failed > 0) {
+        const failedIds = res.results.filter((r) => r.status === 'error').map((r) => r.doc_id)
+        setSelectedIds(failedIds)
+      } else {
+        setSelectedIds([])
+        setLastAnchorId(null)
+      }
+      await onRefreshList(searchQ, statusFilter)
+    } catch (err) {
+      setBatchDeleteErr(err instanceof Error ? `批量删除失败：${err.message}` : '批量删除失败')
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  const handleBatchIngestComplete = async (summary: BatchIngestCompleteSummary) => {
+    const msg = formatBatchActionResult({
+      action: 'ingest',
+      succeeded: summary.succeededIds.length,
+      skipped: selectionSummary.ingestedIds.length + summary.cancelledIds.length,
+      failed: summary.failedIds.length,
+    })
+    setBatchNotice(msg)
+    onNotifyToast?.(msg)
+    if (summary.failedIds.length > 0 || summary.cancelledIds.length > 0) {
+      setSelectedIds([...summary.failedIds, ...summary.cancelledIds])
+    } else {
+      setSelectedIds([])
+      setLastAnchorId(null)
+    }
+    await onRefreshList(searchQ, statusFilter)
+    if (summary.succeededIds.length > 0 && summary.targetWikiId) {
+      await onWikiMutated?.(summary.targetWikiId)
+    }
+  }
+
+  const statusBreakdownText = [
+    selectionSummary.pendingIds.length > 0 ? `待审 ${selectionSummary.pendingIds.length}` : '',
+    selectionSummary.rejectedIds.length > 0 ? `暂不入库 ${selectionSummary.rejectedIds.length}` : '',
+    selectionSummary.ingestedIds.length > 0 ? `已入库 ${selectionSummary.ingestedIds.length}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
   const wikiNameById = (wid: string) =>
     wikis.find((w) => w.id === wid)?.name || wid
 
@@ -526,15 +730,38 @@ export function InboxView({
               </button>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={() => setImportOpen(true)}
-              className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
-              style={{ backgroundColor: 'var(--wd-accent)' }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              投稿 / 导入
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={!batchMode && docs.length === 0 && counts.all === 0}
+                onClick={handleToggleBatchMode}
+                className="flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-45"
+                style={
+                  batchMode
+                    ? {
+                        backgroundColor: 'var(--wd-accent-soft)',
+                        borderColor: 'var(--wd-accent)',
+                        color: 'var(--wd-accent)',
+                      }
+                    : {
+                        backgroundColor: 'var(--wd-surface)',
+                        borderColor: 'var(--wd-border)',
+                      }
+                }
+              >
+                {batchMode ? <X className="h-3.5 w-3.5" /> : <ListChecks className="h-3.5 w-3.5" />}
+                {batchMode ? '退出批量' : '批量操作'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
+                style={{ backgroundColor: 'var(--wd-accent)' }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                投稿 / 导入
+              </button>
+            </>
           )}
         </div>
       </header>
@@ -603,6 +830,21 @@ export function InboxView({
           }}
         >
           <div className="mx-auto max-w-3xl space-y-4">
+            {batchNotice && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200"
+              >
+                <span className="min-w-0 flex-1 font-medium">{batchNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setBatchNotice(null)}
+                  className="shrink-0 underline"
+                >
+                  关闭
+                </button>
+              </div>
+            )}
             {(listError || actionErr) && (
               <div
                 role="alert"
@@ -684,6 +926,72 @@ export function InboxView({
               />
             </div>
 
+            {batchMode && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+                style={{
+                  backgroundColor: 'var(--wd-surface-soft)',
+                  borderColor: 'var(--wd-border)',
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex cursor-pointer items-center gap-1.5 font-medium select-none">
+                    <input
+                      ref={selectAllCheckboxRef}
+                      type="checkbox"
+                      checked={selectionSummary.allVisibleSelected}
+                      disabled={docs.length === 0 || batchBusy}
+                      onChange={() => {
+                        setSelectedIds(toggleSelectAllVisible(selectedIds, visibleIds))
+                        setLastAnchorId(null)
+                      }}
+                      className="h-3.5 w-3.5 accent-[var(--wd-accent)]"
+                    />
+                    <span>
+                      {selectionSummary.allVisibleSelected
+                        ? '取消全选'
+                        : `全选当前 (${docs.length})`}
+                    </span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={docs.length === 0 || batchBusy}
+                    onClick={() => {
+                      setSelectedIds(invertVisibleSelection(selectedIds, visibleIds))
+                      setLastAnchorId(null)
+                    }}
+                    className="rounded-md border px-2 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-40"
+                    style={{ borderColor: 'var(--wd-border)' }}
+                  >
+                    反选
+                  </button>
+                  {selectionSummary.total > 0 && (
+                    <button
+                      type="button"
+                      disabled={batchBusy}
+                      onClick={() => {
+                        setSelectedIds([])
+                        setLastAnchorId(null)
+                      }}
+                      className="rounded-md px-2 py-0.5 text-[11px] opacity-70 hover:bg-black/5 hover:opacity-100 disabled:opacity-40"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="font-semibold">
+                    已选 {selectionSummary.total} / {docs.length} 篇
+                  </span>
+                  {statusBreakdownText && (
+                    <span className="opacity-70">{statusBreakdownText}</span>
+                  )}
+                  <span className="hidden sm:inline opacity-50">Shift+点击可连选</span>
+                </div>
+              </div>
+            )}
+
             {docs.length === 0 ? (
               <div
                 className="space-y-2 rounded-2xl border border-dashed p-12 text-center text-xs opacity-60"
@@ -696,88 +1004,166 @@ export function InboxView({
               <div className="space-y-2.5">
                 {docs.map((doc) => {
                   const badge = STATUS_BADGES[doc.review_status || 'pending'] || STATUS_BADGES.pending
+                  const isSelected = batchMode && selectedIds.includes(doc.doc_id)
                   return (
                     <div
                       key={doc.doc_id}
-                      className="rounded-xl border p-3.5 transition-colors hover:border-blue-400/60"
-                      style={{
-                        backgroundColor: 'var(--wd-surface)',
-                        borderColor: 'var(--wd-border)',
-                      }}
+                      onClick={
+                        batchMode
+                          ? (e) => handleToggleCardSelect(doc.doc_id, e.shiftKey)
+                          : undefined
+                      }
+                      className={`rounded-xl border p-3.5 transition-colors ${
+                        batchMode ? 'cursor-pointer select-none' : 'hover:border-blue-400/60'
+                      }`}
+                      style={
+                        isSelected
+                          ? {
+                              backgroundColor: 'var(--wd-accent-soft)',
+                              borderColor: 'var(--wd-accent)',
+                            }
+                          : {
+                              backgroundColor: 'var(--wd-surface)',
+                              borderColor: 'var(--wd-border)',
+                            }
+                      }
                     >
                       <div className="flex items-start justify-between gap-3">
-                        <button
-                          type="button"
-                          onClick={() => onSelectDoc(doc.doc_id)}
-                          className="min-w-0 flex-1 text-left"
-                        >
-                          <div className="flex flex-wrap items-center gap-2">
-                            {doc.format === 'html' ? (
-                              <FileCode2 className="h-4 w-4 shrink-0 text-amber-600" />
-                            ) : (
-                              <FileText className="h-4 w-4 shrink-0 text-blue-600" />
-                            )}
-                            <span className="truncate text-sm font-semibold">{doc.title}</span>
-                            <span
-                              className="rounded-full px-2 py-0.5 text-[10px] font-bold"
-                              style={{ backgroundColor: badge.bg, color: badge.color }}
-                            >
-                              {badge.label}
-                            </span>
-                            {doc.pinned && (
-                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
-                                置顶
+                        {batchMode ? (
+                          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              disabled={batchBusy}
+                              aria-label={`选择 ${doc.title}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleToggleCardSelect(doc.doc_id, e.shiftKey)
+                              }}
+                              onChange={() => {}}
+                              className="mt-1 h-4 w-4 shrink-0 cursor-pointer accent-[var(--wd-accent)]"
+                            />
+                            <div className="min-w-0 flex-1 text-left">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {doc.format === 'html' ? (
+                                  <FileCode2 className="h-4 w-4 shrink-0 text-amber-600" />
+                                ) : (
+                                  <FileText className="h-4 w-4 shrink-0 text-blue-600" />
+                                )}
+                                <span className="truncate text-sm font-semibold">{doc.title}</span>
+                                <span
+                                  className="rounded-full px-2 py-0.5 text-[10px] font-bold"
+                                  style={{ backgroundColor: badge.bg, color: badge.color }}
+                                >
+                                  {badge.label}
+                                </span>
+                                {doc.pinned && (
+                                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
+                                    置顶
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-2 pl-6 text-[11px] opacity-60">
+                                <span>/d/{doc.doc_id}</span>
+                                <span>· {doc.format.toUpperCase()}</span>
+                                {doc.question_count > 0 && <span>· 已问 {doc.question_count} 题</span>}
+                                {doc.source_hint && <span className="truncate">· {doc.source_hint}</span>}
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onSelectDoc(doc.doc_id)}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              {doc.format === 'html' ? (
+                                <FileCode2 className="h-4 w-4 shrink-0 text-amber-600" />
+                              ) : (
+                                <FileText className="h-4 w-4 shrink-0 text-blue-600" />
+                              )}
+                              <span className="truncate text-sm font-semibold">{doc.title}</span>
+                              <span
+                                className="rounded-full px-2 py-0.5 text-[10px] font-bold"
+                                style={{ backgroundColor: badge.bg, color: badge.color }}
+                              >
+                                {badge.label}
                               </span>
-                            )}
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-2 pl-6 text-[11px] opacity-60">
-                            <span>/d/{doc.doc_id}</span>
-                            <span>· {doc.format.toUpperCase()}</span>
-                            {doc.question_count > 0 && <span>· 已问 {doc.question_count} 题</span>}
-                            {doc.source_hint && <span className="truncate">· {doc.source_hint}</span>}
-                          </div>
-                        </button>
+                              {doc.pinned && (
+                                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
+                                  置顶
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-2 pl-6 text-[11px] opacity-60">
+                              <span>/d/{doc.doc_id}</span>
+                              <span>· {doc.format.toUpperCase()}</span>
+                              {doc.question_count > 0 && <span>· 已问 {doc.question_count} 题</span>}
+                              {doc.source_hint && <span className="truncate">· {doc.source_hint}</span>}
+                            </div>
+                          </button>
+                        )}
 
                         <div className="flex shrink-0 items-center gap-1">
-                          {doc.review_status !== 'ingested' ? (
+                          {batchMode ? (
                             <button
                               type="button"
-                              onClick={() => void handleQuickIngestFromCard(doc)}
-                              className="flex items-center gap-1 rounded-lg bg-emerald-600/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-600/20"
-                              title="审阅通过：合规写入 Wiki"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onSelectDoc(doc.doc_id)
+                              }}
+                              className="rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-black/5"
+                              style={{
+                                backgroundColor: 'var(--wd-surface)',
+                                borderColor: 'var(--wd-border)',
+                              }}
                             >
-                              <Check className="h-3 w-3" />
-                              同意入库
+                              查看
                             </button>
-                          ) : doc.ingested_run_id ? (
-                            <button
-                              type="button"
-                              onClick={() => onOpenIngestReport(doc.ingested_run_id)}
-                              className="flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:bg-black/5"
-                              style={{ borderColor: 'var(--wd-border)' }}
-                            >
-                              <History className="h-3 w-3" />
-                              报告
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            onClick={() => void handleTogglePin(doc)}
-                            title={doc.pinned ? '取消置顶' : '置顶'}
-                            className={`rounded-lg p-1.5 hover:bg-black/5 ${
-                              doc.pinned ? 'text-amber-600' : 'opacity-50'
-                            }`}
-                          >
-                            <Pin className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDelete(doc)}
-                            title="删除快照"
-                            className="rounded-lg p-1.5 opacity-50 hover:bg-red-500/10 hover:text-red-600 hover:opacity-100"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          ) : (
+                            <>
+                              {doc.review_status !== 'ingested' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleQuickIngestFromCard(doc)}
+                                  className="flex items-center gap-1 rounded-lg bg-emerald-600/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-600/20"
+                                  title="审阅通过：合规写入 Wiki"
+                                >
+                                  <Check className="h-3 w-3" />
+                                  同意入库
+                                </button>
+                              ) : doc.ingested_run_id ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenIngestReport(doc.ingested_run_id)}
+                                  className="flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium hover:bg-black/5"
+                                  style={{ borderColor: 'var(--wd-border)' }}
+                                >
+                                  <History className="h-3 w-3" />
+                                  报告
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                onClick={() => void handleTogglePin(doc)}
+                                title={doc.pinned ? '取消置顶' : '置顶'}
+                                className={`rounded-lg p-1.5 hover:bg-black/5 ${
+                                  doc.pinned ? 'text-amber-600' : 'opacity-50'
+                                }`}
+                              >
+                                <Pin className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDelete(doc)}
+                                title="删除快照"
+                                className="rounded-lg p-1.5 opacity-50 hover:bg-red-500/10 hover:text-red-600 hover:opacity-100"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -823,6 +1209,154 @@ export function InboxView({
           </div>
         </div>
       )}
+
+      {/* Bottom Fixed Batch Action Bar */}
+      {!activeDoc && batchMode && (
+        <div
+          className="shrink-0 border-t px-4 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] lg:px-6"
+          style={{
+            backgroundColor: 'var(--wd-surface-soft)',
+            borderColor: 'var(--wd-border)',
+          }}
+        >
+          <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold">
+              {selectionSummary.total > 0
+                ? `已选 ${selectionSummary.total} 篇`
+                : '请勾选要批量处理的稿件'}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={batchBusy || selectionSummary.eligibleIngestIds.length === 0}
+                onClick={() => setBatchIngestOpen(true)}
+                className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
+              >
+                <Check className="h-3.5 w-3.5" />
+                批量入库
+                {selectionSummary.eligibleIngestIds.length > 0 &&
+                  ` (${selectionSummary.eligibleIngestIds.length})`}
+              </button>
+
+              <button
+                type="button"
+                disabled={batchBusy || selectionSummary.pendingIds.length === 0}
+                onClick={() =>
+                  void handleRunBatchSimple('set_status', selectionSummary.pendingIds, 'rejected')
+                }
+                className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-40"
+                style={{
+                  backgroundColor: 'var(--wd-surface)',
+                  borderColor: 'var(--wd-border)',
+                }}
+              >
+                {batchBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <XCircle className="h-3.5 w-3.5" />
+                )}
+                暂不入库
+                {selectionSummary.pendingIds.length > 0 && ` (${selectionSummary.pendingIds.length})`}
+              </button>
+
+              {(statusFilter === 'rejected' || selectionSummary.rejectedIds.length > 0) && (
+                <button
+                  type="button"
+                  disabled={batchBusy || selectionSummary.rejectedIds.length === 0}
+                  onClick={() =>
+                    void handleRunBatchSimple('set_status', selectionSummary.rejectedIds, 'pending')
+                  }
+                  className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--wd-surface)',
+                    borderColor: 'var(--wd-border)',
+                  }}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  恢复待审
+                  {selectionSummary.rejectedIds.length > 0 &&
+                    ` (${selectionSummary.rejectedIds.length})`}
+                </button>
+              )}
+
+              {(selectionSummary.unpinnedIds.length > 0 || selectionSummary.total === 0) && (
+                <button
+                  type="button"
+                  disabled={batchBusy || selectionSummary.unpinnedIds.length === 0}
+                  onClick={() => void handleRunBatchSimple('pin', selectionSummary.unpinnedIds)}
+                  className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--wd-surface)',
+                    borderColor: 'var(--wd-border)',
+                  }}
+                >
+                  <Pin className="h-3.5 w-3.5" />
+                  置顶
+                  {selectionSummary.unpinnedIds.length > 0 &&
+                    ` (${selectionSummary.unpinnedIds.length})`}
+                </button>
+              )}
+
+              {selectionSummary.pinnedIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={() => void handleRunBatchSimple('unpin', selectionSummary.pinnedIds)}
+                  className="flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--wd-surface)',
+                    borderColor: 'var(--wd-border)',
+                  }}
+                >
+                  <PinOff className="h-3.5 w-3.5" />
+                  取消置顶 ({selectionSummary.pinnedIds.length})
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={batchBusy || selectionSummary.total === 0}
+                onClick={() => {
+                  setBatchDeleteErr(null)
+                  setBatchDeleteOpen(true)
+                }}
+                className="flex items-center gap-1 rounded-lg border border-rose-300 bg-rose-500/10 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-500/20 disabled:opacity-40 dark:border-rose-800 dark:text-rose-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                删除
+                {selectionSummary.total > 0 && ` (${selectionSummary.total})`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Delete Confirm Modal */}
+      <InboxBatchDeleteModal
+        open={batchDeleteOpen}
+        docs={selectedDocs}
+        submitting={batchBusy}
+        error={batchDeleteErr}
+        onClose={() => {
+          setBatchDeleteOpen(false)
+          setBatchDeleteErr(null)
+        }}
+        onConfirm={handleConfirmBatchDelete}
+      />
+
+      {/* Batch Ingest Progress Modal */}
+      <InboxBatchIngestModal
+        open={batchIngestOpen}
+        docs={eligibleIngestDocs}
+        skippedIngestedCount={selectionSummary.ingestedIds.length}
+        wikis={wikis}
+        defaultWikiId={activeWikiId}
+        onClose={() => setBatchIngestOpen(false)}
+        onJumpToWikiPage={onJumpToWikiPage}
+        onOpenIngestReport={onOpenIngestReport}
+        onComplete={handleBatchIngestComplete}
+      />
 
       {/* Desktop Floating Selection Capsule (Markdown + HTML iframe) */}
       {activeDoc && selectionPopup && (

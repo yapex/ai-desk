@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import socket
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 
 mimetypes.add_type("application/javascript", ".mjs")
 mimetypes.add_type("application/manifest+json", ".webmanifest")
@@ -81,6 +81,7 @@ from .inbox_store import (
     InboxStore,
     InvalidDocumentError,
     PayloadTooLargeError,
+    validate_doc_id,
 )
 from .llm import (
     LLMAPIError,
@@ -291,6 +292,15 @@ class UpdateDocRequest(BaseModel):
     review_status: str | None = None
     thread_id: str | None = None
     thread_link: str | None = None
+
+
+class InboxBatchRequest(BaseModel):
+    action: Literal["delete", "pin", "unpin", "set_status", "ingest"]
+    doc_ids: list[str] = Field(..., min_length=1, max_length=200)
+    review_status: str | None = None
+    wiki_id: str | None = None
+    include_qa_notes: bool = False
+    skip_ingested: bool = True
 
 
 class InboxIngestOverrides(BaseModel):
@@ -2493,6 +2503,104 @@ def create_app(
             "counts": counts,
             "history_limit": cfg.inbox_history_limit,
             "retention_limit": cfg.inbox_retention_limit,
+        }
+
+    @app.post("/api/docs/batch")
+    async def batch_docs(req: InboxBatchRequest) -> dict[str, Any]:
+        if req.action == "delete":
+            return {"action": "delete", **inbox.batch_delete_docs(req.doc_ids)}
+        if req.action == "pin":
+            return {"action": "pin", **inbox.batch_update_docs(req.doc_ids, pinned=True)}
+        if req.action == "unpin":
+            return {"action": "unpin", **inbox.batch_update_docs(req.doc_ids, pinned=False)}
+        if req.action == "set_status":
+            if not (req.review_status or "").strip():
+                raise InvalidDocumentError("set_status 必须提供 review_status（pending 或 rejected）")
+            return {
+                "action": "set_status",
+                **inbox.batch_update_docs(req.doc_ids, review_status=req.review_status),
+            }
+
+        # action == "ingest"
+        if req.wiki_id and req.wiki_id.strip():
+            _require_wiki(req.wiki_id.strip())
+        unique_ids = list(dict.fromkeys(str(i) for i in req.doc_ids))
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        skipped = 0
+        failed = 0
+
+        for raw_id in unique_ids:
+            try:
+                clean_id = validate_doc_id(raw_id)
+            except DocumentNotFoundError as exc:
+                results.append({"doc_id": raw_id, "status": "error", "reason": str(exc)})
+                failed += 1
+                continue
+
+            try:
+                doc = inbox.get_doc(clean_id, touch=False)
+            except DocumentNotFoundError:
+                results.append(
+                    {"doc_id": clean_id, "status": "skipped", "reason": "文档不存在或已删除"}
+                )
+                skipped += 1
+                continue
+
+            if req.skip_ingested and doc.get("review_status") == "ingested":
+                results.append(
+                    {
+                        "doc_id": clean_id,
+                        "status": "skipped",
+                        "reason": "已入库稿件已自动跳过",
+                        "doc": doc,
+                    }
+                )
+                skipped += 1
+                continue
+
+            try:
+                executed = await execute_inbox_ingest(
+                    cfg,
+                    store,
+                    inbox,
+                    index_mgr,
+                    doc_id=clean_id,
+                    wiki_id=req.wiki_id,
+                    include_qa_notes=req.include_qa_notes,
+                )
+                res_run = executed.get("run") or {}
+                res_doc = executed.get("doc") or doc
+                results.append(
+                    {
+                        "doc_id": clean_id,
+                        "status": "ok",
+                        "doc": res_doc,
+                        "run_id": res_run.get("id", ""),
+                        "wiki_id": res_run.get("wiki_id", ""),
+                        "target_paths": res_run.get("target_paths") or [],
+                    }
+                )
+                succeeded += 1
+            except Exception as exc:
+                results.append(
+                    {
+                        "doc_id": clean_id,
+                        "status": "error",
+                        "reason": str(exc),
+                        "doc": doc,
+                    }
+                )
+                failed += 1
+
+        return {
+            "action": "ingest",
+            "requested": len(unique_ids),
+            "succeeded": succeeded,
+            "skipped": skipped,
+            "failed": failed,
+            "results": results,
+            "counts": inbox.count_by_status(),
         }
 
     @app.get("/api/docs/{doc_id}")

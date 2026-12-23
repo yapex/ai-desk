@@ -1912,6 +1912,8 @@ export default function App() {
             onApproveIngest={handleApproveInboxIngest}
             onOpenIngestReport={handleOpenIngestReport}
             onJumpToWikiPage={(wid, rel) => void handleNavigateFromWriteback(wid, rel)}
+            onWikiMutated={handleWikiMutated}
+            onNotifyToast={notifyToast}
             onRegisterSwipeDocument={registerIframeDocument}
           />
         )}

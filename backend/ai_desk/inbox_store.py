@@ -589,6 +589,168 @@ class InboxStore:
             con.commit()
         shutil.rmtree(self.docs_dir / clean_id, ignore_errors=True)
 
+    def batch_update_docs(
+        self,
+        doc_ids: list[str],
+        *,
+        pinned: bool | None = None,
+        review_status: str | None = None,
+        skip_ingested_for_status: bool = True,
+    ) -> dict[str, Any]:
+        unique_ids = list(dict.fromkeys(str(i) for i in doc_ids))
+        if not unique_ids:
+            raise InvalidDocumentError("请至少选择 1 篇稿件")
+        if pinned is None and review_status is None:
+            raise InvalidDocumentError("批量更新必须指定 pinned 或 review_status")
+
+        norm_status: str | None = None
+        if review_status is not None:
+            norm_status = review_status.strip().lower()
+            if norm_status == "ingested":
+                raise InvalidDocumentError(
+                    "批量修改审阅状态仅支持 pending / rejected，入库请使用 ingest 动作"
+                )
+            if norm_status not in ("pending", "rejected"):
+                raise InvalidDocumentError(f"Invalid review_status: {review_status}")
+
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        skipped = 0
+        failed = 0
+
+        with self._lock, self._connect() as con:
+            for raw_id in unique_ids:
+                try:
+                    clean_id = validate_doc_id(raw_id)
+                except DocumentNotFoundError as exc:
+                    results.append({"doc_id": raw_id, "status": "error", "reason": str(exc)})
+                    failed += 1
+                    continue
+
+                row = con.execute(
+                    "SELECT * FROM inbox_documents WHERE doc_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                if row is None:
+                    results.append(
+                        {"doc_id": clean_id, "status": "skipped", "reason": "文档不存在或已删除"}
+                    )
+                    skipped += 1
+                    continue
+
+                cur_status = str(row["review_status"] or "pending").strip()
+                cur_pinned = bool(row["pinned"])
+
+                if (
+                    norm_status is not None
+                    and skip_ingested_for_status
+                    and cur_status == "ingested"
+                ):
+                    results.append(
+                        {
+                            "doc_id": clean_id,
+                            "status": "skipped",
+                            "reason": "已入库稿件不可直接更改审阅状态，请使用 Git 回滚",
+                            "doc": self._serialize(row),
+                        }
+                    )
+                    skipped += 1
+                    continue
+
+                updates: list[str] = []
+                params: list[Any] = []
+                if pinned is not None and cur_pinned != pinned:
+                    updates.append("pinned = ?")
+                    params.append(1 if pinned else 0)
+                if norm_status is not None and cur_status != norm_status:
+                    updates.append("review_status = ?")
+                    params.append(norm_status)
+
+                if not updates:
+                    results.append(
+                        {
+                            "doc_id": clean_id,
+                            "status": "skipped",
+                            "reason": "状态未变化",
+                            "doc": self._serialize(row),
+                        }
+                    )
+                    skipped += 1
+                    continue
+
+                params.append(clean_id)
+                con.execute(
+                    f"UPDATE inbox_documents SET {', '.join(updates)} WHERE doc_id = ?",
+                    params,
+                )
+                updated_row = con.execute(
+                    "SELECT * FROM inbox_documents WHERE doc_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                results.append(
+                    {
+                        "doc_id": clean_id,
+                        "status": "ok",
+                        "doc": self._serialize(updated_row),
+                    }
+                )
+                succeeded += 1
+            con.commit()
+
+        return {
+            "requested": len(unique_ids),
+            "succeeded": succeeded,
+            "skipped": skipped,
+            "failed": failed,
+            "results": results,
+            "counts": self.count_by_status(),
+        }
+
+    def batch_delete_docs(self, doc_ids: list[str]) -> dict[str, Any]:
+        unique_ids = list(dict.fromkeys(str(i) for i in doc_ids))
+        if not unique_ids:
+            raise InvalidDocumentError("请至少选择 1 篇稿件")
+
+        results: list[dict[str, Any]] = []
+        deleted_ids: list[str] = []
+        succeeded = 0
+        skipped = 0
+        failed = 0
+
+        with self._lock, self._connect() as con:
+            for raw_id in unique_ids:
+                try:
+                    clean_id = validate_doc_id(raw_id)
+                except DocumentNotFoundError as exc:
+                    results.append({"doc_id": raw_id, "status": "error", "reason": str(exc)})
+                    failed += 1
+                    continue
+
+                cur = con.execute("DELETE FROM inbox_documents WHERE doc_id = ?", (clean_id,))
+                if cur.rowcount == 0:
+                    results.append(
+                        {"doc_id": clean_id, "status": "skipped", "reason": "文档不存在或已删除"}
+                    )
+                    skipped += 1
+                else:
+                    deleted_ids.append(clean_id)
+                    results.append({"doc_id": clean_id, "status": "ok"})
+                    succeeded += 1
+            con.commit()
+
+        for did in deleted_ids:
+            shutil.rmtree(self.docs_dir / did, ignore_errors=True)
+
+        return {
+            "requested": len(unique_ids),
+            "succeeded": succeeded,
+            "skipped": skipped,
+            "failed": failed,
+            "results": results,
+            "deleted_ids": deleted_ids,
+            "counts": self.count_by_status(),
+        }
+
     def record_question(self, doc_id: str) -> None:
         clean_id = validate_doc_id(doc_id)
         now = time.time()

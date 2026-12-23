@@ -16,6 +16,8 @@ import type {
   FilingPrefs,
   FilingPrepassResponse,
   FilingScanJob,
+  InboxBatchAction,
+  InboxBatchResponse,
   InboxDoc,
   InboxIngestOverrides,
   InboxIngestPlan,
@@ -378,6 +380,20 @@ export const api = {
   deleteInboxDoc: (docId: string) =>
     reqJson<{ ok: boolean }>(`/api/docs/${encodeURIComponent(docId)}`, {
       method: 'DELETE',
+    }),
+
+  batchInboxDocs: (payload: {
+    action: InboxBatchAction
+    doc_ids: string[]
+    review_status?: 'pending' | 'rejected'
+    wiki_id?: string
+    include_qa_notes?: boolean
+    skip_ingested?: boolean
+  }) =>
+    reqJson<InboxBatchResponse>('/api/docs/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     }),
 
   planInboxIngest: (
