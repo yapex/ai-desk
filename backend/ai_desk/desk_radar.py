@@ -195,22 +195,39 @@ def load_recent_research(
     if dedupe:
         deduped: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
+        seen_archives: set[str] = set()
         for item in items:
             if item.get("status") == "running":
                 deduped.append(item)
                 continue
+            arch_raw = str(item.get("archive_dir") or "").strip()
+            arch_key = ""
+            if arch_raw:
+                try:
+                    arch_key = str(Path(arch_raw).resolve())
+                except OSError:
+                    arch_key = arch_raw
+                if arch_key in seen_archives:
+                    continue
             sym_key = _safe_symbol_key(item.get("company_dir") or item.get("symbol") or "") or str(
                 item.get("company_name") or ""
             ).strip().lower()
-            norm_period = re.sub(r"[\s_\-]", "", str(item.get("period") or "").upper())
-            if sym_key and norm_period:
-                pair = (sym_key, norm_period)
-                if pair in seen_keys:
-                    continue
+            norm_period = _normalize_period_for_dedupe(str(item.get("period") or ""))
+            pair = (sym_key, norm_period) if (sym_key and norm_period) else None
+            if pair is not None and pair in seen_keys:
+                continue
+            if arch_key:
+                seen_archives.add(arch_key)
+            if pair is not None:
                 seen_keys.add(pair)
             deduped.append(item)
         items = deduped
     return items[:limit]
+
+
+def _normalize_period_for_dedupe(raw: str) -> str:
+    cleaned = re.sub(r"[\s_\-]", "", str(raw or "").upper())
+    return re.sub(r"^FY(?=20\d{2})", "", cleaned)
 
 
 def find_recent_matching_analysis(
@@ -624,7 +641,24 @@ def read_archive_reports(settings: Settings, run_id: str) -> dict[str, Any] | No
     reports_dir = target_dir / "reports"
     scan_dir = reports_dir if reports_dir.is_dir() else target_dir
     reports: list[dict[str, Any]] = []
-    order_map = {"3r": 1, "risk": 2, "teardown": 3, "l2_blind": 4, "summary": 0, "other": 9}
+    internal_log: dict[str, Any] | None = None
+    order_map = {"3r": 1, "risk": 2, "teardown": 3, "l2_blind": 4, "other": 9}
+
+    logs_dir = target_dir / "logs"
+    if logs_dir.is_dir():
+        for lp in sorted(logs_dir.glob("run_summary_*.md")):
+            if not lp.is_file() or lp.name.startswith("."):
+                continue
+            try:
+                log_text = lp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            internal_log = {
+                "filename": lp.name,
+                "rel_path": lp.relative_to(target_dir).as_posix(),
+                "char_count": len(log_text),
+            }
+            break
 
     for fp in sorted(scan_dir.glob("*.md")):
         if not fp.is_file() or fp.name.startswith("."):
@@ -633,6 +667,14 @@ def read_archive_reports(settings: Settings, run_id: str) -> dict[str, Any] | No
         try:
             content = fp.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            continue
+        if kind == "summary" or fp.name.lower().startswith("run_summary_"):
+            if internal_log is None:
+                internal_log = {
+                    "filename": fp.name,
+                    "rel_path": fp.relative_to(target_dir).as_posix(),
+                    "char_count": len(content),
+                }
             continue
         reports.append(
             {
@@ -657,4 +699,5 @@ def read_archive_reports(settings: Settings, run_id: str) -> dict[str, Any] | No
         "l0_passed": manifest.get("l0_passed"),
         "archive_dir": str(target_dir),
         "reports": reports,
+        "internal_log": internal_log,
     }

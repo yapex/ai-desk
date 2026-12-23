@@ -499,7 +499,11 @@ def test_intent_router_detects_existing_analysis_and_skill_version_change(tmp_pa
     skill_md = td_dir / "SKILL.md"
     skill_md.write_text("---\nname: earnings-teardown\nversion: 4.2.1\n---\n", encoding="utf-8")
 
-    cfg = Settings(data_dir=tmp_path / "state", invest_skills_dir=skills_root)
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        invest_skills_dir=skills_root,
+        gemini_dock_archive_dir=tmp_path / "archive",
+    )
     store = DeskStore(cfg)
     store.create_research_run(
         run_id="run-prev",
@@ -560,3 +564,115 @@ def test_reconcile_interrupted_runs_closes_stale_running_run_and_step(tmp_path: 
     assert run is not None and run["status"] == "error"
     assert "服务重启中断" in run["error"]
     assert run["step_records"][0]["status"] == "error"
+
+
+def test_recent_research_dedupes_fy_period_and_shared_archive_dir(tmp_path: Path) -> None:
+    from ai_desk.desk_radar import load_recent_research
+
+    arch_root = tmp_path / "archive"
+    shared_arch = arch_root / "AAPL_2026Q4__20261223-150825"
+    shared_arch.mkdir(parents=True)
+    other_arch = arch_root / "AAPL_2026Q4__20261223-140000"
+    other_arch.mkdir(parents=True)
+    (arch_root / "runs_index.json").write_text(
+        json.dumps(
+            {
+                "runs": [
+                    {
+                        "run_id": "AAPL_2026Q4__20261223-150825",
+                        "symbol": "AAPL",
+                        "company_dir": "usAAPL",
+                        "company_name": "苹果",
+                        "period": "2026Q4",
+                        "created_at": "2026-12-23T15:08:25+08:00",
+                        "archive_dir": str(shared_arch),
+                        "rings": ["teardown"],
+                    },
+                    {
+                        "run_id": "AAPL_2026Q4__20261223-140000",
+                        "symbol": "AAPL",
+                        "company_dir": "usAAPL",
+                        "company_name": "苹果",
+                        "period": "FY2026Q4",
+                        "created_at": "2026-12-23T14:00:00+08:00",
+                        "archive_dir": str(other_arch),
+                        "rings": ["teardown"],
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = Settings(data_dir=tmp_path / "state", gemini_dock_archive_dir=arch_root)
+    store = DeskStore(cfg)
+    store.create_research_run(
+        run_id="run-aapl-local",
+        symbol="AAPL",
+        canonical_code="usAAPL",
+        company_name="苹果",
+        period="FY2026Q4",
+        user_prompt="拆解苹果 Q4",
+        intent_kind="precise",
+        steps=["prep", "teardown"],
+        engine="hybrid",
+        status="done",
+        work_dir=str(tmp_path / "work"),
+    )
+    store.update_research_run("run-aapl-local", archive_dir=str(shared_arch))
+
+    items = load_recent_research(cfg, store=store, limit=10)
+    aapl_items = [x for x in items if x["symbol"] == "AAPL"]
+    assert len(aapl_items) == 1
+
+    # Shared archive_dir dedupe even when periods look completely different
+    store.create_research_run(
+        run_id="run-aapl-arch-only",
+        symbol="MSFT",
+        canonical_code="usMSFT",
+        company_name="微软",
+        period="2026Q1",
+        user_prompt="test",
+        intent_kind="precise",
+        steps=["prep", "teardown"],
+        engine="hybrid",
+        status="done",
+        work_dir=str(tmp_path / "work2"),
+    )
+    store.update_research_run("run-aapl-arch-only", archive_dir=str(shared_arch))
+    items2 = load_recent_research(cfg, store=store, limit=10)
+    assert len([x for x in items2 if x.get("archive_dir") == str(shared_arch)]) == 1
+
+
+def test_read_archive_reports_excludes_summary_from_business_tabs_and_keeps_internal_log(
+    tmp_path: Path,
+) -> None:
+    from ai_desk.desk_radar import read_archive_reports
+
+    arch_root = tmp_path / "archive"
+
+    # 1) Legacy archive with reports/00_summary_*.md
+    legacy_dir = arch_root / "AAPL_2026Q4__legacy"
+    (legacy_dir / "reports").mkdir(parents=True)
+    (legacy_dir / "reports" / "00_summary_AAPL_2026Q4.md").write_text("# 内部执行总表\n", encoding="utf-8")
+    (legacy_dir / "reports" / "03_teardown_AAPL_2026Q4.md").write_text("# 苹果 Q4 拆解\n", encoding="utf-8")
+
+    legacy_res = read_archive_reports(Settings(data_dir=tmp_path / "state", gemini_dock_archive_dir=arch_root), "AAPL_2026Q4__legacy")
+    assert legacy_res is not None
+    assert [r["key"] for r in legacy_res["reports"]] == ["teardown"]
+    assert legacy_res["internal_log"] is not None
+    assert legacy_res["internal_log"]["rel_path"] == "reports/00_summary_AAPL_2026Q4.md"
+
+    # 2) New archive with logs/run_summary_*.md
+    new_dir = arch_root / "AAPL_2026Q4__new"
+    (new_dir / "reports").mkdir(parents=True)
+    (new_dir / "logs").mkdir(parents=True)
+    (new_dir / "logs" / "run_summary_AAPL_2026Q4.md").write_text("# 新版内部日志\n", encoding="utf-8")
+    (new_dir / "reports" / "03_teardown_AAPL_2026Q4.md").write_text("# 苹果 Q4 拆解\n", encoding="utf-8")
+
+    new_res = read_archive_reports(Settings(data_dir=tmp_path / "state", gemini_dock_archive_dir=arch_root), "AAPL_2026Q4__new")
+    assert new_res is not None
+    assert [r["key"] for r in new_res["reports"]] == ["teardown"]
+    assert new_res["internal_log"] is not None
+    assert new_res["internal_log"]["rel_path"] == "logs/run_summary_AAPL_2026Q4.md"
