@@ -470,6 +470,7 @@ async def enqueue_invest_workup_job(
     save_db: bool | None = None,
     prepare_materials: bool = True,
     fast: bool = True,
+    dry_run: bool = False,
     submit_companion: bool = True,
     base_url: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -483,7 +484,7 @@ async def enqueue_invest_workup_job(
     label = f"{company_name or sym} {period or '最新'} {ring_label}".strip()[:80]
     clean_as_of = (as_of or "").strip()
     isolated = bool(clean_as_of) or bool(no_prior_context)
-    eff_submit_companion = False if isolated else bool(submit_companion)
+    eff_submit_companion = False if (isolated or dry_run) else bool(submit_companion)
     payload: dict[str, Any] = {
         "symbol": sym,
         "company_name": (company_name or "").strip(),
@@ -498,8 +499,12 @@ async def enqueue_invest_workup_job(
     if isolated:
         payload["no_prior_context"] = True
         payload["save_db"] = False
+    elif dry_run:
+        payload["save_db"] = False
     elif save_db is not None:
         payload["save_db"] = bool(save_db)
+    if dry_run:
+        payload["dry_run"] = True
     if clean_as_of:
         payload["as_of"] = clean_as_of
     if case_id and case_id.strip():
