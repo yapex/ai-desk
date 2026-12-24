@@ -248,3 +248,28 @@ def test_reauth_auto_detects_remote_behind_tailscale_proxy(
     assert r_local.status_code == 200
     assert r_local.json()["mode"] == "local_browser"
     assert seen_remote == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_default_check_runner_propagates_pi_coding_agent_dir(tmp_path: Path) -> None:
+    auth_dir = tmp_path / "custom_auth"
+    auth_dir.mkdir(parents=True)
+    fake_pi = tmp_path / "fake_pi.sh"
+    fake_pi.write_text(
+        f"""#!/bin/sh
+if [ "$PI_CODING_AGENT_DIR" != "{auth_dir}" ]; then
+  echo '{{"status":"not_ready","got":"'"$PI_CODING_AGENT_DIR"'"}}'
+  exit 1
+fi
+echo '{{"status":"ready","provider":"google-ai-ultra","authType":"oauth"}}'
+""",
+        encoding="utf-8",
+    )
+    fake_pi.chmod(0o755)
+    auth_file = auth_dir / "auth.json"
+    auth_file.write_text('{"google-ai-ultra":{"type":"oauth"}}', encoding="utf-8")
+
+    cfg = Settings(data_dir=tmp_path / "state", pi_bin=str(fake_pi), pi_auth_file=auth_file)
+    res = await check_pi_google_auth(cfg)
+    assert res["status"] == "ok"
+    assert res["cli_status"] == "ready"

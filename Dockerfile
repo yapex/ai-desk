@@ -128,6 +128,7 @@ ENV TZ=Asia/Shanghai \
     DATA_PIPELINE_CACHE_DIR=/data/state/cache/invest_data \
     AI_DESK_SEC_TICKERS_PATH=/data/state/cache/invest_data/sec_company_tickers.json \
     AI_DESK_PI_AUTH_FILE=/data/auth/auth.json \
+    PI_CODING_AGENT_DIR=/data/auth \
     AI_DESK_VIC_DIG_DIR=/data/addons/vic-dig \
     AI_DESK_GEMINI_DOCK_ARCHIVE_DIR=/data/addons/geminidock-archive \
     AI_DESK_PORTFOLIO_TRACKING_PATH=/data/addons/tracking.json \
