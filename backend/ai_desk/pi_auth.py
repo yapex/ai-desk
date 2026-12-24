@@ -83,7 +83,15 @@ def _read_auth_metadata(auth_file: Path, provider: str) -> dict[str, Any]:
         return {"exists": True, "has_provider": False, "mtime_dt": None, "auth_type": ""}
 
 
-async def _default_check_runner(pi_bin: str, provider: str) -> tuple[int, str, str]:
+async def _default_check_runner(
+    pi_bin: str,
+    provider: str,
+    *,
+    agent_dir: Path | None = None,
+) -> tuple[int, str, str]:
+    env = dict(os.environ)
+    if agent_dir is not None:
+        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     try:
         proc = await asyncio.create_subprocess_exec(
             pi_bin,
@@ -93,6 +101,7 @@ async def _default_check_runner(pi_bin: str, provider: str) -> tuple[int, str, s
             provider,
             "--json",
             "--no-refresh",
+            env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -239,8 +248,14 @@ async def check_pi_google_auth(
             base["message"] = "ollama 本地端点就绪"
             return base
 
-        runner = runner_fn or _default_check_runner
-        rc, stdout, stderr = await runner(settings.pi_bin, target_provider)
+        if runner_fn is not None:
+            rc, stdout, stderr = await runner_fn(settings.pi_bin, target_provider)
+        else:
+            rc, stdout, stderr = await _default_check_runner(
+                settings.pi_bin,
+                target_provider,
+                agent_dir=settings.pi_auth_file.parent,
+            )
         if rc == 0:
             base["status"] = "ok"
             base["cli_status"] = "ready"
@@ -277,8 +292,14 @@ async def check_pi_google_auth(
         base["expires_at"] = expires_at
         base["remaining_hours"] = remaining_hours
 
-    runner = runner_fn or _default_check_runner
-    rc, stdout, stderr = await runner(settings.pi_bin, target_provider)
+    if runner_fn is not None:
+        rc, stdout, stderr = await runner_fn(settings.pi_bin, target_provider)
+    else:
+        rc, stdout, stderr = await _default_check_runner(
+            settings.pi_bin,
+            target_provider,
+            agent_dir=settings.pi_auth_file.parent,
+        )
     cli_status = ""
     try:
         parsed = json.loads(stdout.strip()) if stdout.strip().startswith("{") else {}
@@ -487,9 +508,12 @@ class PiAuthManager:
         args = [self._settings.pi_bin, "auth", "login", "google-ai-ultra"]
         if remote:
             args.append("--no-browser")
+        reauth_env = dict(os.environ)
+        reauth_env["PI_CODING_AGENT_DIR"] = str(self._settings.pi_auth_file.parent)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
+                env=reauth_env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
