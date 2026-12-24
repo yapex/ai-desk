@@ -551,22 +551,9 @@ def _parse_page(rel_path: str, file_path: Path, stat_res: os.stat_result) -> Wik
 
 def _apply_host_path_aliases(s_norm: str) -> str:
     """Rewrite configured host path prefixes (AI_DESK_HOST_PATH_MAP='host=container;...') into container paths."""
-    raw_map = os.environ.get("AI_DESK_HOST_PATH_MAP", "").strip()
-    if not raw_map:
-        return s_norm
-    for pair in raw_map.split(";"):
-        if "=" not in pair:
-            continue
-        src_p, dst_p = pair.split("=", 1)
-        src_clean = src_p.strip().replace("\\", "/").rstrip("/")
-        dst_clean = dst_p.strip().replace("\\", "/").rstrip("/")
-        if not src_clean or not dst_clean:
-            continue
-        if s_norm == src_clean:
-            return dst_clean
-        if s_norm.startswith(src_clean + "/"):
-            return dst_clean + s_norm[len(src_clean) :]
-    return s_norm
+    from .config import map_host_to_container_path
+
+    return map_host_to_container_path(s_norm)
 
 
 def _relative_under_dir(raw_path: str, base_dir: Path, *, allow_workspace_alias: bool = False) -> str | None:

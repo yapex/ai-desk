@@ -1081,3 +1081,78 @@ class Settings:
     @property
     def research_runs_dir(self) -> Path:
         return self.data_dir / "research_runs"
+
+
+def parse_host_path_map() -> list[tuple[str, str]]:
+    """Parse AI_DESK_HOST_PATH_MAP='host=container;...' and AI_DESK_HOST_DATA_ROOT into (host, container) prefix pairs."""
+    pairs: list[tuple[str, str]] = []
+    raw_map = _env("AI_DESK_HOST_PATH_MAP", "WIKI_DESK_HOST_PATH_MAP").strip()
+    if raw_map:
+        for entry in raw_map.split(";"):
+            if "=" not in entry:
+                continue
+            host_p, cont_p = entry.split("=", 1)
+            h_clean = host_p.strip().replace("\\", "/").rstrip("/")
+            c_clean = cont_p.strip().replace("\\", "/").rstrip("/")
+            if h_clean and c_clean:
+                pairs.append((h_clean, c_clean))
+    host_data_root = (
+        _env("AI_DESK_HOST_DATA_ROOT", "WIKI_DESK_HOST_DATA_ROOT").strip()
+        or _env("AI_DESK_DATA_ROOT").strip()
+    ).replace("\\", "/").rstrip("/")
+    if host_data_root.startswith("/") and host_data_root != "/data" and not any(c == "/data" for _, c in pairs):
+        pairs.append((host_data_root, "/data"))
+    return pairs
+
+
+def map_host_to_container_path(raw_path: str) -> str:
+    """Rewrite configured host path prefixes into container paths (longest host prefix first)."""
+    s = (raw_path or "").strip()
+    if not s:
+        return ""
+    s_norm = s.replace("\\", "/")
+    pairs = sorted(parse_host_path_map(), key=lambda item: len(item[0]), reverse=True)
+    for host_p, cont_p in pairs:
+        if s_norm == host_p:
+            return cont_p
+        if s_norm.startswith(host_p + "/"):
+            return cont_p + s_norm[len(host_p) :]
+    return s_norm
+
+
+def map_container_to_host_path(raw_path: str) -> str:
+    """Rewrite configured container path prefixes into host paths (longest container prefix first)."""
+    s = (raw_path or "").strip()
+    if not s:
+        return ""
+    s_norm = s.replace("\\", "/")
+    pairs = sorted(parse_host_path_map(), key=lambda item: len(item[1]), reverse=True)
+    for host_p, cont_p in pairs:
+        if s_norm == cont_p:
+            return host_p
+        if s_norm.startswith(cont_p + "/"):
+            return host_p + s_norm[len(cont_p) :]
+    return s_norm
+
+
+def resolve_geminidock_archive_dir(settings: Settings, raw_archive_dir: str) -> str:
+    """Translate a host-returned GeminiDock archive_dir into a readable local/container path."""
+    s = (raw_archive_dir or "").strip()
+    if not s:
+        return ""
+    mapped = map_host_to_container_path(s)
+    try:
+        if Path(mapped).is_dir():
+            return mapped
+    except OSError:
+        pass
+    name = Path(mapped.rstrip("/\\")).name
+    if name and name not in (".", "..") and "/" not in name and "\\" not in name:
+        try:
+            archive_root = settings.gemini_dock_archive_dir.resolve()
+            cand = (archive_root / name).resolve()
+            if cand.is_relative_to(archive_root) and cand.is_dir():
+                return str(cand)
+        except OSError:
+            pass
+    return mapped

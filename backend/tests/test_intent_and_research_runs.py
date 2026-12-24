@@ -676,3 +676,167 @@ def test_read_archive_reports_excludes_summary_from_business_tabs_and_keeps_inte
     assert [r["key"] for r in new_res["reports"]] == ["teardown"]
     assert new_res["internal_log"] is not None
     assert new_res["internal_log"]["rel_path"] == "logs/run_summary_AAPL_2026Q4.md"
+
+
+def test_bidirectional_host_container_path_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_desk.config import map_container_to_host_path, map_host_to_container_path
+
+    monkeypatch.setenv(
+        "AI_DESK_HOST_PATH_MAP",
+        "/Users/Shared/workspace/gemini-dock/sandbox/archive=/data/addons/geminidock-archive;"
+        "/Users/Shared/workspace/ir-materials=/data/ir-materials",
+    )
+    monkeypatch.setenv("AI_DESK_HOST_DATA_ROOT", "/Users/yapex/invest_data")
+
+    # Container -> Host (longest prefix wins: /data/ir-materials before /data)
+    assert (
+        map_container_to_host_path("/data/state/research/run-1/bundle.json")
+        == "/Users/yapex/invest_data/state/research/run-1/bundle.json"
+    )
+    assert (
+        map_container_to_host_path("/data/addons/geminidock-archive/09961.HK_2026Q3__x")
+        == "/Users/Shared/workspace/gemini-dock/sandbox/archive/09961.HK_2026Q3__x"
+    )
+    assert map_container_to_host_path("/data/ir-materials/hk09961") == "/Users/Shared/workspace/ir-materials/hk09961"
+    assert map_container_to_host_path("/unrelated/path") == "/unrelated/path"
+
+    # Host -> Container
+    assert (
+        map_host_to_container_path("/Users/Shared/workspace/gemini-dock/sandbox/archive/09961.HK_2026Q3__x")
+        == "/data/addons/geminidock-archive/09961.HK_2026Q3__x"
+    )
+    assert (
+        map_host_to_container_path("/Users/yapex/invest_data/state/research/run-1")
+        == "/data/state/research/run-1"
+    )
+
+    # Also auto-derives /data mapping from compose env AI_DESK_DATA_ROOT when absolute, ignores relative ./invest_data
+    monkeypatch.delenv("AI_DESK_HOST_DATA_ROOT", raising=False)
+    monkeypatch.delenv("AI_DESK_HOST_PATH_MAP", raising=False)
+    monkeypatch.setenv("AI_DESK_DATA_ROOT", "/Users/yapex/invest_data")
+    assert map_container_to_host_path("/data/state/b.json") == "/Users/yapex/invest_data/state/b.json"
+    monkeypatch.setenv("AI_DESK_DATA_ROOT", "./invest_data")
+    assert map_container_to_host_path("/data/state/b.json") == "/data/state/b.json"
+
+
+def test_hybrid_run_maps_outbound_bundle_and_inbound_host_archive_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    data_dir = tmp_path / "container_data" / "state"
+    arch_dir = tmp_path / "container_data" / "addons" / "geminidock-archive"
+    run_arch = arch_dir / "09961.HK_2026Q3__mapped"
+    (run_arch / "reports").mkdir(parents=True)
+    (run_arch / "reports" / "03_teardown_09961.HK_2026Q3.md").write_text(
+        "# 携程集团 FY2026Q3 财报拆解\n营收 192.53 亿元。\n",
+        encoding="utf-8",
+    )
+
+    host_data_root = "/host/invest_data"
+    host_archive_root = "/host/gemini-dock/sandbox/archive"
+    container_data_root = str(tmp_path / "container_data")
+    monkeypatch.setenv(
+        "AI_DESK_HOST_PATH_MAP",
+        f"{host_archive_root}={arch_dir};{host_data_root}={container_data_root}",
+    )
+    monkeypatch.delenv("AI_DESK_HOST_DATA_ROOT", raising=False)
+
+    submitted_payloads: list[dict[str, Any]] = []
+
+    async def prep_fn(spec: dict):
+        b = Path(spec["work_dir"]) / "bundle.json"
+        m = Path(spec["work_dir"]) / "manifest.json"
+        b.write_text("{}", encoding="utf-8")
+        m.write_text("{}", encoding="utf-8")
+        return {"ok": True, "bundle_path": str(b), "manifest_path": str(m), "log_tail": "prep ok"}
+
+    def gd_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/jobs":
+            body = json.loads(req.content.decode("utf-8"))
+            submitted_payloads.append(body["payload"])
+            return httpx.Response(202, json={"ok": True, "job": {"job_id": "gd-map-1", "status": "queued"}})
+        if req.method == "GET" and req.url.path == "/v1/jobs/gd-map-1":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "job": {
+                        "job_id": "gd-map-1",
+                        "status": "done",
+                        "result": {
+                            "archive_dir": f"{host_archive_root}/09961.HK_2026Q3__mapped",
+                            "l0_passed": True,
+                        },
+                    },
+                },
+            )
+        return httpx.Response(404, json={"ok": False})
+
+    async def auth_ok(_b: str, _p: str):
+        return 0, json.dumps({"status": "ready"}), ""
+
+    cfg = Settings(data_dir=data_dir, gemini_dock_archive_dir=arch_dir)
+    app = create_app(
+        cfg,
+        pi_auth_check_runner=auth_ok,
+        research_prep_runner=prep_fn,
+        gemini_dock_transport=httpx.MockTransport(gd_handler),
+        gd_poll_interval_sec=0.01,
+    )
+    client = TestClient(app)
+
+    rs = client.post(
+        "/api/research/runs",
+        json={
+            "symbol": "09961.HK",
+            "company_name": "携程集团",
+            "period": "2026Q3",
+            "steps": ["prep", "teardown"],
+            "engine": "hybrid",
+        },
+    )
+    assert rs.status_code == 200
+    run_id = rs.json()["run"]["id"]
+
+    for _ in range(50):
+        st = client.get(f"/api/research/runs/{run_id}").json()["run"]["status"]
+        if st == "done":
+            break
+        asyncio.run(asyncio.sleep(0.03))
+
+    assert len(submitted_payloads) == 1
+    assert submitted_payloads[0]["bundle_path"].startswith(host_data_root + "/state/")
+    assert submitted_payloads[0]["manifest_path"].startswith(host_data_root + "/state/")
+
+    final = client.get(f"/api/research/runs/{run_id}").json()["run"]
+    assert final["status"] == "done"
+    assert final["archive_dir"] == str(run_arch)
+
+    rep = client.get(f"/api/research/runs/{run_id}/reports")
+    assert rep.status_code == 200
+    assert [r["key"] for r in rep.json()["reports"]] == ["teardown"]
+
+    # Also verify pre-existing DB rows with raw unmapped host archive_dir work on read even without map entry
+    monkeypatch.delenv("AI_DESK_HOST_PATH_MAP", raising=False)
+    store = DeskStore(cfg)
+    store.create_research_run(
+        run_id="run-legacy-host-arch",
+        symbol="09961.HK",
+        canonical_code="hk09961",
+        company_name="携程集团",
+        period="2026Q3",
+        user_prompt="拆解",
+        intent_kind="precise",
+        steps=["teardown"],
+        engine="hybrid",
+        status="done",
+        work_dir=str(tmp_path / "work_legacy"),
+    )
+    store.update_research_run(
+        "run-legacy-host-arch",
+        archive_dir="/Users/Shared/workspace/gemini-dock/sandbox/archive/09961.HK_2026Q3__mapped",
+    )
+    rep_legacy = client.get("/api/research/runs/run-legacy-host-arch/reports")
+    assert rep_legacy.status_code == 200
+    assert [r["key"] for r in rep_legacy.json()["reports"]] == ["teardown"]

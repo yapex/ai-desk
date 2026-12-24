@@ -7,7 +7,13 @@ from typing import Any
 
 import httpx
 
-from .config import DEFAULT_GEMINI_DOCK_APP_ID, DEFAULT_GEMINI_DOCK_LANE, DEFAULT_GEMINI_DOCK_URL, Settings
+from .config import (
+    DEFAULT_GEMINI_DOCK_APP_ID,
+    DEFAULT_GEMINI_DOCK_LANE,
+    DEFAULT_GEMINI_DOCK_URL,
+    Settings,
+    map_container_to_host_path,
+)
 
 DEFAULT_GEMINI_DOCK_MODEL = "gemini-app-current"
 
@@ -478,9 +484,9 @@ async def enqueue_invest_workup_job(
     if rings:
         payload["rings"] = list(rings)
     if bundle_path and bundle_path.strip():
-        payload["bundle_path"] = bundle_path.strip()
+        payload["bundle_path"] = map_container_to_host_path(bundle_path.strip())
     if manifest_path and manifest_path.strip():
-        payload["manifest_path"] = manifest_path.strip()
+        payload["manifest_path"] = map_container_to_host_path(manifest_path.strip())
     body = {
         "task_type": "invest.workup",
         "priority": 1,
