@@ -503,6 +503,18 @@ class StartResearchRunRequest(BaseModel):
     steps: list[str] = Field(default_factory=list)
     engine: str | None = None
     allow_fallback: bool = False
+    bundle_path: str = ""
+    manifest_path: str = ""
+    ir_root: str = ""
+    db_root: str = ""
+    peers: list[str] = Field(default_factory=list)
+    case_id: str = ""
+    as_of: str = ""
+    no_prior_context: bool = False
+    rehearsal_prior: str = ""
+    work_data_root: str = ""
+    archive_root: str = ""
+    export_audit_dir: str = ""
 
 
 class PublishResearchRunRequest(BaseModel):
@@ -909,16 +921,34 @@ def create_app(
 
     @app.post("/api/research/runs")
     async def start_research_run(req: StartResearchRunRequest) -> dict[str, Any]:
-        run = await research_orch.start_run(
-            symbol=req.symbol,
-            company_name=req.company_name,
-            period=req.period,
-            user_prompt=req.user_prompt,
-            intent_kind=req.intent_kind,
-            steps=req.steps,
-            engine_override=req.engine,
-            allow_fallback=req.allow_fallback,
-        )
+        workup_options = {
+            "bundle_path": req.bundle_path,
+            "manifest_path": req.manifest_path,
+            "ir_root": req.ir_root,
+            "db_root": req.db_root,
+            "peers": list(req.peers or []),
+            "case_id": req.case_id,
+            "as_of": req.as_of,
+            "no_prior_context": req.no_prior_context,
+            "rehearsal_prior": req.rehearsal_prior,
+            "work_data_root": req.work_data_root,
+            "archive_root": req.archive_root,
+            "export_audit_dir": req.export_audit_dir,
+        }
+        try:
+            run = await research_orch.start_run(
+                symbol=req.symbol,
+                company_name=req.company_name,
+                period=req.period,
+                user_prompt=req.user_prompt,
+                intent_kind=req.intent_kind,
+                steps=req.steps,
+                engine_override=req.engine,
+                allow_fallback=req.allow_fallback,
+                workup_options=workup_options,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"run": run}
 
     @app.get("/api/research/runs")
@@ -3612,6 +3642,11 @@ def main() -> None:
 
     if len(_sys.argv) >= 2 and _sys.argv[1] == "wiki":
         raise SystemExit(run_wiki_cli(_sys.argv[2:]))
+
+    if len(_sys.argv) >= 2 and _sys.argv[1] in ("research", "inbox", "data"):
+        from .cli_client import run_service_cli
+
+        raise SystemExit(run_service_cli(_sys.argv[1:]))
 
     if len(_sys.argv) >= 2 and _sys.argv[1] == "curate-sessions":
         cp = argparse.ArgumentParser(prog="ai-desk curate-sessions", description="Run nightly QA session curator")

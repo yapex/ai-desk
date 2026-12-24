@@ -208,6 +208,18 @@ ai-desk wiki lint <vault_dir> --json
 
 # 夜间会话自动萃取
 ai-desk curate-sessions --mode inbox_review --json
+
+# 通用服务 CLI（支持宿主机薄调用 --server ${AI_DESK_URL:-http://127.0.0.1:8785} 或 docker exec ai-desk ai-desk ...）
+ai-desk research run 00700.HK --period 2026Q3 --rings teardown --engine hybrid --wait --out-dir ./out --json
+ai-desk research run AAPL --period 2017Q2 --rings 3r --engine geminidock --as-of 2017-05-03 --export-audit-dir /data/rehearsal/runs/s0 --wait --json
+ai-desk research status <run_id> --json
+ai-desk research cancel <run_id> --json
+ai-desk research reports <run_id> --out-dir ./out --json
+ai-desk inbox submit --file ./note.md --title "标题" --json
+ai-desk inbox url "https://example.com/article" --json
+ai-desk inbox list --limit 10 --json
+ai-desk data doctor
+ai-desk data validate /path/to/bundle.json --target teardown
 ```
 
 ## 5. 硬红线与常见避坑

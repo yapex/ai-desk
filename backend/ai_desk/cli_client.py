@@ -1,0 +1,456 @@
+"""Unified service CLI for AI Desk: `ai-desk research`, `ai-desk inbox`, and `ai-desk data`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .config import Settings
+
+DEFAULT_SERVER_URL = "http://127.0.0.1:8785"
+
+
+def _resolve_server_url(explicit: str | None) -> str:
+    raw = (explicit or os.environ.get("AI_DESK_URL") or DEFAULT_SERVER_URL).strip()
+    return (raw or DEFAULT_SERVER_URL).rstrip("/")
+
+
+def _open_client(server_url: str, *, timeout: float = 60.0, http_client: Any | None = None):
+    if http_client is not None:
+        return http_client, False
+    return httpx.Client(base_url=server_url, trust_env=False, timeout=timeout), True
+
+
+def _emit(payload: Any, *, as_json: bool, summary: str = "") -> None:
+    if as_json or not summary:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(summary)
+
+
+def _check_resp(resp: Any) -> dict[str, Any]:
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"detail": getattr(resp, "text", "")}
+    if resp.status_code >= 400:
+        detail = data.get("detail") or data.get("error") or str(data)
+        raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+    return data if isinstance(data, dict) else {"data": data}
+
+
+def _materialize_reports(reports_payload: dict[str, Any], out_dir: Path) -> list[str]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rep_dir = out_dir / "reports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    for item in reports_payload.get("reports") or []:
+        if not isinstance(item, dict):
+            continue
+        fname = Path(str(item.get("filename") or f"{item.get('key', 'report')}.md")).name
+        dest = rep_dir / fname
+        dest.write_text(str(item.get("content") or ""), encoding="utf-8")
+        written.append(str(dest))
+    audit_meta = reports_payload.get("audit_meta")
+    if isinstance(audit_meta, dict):
+        meta_path = out_dir / "audit_meta.json"
+        meta_path.write_text(json.dumps(audit_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        written.append(str(meta_path))
+    return written
+
+
+def _parse_rings_to_steps(rings_raw: str | None, steps_raw: str | None) -> list[str]:
+    if steps_raw:
+        return [s.strip() for s in steps_raw.split(",") if s.strip()]
+    if rings_raw:
+        alias = {"3r": "3r", "risk": "risk", "risk-scan": "risk", "teardown": "teardown", "earnings-teardown": "teardown"}
+        steps: list[str] = []
+        for tok in rings_raw.split(","):
+            key = tok.strip().lower()
+            if not key:
+                continue
+            steps.append(alias.get(key, key))
+        return steps
+    return ["3r", "risk", "teardown"]
+
+
+def _handle_research(args: argparse.Namespace, *, http_client: Any | None = None) -> int:
+    server = _resolve_server_url(getattr(args, "server", None))
+    client, owns_client = _open_client(server, http_client=http_client)
+    try:
+        cmd = args.subcmd
+        if cmd == "list":
+            data = _check_resp(client.get("/api/research/runs"))
+            runs = data.get("runs") or []
+            if getattr(args, "limit", None):
+                runs = runs[: int(args.limit)]
+            _emit({"runs": runs}, as_json=args.as_json, summary=f"共 {len(runs)} 条投研记录")
+            return 0
+
+        if cmd == "status":
+            data = _check_resp(client.get(f"/api/research/runs/{args.run_id}"))
+            run = data.get("run") or {}
+            _emit(
+                data,
+                as_json=args.as_json,
+                summary=f"{run.get('id')}: status={run.get('status')} step={run.get('current_step')} archive={run.get('archive_dir')}",
+            )
+            return 0
+
+        if cmd == "cancel":
+            data = _check_resp(client.post(f"/api/research/runs/{args.run_id}/cancel"))
+            run = data.get("run") or {}
+            _emit(data, as_json=args.as_json, summary=f"{run.get('id')}: status={run.get('status')}")
+            return 0
+
+        if cmd == "reports":
+            data = _check_resp(client.get(f"/api/research/runs/{args.run_id}/reports"))
+            written: list[str] = []
+            if args.out_dir:
+                written = _materialize_reports(data, Path(args.out_dir).expanduser())
+                data["written_files"] = written
+            _emit(
+                data,
+                as_json=args.as_json,
+                summary=f"{args.run_id}: {len(data.get('reports') or [])} 份报告" + (f" -> {args.out_dir}" if written else ""),
+            )
+            return 0
+
+        if cmd == "run":
+            steps = _parse_rings_to_steps(args.rings, args.steps)
+            peers: list[str] = []
+            for p_entry in args.peers or []:
+                for seg in str(p_entry).split(","):
+                    if seg.strip():
+                        peers.append(seg.strip())
+            body: dict[str, Any] = {
+                "symbol": args.symbol,
+                "company_name": args.company_name or "",
+                "period": args.period or "",
+                "user_prompt": args.prompt or "",
+                "steps": steps,
+                "allow_fallback": bool(args.allow_fallback),
+            }
+            if args.engine and args.engine != "auto":
+                body["engine"] = args.engine
+            for key, attr in (
+                ("bundle_path", "bundle"),
+                ("manifest_path", "manifest"),
+                ("ir_root", "ir_root"),
+                ("db_root", "db_root"),
+                ("case_id", "case_id"),
+                ("as_of", "as_of"),
+                ("rehearsal_prior", "prior_file"),
+                ("work_data_root", "work_data_root"),
+                ("archive_root", "archive_root"),
+                ("export_audit_dir", "export_audit_dir"),
+            ):
+                val = getattr(args, attr, "") or ""
+                if val:
+                    body[key] = val
+            if args.no_prior_context:
+                body["no_prior_context"] = True
+            if peers:
+                body["peers"] = peers
+
+            started = _check_resp(client.post("/api/research/runs", json=body))
+            run = started.get("run") or {}
+            run_id = str(run.get("id") or "")
+            if not args.wait:
+                _emit(started, as_json=args.as_json, summary=f"已提交投研任务 {run_id} (status={run.get('status')})")
+                return 0
+
+            cancelled_by_signal = False
+            prev_int = signal.getsignal(signal.SIGINT)
+            prev_term = signal.getsignal(signal.SIGTERM)
+
+            def _on_signal(_signum, _frame):
+                nonlocal cancelled_by_signal
+                cancelled_by_signal = True
+                try:
+                    client.post(f"/api/research/runs/{run_id}/cancel")
+                except Exception:
+                    pass
+
+            try:
+                signal.signal(signal.SIGINT, _on_signal)
+                signal.signal(signal.SIGTERM, _on_signal)
+            except ValueError:
+                pass  # Not in main thread (e.g., unit tests)
+
+            t0 = time.monotonic()
+            timeout_sec = float(args.timeout or 0.0)
+            poll_sec = max(0.01, float(args.poll_interval))
+            final_data = started
+            try:
+                while True:
+                    if cancelled_by_signal:
+                        final_data = _check_resp(client.get(f"/api/research/runs/{run_id}"))
+                        _emit(final_data, as_json=args.as_json, summary=f"{run_id}: cancelled by signal")
+                        return 130
+                    final_data = _check_resp(client.get(f"/api/research/runs/{run_id}"))
+                    st = str((final_data.get("run") or {}).get("status") or "")
+                    if st in ("done", "error", "cancelled"):
+                        break
+                    if timeout_sec > 0 and (time.monotonic() - t0) >= timeout_sec:
+                        try:
+                            client.post(f"/api/research/runs/{run_id}/cancel")
+                        except Exception:
+                            pass
+                        raise RuntimeError(f"等待任务 {run_id} 超时（{timeout_sec}s），已发送取消指令")
+                    time.sleep(poll_sec)
+            finally:
+                try:
+                    signal.signal(signal.SIGINT, prev_int)
+                    signal.signal(signal.SIGTERM, prev_term)
+                except ValueError:
+                    pass
+
+            final_run = final_data.get("run") or {}
+            if args.out_dir and final_run.get("status") == "done":
+                rep_data = _check_resp(client.get(f"/api/research/runs/{run_id}/reports"))
+                final_data["written_files"] = _materialize_reports(rep_data, Path(args.out_dir).expanduser())
+                if "audit_meta" in rep_data:
+                    final_data["audit_meta"] = rep_data["audit_meta"]
+
+            _emit(
+                final_data,
+                as_json=args.as_json,
+                summary=f"{run_id}: status={final_run.get('status')} archive={final_run.get('archive_dir')}",
+            )
+            return 0 if final_run.get("status") == "done" else 1
+        raise RuntimeError(f"未知 research 子命令：{cmd}")
+    finally:
+        if owns_client:
+            client.close()
+
+
+def _handle_inbox(args: argparse.Namespace, *, http_client: Any | None = None) -> int:
+    server = _resolve_server_url(getattr(args, "server", None))
+    client, owns_client = _open_client(server, http_client=http_client)
+    try:
+        cmd = args.subcmd
+        if cmd == "list":
+            params = {"limit": int(args.limit), "status": args.status, "q": args.q or ""}
+            data = _check_resp(client.get("/api/docs", params=params))
+            docs = data.get("documents") or []
+            _emit(data, as_json=args.as_json, summary=f"收件箱共 {len(docs)} 篇文档")
+            return 0
+
+        if cmd == "url":
+            payload: dict[str, Any] = {
+                "url": args.url,
+                "title": args.title or "",
+                "source_hint": args.source_hint or "CLI 投递",
+                "parse_mode": args.parse_mode,
+            }
+            data = _check_resp(client.post("/api/docs/url", json=payload))
+            _emit(data, as_json=args.as_json, summary=f"已入收件箱 doc_id={data.get('doc_id')} title={data.get('title')}")
+            return 0
+
+        if cmd == "submit":
+            if args.file and args.file != "-":
+                fpath = Path(args.file).expanduser()
+                if not fpath.is_file():
+                    raise RuntimeError(f"文件不存在：{fpath}")
+                if fpath.suffix.lower() == ".pdf":
+                    with fpath.open("rb") as fh:
+                        resp = client.post(
+                            "/api/docs/upload",
+                            files={"file": (fpath.name, fh, "application/pdf")},
+                            data={
+                                "title": args.title or "",
+                                "source_hint": args.source_hint or "CLI 上传",
+                                "parse_mode": args.parse_mode,
+                            },
+                        )
+                    data = _check_resp(resp)
+                    _emit(data, as_json=args.as_json, summary=f"PDF 已入收件箱 doc_id={data.get('doc_id')}")
+                    return 0
+                content = fpath.read_text(encoding="utf-8")
+                fmt = args.format
+                if fmt == "auto":
+                    fmt = "html" if fpath.suffix.lower() in (".html", ".htm") else "markdown"
+                title = args.title or fpath.stem
+            elif args.file == "-":
+                content = sys.stdin.read()
+                fmt = "markdown" if args.format == "auto" else args.format
+                title = args.title or ""
+            elif args.text is not None:
+                content = args.text
+                fmt = "markdown" if args.format == "auto" else args.format
+                title = args.title or ""
+            else:
+                raise RuntimeError("请提供 --file <路径|-> 或 --text <内容>")
+
+            payload = {
+                "content": content,
+                "format": fmt,
+                "title": title or None,
+                "source_key": args.source_key or None,
+                "source_hint": args.source_hint or "CLI 投递",
+            }
+            data = _check_resp(client.post("/api/docs", json=payload))
+            _emit(data, as_json=args.as_json, summary=f"已入收件箱 doc_id={data.get('doc_id')} title={data.get('title')}")
+            return 0
+        raise RuntimeError(f"未知 inbox 子命令：{cmd}")
+    finally:
+        if owns_client:
+            client.close()
+
+
+def _resolve_invest_skills_base() -> Path:
+    cfg = Settings()
+    candidates = [cfg.invest_skills_dir]
+    if (cfg.invest_skills_dir / "skills").is_dir():
+        candidates.append(cfg.invest_skills_dir / "skills")
+    for cand in candidates:
+        if (cand / "data-pipeline" / "scripts" / "data_pipeline.py").is_file() or (
+            cand / "invest-shared" / "scripts" / "validate_bundle.py"
+        ).is_file():
+            return cand
+    return cfg.invest_skills_dir
+
+
+def _handle_data(args: argparse.Namespace, extra: list[str]) -> int:
+    skills_base = _resolve_invest_skills_base()
+    cmd = args.subcmd
+    if cmd == "validate":
+        script = skills_base / "invest-shared" / "scripts" / "validate_bundle.py"
+        if not script.is_file():
+            raise RuntimeError(f"未找到 validate_bundle.py（检查 AI_DESK_INVEST_SKILLS_DIR={skills_base}）")
+        argv = [sys.executable, str(script), args.bundle, *extra]
+    elif cmd in ("doctor", "prepare", "build"):
+        script = skills_base / "data-pipeline" / "scripts" / "data_pipeline.py"
+        if not script.is_file():
+            raise RuntimeError(f"未找到 data_pipeline.py（检查 AI_DESK_INVEST_SKILLS_DIR={skills_base}）")
+        argv = [sys.executable, str(script), cmd, *extra]
+    else:
+        raise RuntimeError(f"未知 data 子命令：{cmd}")
+
+    proc = subprocess.run(argv, check=False)
+    return int(proc.returncode)
+
+
+def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
+    """Entry point for `ai-desk {research,inbox,data} ...`."""
+    if not argv:
+        print("Usage: ai-desk {research|inbox|data|wiki|curate-sessions} ...", file=sys.stderr)
+        return 2
+
+    domain = argv[0]
+    rest = argv[1:]
+
+    try:
+        if domain == "research":
+            p = argparse.ArgumentParser(prog="ai-desk research", description="AI Desk unified research service CLI")
+            sub = p.add_subparsers(dest="subcmd", required=True)
+
+            p_run = sub.add_parser("run", help="Submit (and optionally wait for) a research run")
+            p_run.add_argument("symbol", help="Ticker/symbol, e.g. 00700.HK / AAPL / 600519.SH")
+            p_run.add_argument("--period", default="")
+            p_run.add_argument("--company-name", default="")
+            p_run.add_argument("--prompt", default="")
+            p_run.add_argument("--rings", default="", help="Comma-separated rings: 3r,risk,teardown")
+            p_run.add_argument("--steps", default="", help="Explicit comma-separated steps")
+            p_run.add_argument("--engine", choices=["auto", "geminidock", "pi", "hybrid"], default="auto")
+            p_run.add_argument("--bundle", default="")
+            p_run.add_argument("--manifest", default="")
+            p_run.add_argument("--ir-root", default="")
+            p_run.add_argument("--db-root", default="")
+            p_run.add_argument("--peers", action="append", default=[])
+            p_run.add_argument("--case-id", default="")
+            p_run.add_argument("--as-of", default="", help="Time-lock cutoff YYYY-MM-DD (enables fail-closed isolation)")
+            p_run.add_argument("--no-prior-context", action="store_true")
+            p_run.add_argument("--prior-file", default="")
+            p_run.add_argument("--work-data-root", default="")
+            p_run.add_argument("--archive-root", default="")
+            p_run.add_argument("--export-audit-dir", default="")
+            p_run.add_argument("--allow-fallback", action="store_true")
+            p_run.add_argument("--wait", action="store_true")
+            p_run.add_argument("--poll-interval", type=float, default=5.0)
+            p_run.add_argument("--timeout", type=float, default=0.0)
+            p_run.add_argument("--out-dir", default="", help="Materialize reports & audit_meta.json into local directory")
+            p_run.add_argument("--server", default=None)
+            p_run.add_argument("--json", action="store_true", dest="as_json")
+
+            for name, help_txt in (
+                ("status", "Get run status"),
+                ("cancel", "Cancel a running research run"),
+            ):
+                sp = sub.add_parser(name, help=help_txt)
+                sp.add_argument("run_id")
+                sp.add_argument("--server", default=None)
+                sp.add_argument("--json", action="store_true", dest="as_json")
+
+            p_rep = sub.add_parser("reports", help="Fetch reports (and optional audit_meta.json) for a run")
+            p_rep.add_argument("run_id")
+            p_rep.add_argument("--out-dir", default="")
+            p_rep.add_argument("--server", default=None)
+            p_rep.add_argument("--json", action="store_true", dest="as_json")
+
+            p_ls = sub.add_parser("list", help="List recent research runs")
+            p_ls.add_argument("--limit", type=int, default=20)
+            p_ls.add_argument("--server", default=None)
+            p_ls.add_argument("--json", action="store_true", dest="as_json")
+
+            args = p.parse_args(rest)
+            return _handle_research(args, http_client=http_client)
+
+        if domain == "inbox":
+            p = argparse.ArgumentParser(prog="ai-desk inbox", description="AI Desk inbox submission service CLI")
+            sub = p.add_subparsers(dest="subcmd", required=True)
+
+            p_sub = sub.add_parser("submit", help="Submit markdown/html/pdf into inbox")
+            p_sub.add_argument("--file", default="", help="File path or '-' for stdin")
+            p_sub.add_argument("--text", default=None, help="Inline text content")
+            p_sub.add_argument("--title", default="")
+            p_sub.add_argument("--format", choices=["auto", "markdown", "html"], default="auto")
+            p_sub.add_argument("--source-key", default="")
+            p_sub.add_argument("--source-hint", default="CLI 投递")
+            p_sub.add_argument("--parse-mode", choices=["auto", "fast", "mineru"], default="auto")
+            p_sub.add_argument("--server", default=None)
+            p_sub.add_argument("--json", action="store_true", dest="as_json")
+
+            p_url = sub.add_parser("url", help="Fetch and submit a web/article/PDF URL into inbox")
+            p_url.add_argument("url")
+            p_url.add_argument("--title", default="")
+            p_url.add_argument("--source-hint", default="CLI 投递")
+            p_url.add_argument("--parse-mode", choices=["auto", "fast", "mineru"], default="auto")
+            p_url.add_argument("--server", default=None)
+            p_url.add_argument("--json", action="store_true", dest="as_json")
+
+            p_ls = sub.add_parser("list", help="List inbox documents")
+            p_ls.add_argument("--limit", type=int, default=20)
+            p_ls.add_argument("--status", default="all")
+            p_ls.add_argument("--q", default="")
+            p_ls.add_argument("--server", default=None)
+            p_ls.add_argument("--json", action="store_true", dest="as_json")
+
+            args = p.parse_args(rest)
+            return _handle_inbox(args, http_client=http_client)
+
+        if domain == "data":
+            p = argparse.ArgumentParser(prog="ai-desk data", description="AI Desk data-pipeline facade CLI")
+            sub = p.add_subparsers(dest="subcmd", required=True)
+            sub.add_parser("doctor", help="Check data-pipeline runtime health")
+            sub.add_parser("prepare", help="Prepare IR materials and build bundle.json (forwards extra flags)")
+            sub.add_parser("build", help="Build bundle.json from local materials (forwards extra flags)")
+            p_val = sub.add_parser("validate", help="Validate bundle.json via invest-shared")
+            p_val.add_argument("bundle")
+            args, extra = p.parse_known_args(rest)
+            return _handle_data(args, extra)
+
+        raise RuntimeError(f"未知服务域：{domain}")
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
