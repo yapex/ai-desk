@@ -62,7 +62,7 @@ cd ..
 ./scripts/deploy_mac.sh --import ~/ai-desk-arm64.tar.gz --skip-build
 ```
 
-常用变量见 [.env.example](.env.example)。宿主机桥接通过 `host.docker.internal` 连通，容器启动时会自动将 `HTTP_PROXY`/`HTTPS_PROXY` 中的 `127.0.0.1`/`localhost` 改写为 `host.docker.internal`；若开发期需要热改本机 `invest-skills` 或 `ob-wiki`，可在向导中开启 live-mount 覆盖镜像快照。
+常用变量见 [.env.example](.env.example)。`Dockerfile` 默认内置国内镜像源（清华 APT / PyPI 与 `registry.npmmirror.com`），不依赖宿主机 `pip.conf` 或 npm 配置；如需切回官方源可传 `./scripts/build_docker_image.sh --official-mirrors`，也可通过 `--base-registry` 指定基础镜像加速前缀。宿主机桥接通过 `host.docker.internal` 连通，容器启动时会自动将 `HTTP_PROXY`/`HTTPS_PROXY` 中的 `127.0.0.1`/`localhost` 改写为 `host.docker.internal`；若开发期需要热改本机 `invest-skills` 或 `ob-wiki`，可在向导中开启 live-mount 覆盖镜像快照。
 
 ## 关键环境变量（均支持 `AI_DESK_*` 优先、回退 `WIKI_DESK_*`）
 

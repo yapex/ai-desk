@@ -12,6 +12,11 @@ OB_WIKI_DIR=""
 NO_VENDOR=0
 PUSH_IMAGE=0
 EXPORT_PATH=""
+APT_MIRROR=""
+NPM_REGISTRY=""
+PIP_INDEX_URL=""
+BASE_IMAGE_REGISTRY=""
+OFFICIAL_MIRRORS=0
 
 usage() {
   cat <<'EOF'
@@ -24,6 +29,11 @@ Options:
   --invest-skills <dir>   Path to invest-skills/skills (auto-detected if omitted)
   --ob-wiki <dir>         Path to yapex-skills/ob-wiki (auto-detected if omitted)
   --no-vendor             Skip bundling local invest-skills and ob-wiki
+  --apt-mirror <host>     Override Debian APT mirror (Dockerfile default: mirrors.tuna.tsinghua.edu.cn)
+  --npm-registry <url>    Override npm/pnpm registry (Dockerfile default: https://registry.npmmirror.com)
+  --pip-index <url>       Override PyPI index URL (Dockerfile default: https://pypi.tuna.tsinghua.edu.cn/simple)
+  --base-registry <pref>  Optional base image registry prefix (e.g., docker.m.daocloud.io/)
+  --official-mirrors      Use official upstream APT/npm/PyPI sources instead of China mirrors
   --push                  Push image tag after build
   --export <tar.gz>       Export image via docker save | gzip for offline Mac transfer
   -h, --help              Show this help
@@ -54,6 +64,26 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-vendor)
       NO_VENDOR=1
+      shift
+      ;;
+    --apt-mirror)
+      APT_MIRROR="$2"
+      shift 2
+      ;;
+    --npm-registry)
+      NPM_REGISTRY="$2"
+      shift 2
+      ;;
+    --pip-index)
+      PIP_INDEX_URL="$2"
+      shift 2
+      ;;
+    --base-registry)
+      BASE_IMAGE_REGISTRY="$2"
+      shift 2
+      ;;
+    --official-mirrors)
+      OFFICIAL_MIRRORS=1
       shift
       ;;
     --push)
@@ -131,27 +161,31 @@ fi
 echo "[build] Staged vendor size: $(du -sh "$STAGE_DIR" | awk '{print $1}')"
 echo "[build] Building $IMAGE_TAG ($PLATFORM, pi=$PI_VERSION)..."
 
-# Auto-forward PIP_INDEX_URL from env or host pip.conf (e.g., Tsinghua mirror) for fast Linux builds
-PIP_INDEX_URL_VAL="${PIP_INDEX_URL:-}"
-if [[ -z "$PIP_INDEX_URL_VAL" ]]; then
-  for pconf in "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf"; do
-    if [[ -f "$pconf" ]]; then
-      PIP_INDEX_URL_VAL="$(grep -E '^[[:space:]]*index-url[[:space:]]*=' "$pconf" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
-      [[ -n "$PIP_INDEX_URL_VAL" ]] && break
-    fi
-  done
+if [[ "$OFFICIAL_MIRRORS" -eq 1 ]]; then
+  [[ -z "$APT_MIRROR" ]] && APT_MIRROR="deb.debian.org"
+  [[ -z "$NPM_REGISTRY" ]] && NPM_REGISTRY="https://registry.npmjs.org"
+  [[ -z "$PIP_INDEX_URL" ]] && PIP_INDEX_URL="https://pypi.org/simple"
 fi
-PIP_ARGS=()
-if [[ -n "$PIP_INDEX_URL_VAL" ]]; then
-  echo "[build] Using PIP_INDEX_URL=$PIP_INDEX_URL_VAL"
-  PIP_ARGS=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL_VAL")
+
+BUILD_ARGS=(--build-arg "PI_VERSION=$PI_VERSION")
+if [[ -n "$BASE_IMAGE_REGISTRY" ]]; then
+  [[ "$BASE_IMAGE_REGISTRY" != */ ]] && BASE_IMAGE_REGISTRY="${BASE_IMAGE_REGISTRY}/"
+  BUILD_ARGS+=(--build-arg "BASE_IMAGE_REGISTRY=$BASE_IMAGE_REGISTRY")
+fi
+if [[ -n "$APT_MIRROR" ]]; then
+  BUILD_ARGS+=(--build-arg "APT_MIRROR=$APT_MIRROR")
+fi
+if [[ -n "$NPM_REGISTRY" ]]; then
+  BUILD_ARGS+=(--build-arg "NPM_REGISTRY=$NPM_REGISTRY")
+fi
+if [[ -n "$PIP_INDEX_URL" ]]; then
+  BUILD_ARGS+=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL")
 fi
 
 # Do not forward loopback HTTP_PROXY=127.0.0.1 into BuildKit containers.
 docker build \
   --platform "$PLATFORM" \
-  --build-arg "PI_VERSION=$PI_VERSION" \
-  "${PIP_ARGS[@]}" \
+  "${BUILD_ARGS[@]}" \
   --build-context "vendor=$STAGE_DIR" \
   -t "$IMAGE_TAG" \
   "$ROOT_DIR"

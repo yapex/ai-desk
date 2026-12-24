@@ -1,23 +1,41 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:22-bookworm-slim AS frontend-builder
-RUN npm install -g pnpm@10.33.0
+ARG BASE_IMAGE_REGISTRY=
+ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+FROM ${BASE_IMAGE_REGISTRY}node:22-bookworm-slim AS frontend-builder
+ARG NPM_REGISTRY
+RUN npm config set registry "${NPM_REGISTRY}" \
+    && npm install -g pnpm@10.33.0 \
+    && pnpm config set registry "${NPM_REGISTRY}"
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm build
 
-FROM node:22-bookworm-slim AS pi-builder
+FROM ${BASE_IMAGE_REGISTRY}node:22-bookworm-slim AS pi-builder
 ARG PI_VERSION=1.11.0
-RUN npm install --global --prefix /opt/pi "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+ARG NPM_REGISTRY
+RUN npm install --global --prefix /opt/pi --registry="${NPM_REGISTRY}" "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && /opt/pi/bin/pi --version
 
-FROM python:3.12-slim-bookworm AS vendor
+FROM ${BASE_IMAGE_REGISTRY}python:3.12-slim-bookworm AS vendor
 RUN mkdir -p /invest-skills /ob-wiki
 
-FROM python:3.12-slim-bookworm AS runtime
-RUN apt-get update \
+FROM ${BASE_IMAGE_REGISTRY}python:3.12-slim-bookworm AS runtime
+ARG APT_MIRROR
+ARG PIP_INDEX_URL
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
+            if [ -f "$f" ]; then \
+                sed -i "s|deb.debian.org|${APT_MIRROR}|g" "$f"; \
+            fi; \
+        done; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         git \
         ripgrep \
@@ -35,7 +53,6 @@ RUN ln -sf /opt/pi/bin/pi /usr/local/bin/pi \
     && pi --version
 
 WORKDIR /app
-ARG PIP_INDEX_URL=""
 COPY pyproject.toml README.md ./
 COPY backend ./backend
 RUN PIP_INDEX_URL="${PIP_INDEX_URL}" pip install --no-cache-dir -e /app

@@ -208,3 +208,18 @@ def test_dockerfile_uses_single_python_pip_without_uv_binary() -> None:
     assert "uv sync" not in text
     assert "pip install --no-cache-dir -e /app" in text
     assert "COPY docker/uv-shim.sh /usr/local/bin/uv" in text
+
+
+def test_dockerfile_defaults_to_self_contained_domestic_mirrors() -> None:
+    df = DOCKERFILE.read_text(encoding="utf-8")
+    assert "ARG BASE_IMAGE_REGISTRY=" in df
+    assert "ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn" in df
+    assert "ARG NPM_REGISTRY=https://registry.npmmirror.com" in df
+    assert "ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple" in df
+    assert "FROM ${BASE_IMAGE_REGISTRY}node:22-bookworm-slim AS frontend-builder" in df
+    assert "FROM ${BASE_IMAGE_REGISTRY}python:3.12-slim-bookworm AS runtime" in df
+
+    build_sh = BUILD_SCRIPT.read_text(encoding="utf-8")
+    assert "pip.conf" not in build_sh
+    assert "--official-mirrors" in build_sh
+    assert "--base-registry" in build_sh
