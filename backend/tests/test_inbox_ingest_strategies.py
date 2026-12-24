@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from ai_desk.config import Settings
 from ai_desk.server import create_app
 
-SCRIPTS_DIR = Path("/Users/yapex/workspace/yapex-skills/ob-wiki/scripts")
+SCRIPTS_DIR = Path(
+    os.environ.get("AI_DESK_OB_WIKI_SCRIPTS_DIR")
+    or (Path.home() / "workspace" / "yapex-skills" / "ob-wiki" / "scripts")
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -72,6 +77,8 @@ def _make_client(
     gd_archive_dir: Path | None = None,
     ir_materials_dir: Path | None = None,
 ) -> TestClient:
+    if not (SCRIPTS_DIR / "wiki.py").is_file():
+        pytest.skip("optional legacy ob-wiki CLI not installed")
     data_dir = tmp_path / "state"
     arch_dir = gd_archive_dir or (tmp_path / "gd_archive")
     ir_dir = ir_materials_dir or (tmp_path / "ir_materials")

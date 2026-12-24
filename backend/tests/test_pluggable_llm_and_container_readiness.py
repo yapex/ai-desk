@@ -263,10 +263,10 @@ def test_container_readiness_loopback_wikis_root_and_host_path_aliases(
 
     monkeypatch.setenv(
         "AI_DESK_HOST_PATH_MAP",
-        f"/Users/yapex/workspace/ir-materials={ir_dir}",
+        f"/Users/demo/workspace/ir-materials={ir_dir}",
     )
     hit = resolve_local_external_ref(
-        "file:///Users/yapex/workspace/ir-materials/hk00700/2025_annual.pdf",
+        "file:///Users/demo/workspace/ir-materials/hk00700/2025_annual.pdf",
         current_root=w1,
         ir_materials_dir=ir_dir,
     )
