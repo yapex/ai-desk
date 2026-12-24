@@ -27,13 +27,16 @@ export function DeskTopBar({
   onOpenSettings,
 }: DeskTopBarProps) {
   const authState = authStatus?.status || 'unconfigured'
-  const showAuthWarn = authState === 'expiring_soon' || authState === 'expired'
+  const requiresOAuth = authStatus?.requires_oauth ?? authStatus?.provider === 'google-ai-ultra'
+  const showAuthWarn = requiresOAuth && (authState === 'expiring_soon' || authState === 'expired')
   const authPillLabel =
-    authState === 'expired'
+    requiresOAuth && authState === 'expired'
       ? 'Google 已过期'
-      : authState === 'expiring_soon'
+      : requiresOAuth && authState === 'expiring_soon'
         ? `Google 剩 ${Math.max(1, Math.round(authStatus?.remaining_hours ?? 1))}h`
-        : '系统就绪'
+        : authState === 'unconfigured' && !requiresOAuth && authStatus?.provider
+          ? `${authStatus.provider} 待配 Key`
+          : '系统就绪'
 
   const isHome = activeTab === 'home'
 

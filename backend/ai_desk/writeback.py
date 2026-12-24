@@ -1374,7 +1374,7 @@ def _snapshot_file_texts(root: Path, rel_paths: tuple[str, ...]) -> dict[str, st
 def _build_yapex_ob_env(settings: Settings, root: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["OBSIDIAN_VAULT_PATH"] = str(root)
-    prod_vault = Path("/Users/Shared/workspace/yapex_ob").resolve()
+    prod_vault = settings.prod_vault_path.resolve()
     if not settings.writeback_trigger_hooks or root.resolve() != prod_vault:
         iso_home = settings.data_dir / ".isolated_home"
         iso_home.mkdir(parents=True, exist_ok=True)

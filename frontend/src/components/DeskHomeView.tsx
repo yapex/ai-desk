@@ -234,7 +234,7 @@ export function DeskHomeView({
                 财报日历
               </button>
             </div>
-            {radar?.geminidock_health && (
+            {radar?.geminidock_health && radar.geminidock_health.enabled !== false && (
               <span className="hidden sm:inline text-[10px] opacity-50">
                 GeminiDock {radar.geminidock_health.online ? '在线' : '离线'}
                 {radar.geminidock_health.online && radar.geminidock_health.total_slots > 0

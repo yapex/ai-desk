@@ -756,18 +756,29 @@ def create_app(
         earnings = load_earnings_reminders(cfg, recent, yapex_snapshot=yapex_snap)
         vic = load_vic_opportunities(cfg, store=store, yapex_snapshot=yapex_snap)
         auth_status = await pi_auth.get_status()
-        gd_sched = await get_gemini_dock_scheduler_snapshot(cfg, transport=eff_gd_transport)
+        if cfg.gemini_dock_enabled:
+            gd_sched = await get_gemini_dock_scheduler_snapshot(cfg, transport=eff_gd_transport)
+            gd_health = {
+                "enabled": True,
+                "online": gd_sched is not None,
+                "active_total": int((gd_sched or {}).get("active_total") or 0),
+                "total_slots": int((gd_sched or {}).get("total_slots") or 0),
+                "waiting_count": int((gd_sched or {}).get("waiting_count") or 0),
+            }
+        else:
+            gd_health = {
+                "enabled": False,
+                "online": False,
+                "active_total": 0,
+                "total_slots": 0,
+                "waiting_count": 0,
+            }
         return {
             "recent_research": recent,
             "earnings": earnings,
             "vic": vic,
             "auth_status": auth_status,
-            "geminidock_health": {
-                "online": gd_sched is not None,
-                "active_total": int((gd_sched or {}).get("active_total") or 0),
-                "total_slots": int((gd_sched or {}).get("total_slots") or 0),
-                "waiting_count": int((gd_sched or {}).get("waiting_count") or 0),
-            },
+            "geminidock_health": gd_health,
         }
 
     @app.get("/api/desk/vic/items")
@@ -987,7 +998,7 @@ def create_app(
                 "llm_provider_templates": LLM_PROVIDER_TEMPLATES,
                 "gemini_model_options": GEMINI_MODEL_OPTIONS,
                 "t3_model_catalog": cfg.t3_model_catalog,
-                "pi_model_catalog": load_pi_model_catalog(cfg.pi_auth_file),
+                "pi_model_catalog": load_pi_model_catalog(cfg.pi_auth_file, include_magpie=cfg.magpie_enabled),
                 "pi_available_skills": list_available_invest_skills(cfg.invest_skills_dir),
                 "pi_thinking_options": list(PI_THINKING_OPTIONS),
                 "wiki_presets": [
@@ -1022,7 +1033,7 @@ def create_app(
         protocol = ((req.protocol or "") or (stored["protocol"] if stored else "pi")).strip()
         clear_key = bool(getattr(req, "clear_api_key", False))
         raw_key = (req.api_key or "").strip()
-        if clear_key or protocol in ("pi", "t3", "gemini_dock"):
+        if clear_key or protocol in ("t3", "gemini_dock"):
             effective_key = ""
         elif raw_key:
             effective_key = raw_key

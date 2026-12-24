@@ -13,6 +13,13 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import type { ExistingAnalysisHint, ResearchDraftPlan, ResearchRunRecord } from '../types'
+import {
+  formatResearchEngineBadge,
+  formatResearchEngineHint,
+  inferResearchEngine,
+  resolveAvailableEngines,
+  type ResearchEngineOption,
+} from '../utils/researchEngine'
 
 interface ResearchFlowCardProps {
   query: string
@@ -26,18 +33,6 @@ interface ResearchFlowCardProps {
   onOpenExistingReport?: (hint: ExistingAnalysisHint) => void
   onRunUpdated: (run: ResearchRunRecord) => void
   onOpenReports: (run: ResearchRunRecord) => void
-}
-
-function inferEngine(steps: string[]): 'hybrid' | 'geminidock' | 'pi' {
-  const s = new Set(steps)
-  if (s.has('3r') || s.has('risk') || s.has('teardown')) return 'hybrid'
-  return 'pi'
-}
-
-function engineBadgeLabel(engine: string): string {
-  if (engine === 'hybrid') return 'Pi (Helium xhigh) 备料 → GeminiDock 分析'
-  if (engine === 'geminidock') return 'GeminiDock（0 API 费）'
-  return 'Pi Agent (Helium xhigh)'
 }
 
 function formatDurationSec(totalSec: number): string {
@@ -62,11 +57,13 @@ export function ResearchFlowCard({
   onOpenReports,
 }: ResearchFlowCardProps) {
   const [selected, setSelected] = useState<string[]>(plan.selected_steps)
+  const [engineOverride, setEngineOverride] = useState<ResearchEngineOption | null>(null)
   const [cancelling, setCancelling] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
     setSelected(plan.selected_steps)
+    setEngineOverride(null)
   }, [plan.symbol, plan.period, plan.intent_kind, plan.selected_steps.join(',')])
 
   // Poll active run & tick heartbeat clock while running
@@ -95,7 +92,11 @@ export function ResearchFlowCard({
       ? Math.max(0, (nowMs - Date.parse(activeRun.updated_at)) / 1000)
       : 0
 
-  const effEngine = inferEngine(selected)
+  const availableEngines = resolveAvailableEngines(plan)
+  const inferredEngine = inferResearchEngine(selected, plan)
+  const effEngine: ResearchEngineOption =
+    engineOverride && availableEngines.includes(engineOverride) ? engineOverride : inferredEngine
+  const piModelLabel = plan.pi_model_label || ''
   const toggleStep = (key: string) => {
     setSelected((prev) =>
       prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
@@ -167,10 +168,48 @@ export function ResearchFlowCard({
               }`}
             >
               {activeRun
-                ? `引擎：${engineBadgeLabel(activeRun.engine)}`
-                : `自动路由：${engineBadgeLabel(effEngine)}`}
+                ? `引擎：${formatResearchEngineBadge(activeRun.engine, piModelLabel)}`
+                : `执行引擎：${formatResearchEngineBadge(effEngine, piModelLabel)}`}
             </span>
           </div>
+
+          {!activeRun && availableEngines.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="opacity-60">切换执行引擎：</span>
+              {availableEngines.map((eng) => {
+                const isActive = effEngine === eng
+                const label =
+                  eng === 'hybrid'
+                    ? '混合（Pi 备料 + GeminiDock）'
+                    : eng === 'geminidock'
+                      ? '仅 GeminiDock'
+                      : `纯 Pi Agent${piModelLabel ? ` (${piModelLabel})` : ''}`
+                return (
+                  <button
+                    key={eng}
+                    type="button"
+                    onClick={() => setEngineOverride(eng)}
+                    className="rounded-lg border px-2 py-0.5 font-medium transition-colors"
+                    style={
+                      isActive
+                        ? {
+                            backgroundColor: 'var(--wd-accent-soft)',
+                            borderColor: 'var(--wd-accent)',
+                            color: 'var(--wd-accent)',
+                          }
+                        : {
+                            backgroundColor: 'var(--wd-surface-soft)',
+                            borderColor: 'var(--wd-border)',
+                            opacity: 0.7,
+                          }
+                    }
+                  >
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
 
           {!activeRun ? (
             <>
@@ -248,7 +287,7 @@ export function ResearchFlowCard({
                 style={{ borderColor: 'var(--wd-border)' }}
               >
                 <span className="text-[11px] opacity-60">
-                  点击确认前不会启动下载或消耗算力；数据准备走 Pi Agent (Helium xhigh)，分析交由 GeminiDock（0 API 费）
+                  {formatResearchEngineHint(effEngine, piModelLabel)}
                 </span>
                 <div className="flex items-center gap-2">
                   <button

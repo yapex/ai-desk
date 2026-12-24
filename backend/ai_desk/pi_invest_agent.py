@@ -11,8 +11,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .config import DEFAULT_INVEST_SKILLS, Settings, load_pi_model_catalog
-from .pi_auth import ensure_pi_route_ready
+from .config import (
+    DEFAULT_INVEST_SKILLS,
+    DEFAULT_PI_API_STYLE,
+    PI_PROVIDER_ENV_KEYS,
+    Settings,
+    load_pi_model_catalog,
+)
+from .pi_auth import ensure_pi_route_ready, resolve_pi_provider_api_key
 
 
 class PiBridgeError(RuntimeError):
@@ -43,45 +49,135 @@ ISOLATED_SYSTEM_REDLINES = (
 )
 
 
+def _write_isolated_models_json(
+    agent_dir: Path,
+    base_pi_dir: Path,
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    api_style: str,
+) -> None:
+    """Merge host models.json (read-only) with an isolated custom provider override inside agent_dir."""
+    dest = agent_dir / "models.json"
+    merged: dict[str, Any] = {"providers": {}}
+    host_models = base_pi_dir / "models.json"
+    if host_models.is_file():
+        try:
+            raw = json.loads(host_models.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                merged = dict(raw)
+                if not isinstance(merged.get("providers"), dict):
+                    merged["providers"] = {}
+                else:
+                    merged["providers"] = dict(merged["providers"])
+        except (OSError, json.JSONDecodeError):
+            merged = {"providers": {}}
+
+    prov_entry: dict[str, Any] = {
+        "baseUrl": base_url.rstrip("/"),
+        "api": (api_style or DEFAULT_PI_API_STYLE).strip() or DEFAULT_PI_API_STYLE,
+        "apiKey": api_key.strip() if api_key.strip() else "no-key",
+        "models": [{"id": model, "name": model}] if model else [],
+    }
+    merged["providers"][provider] = prov_entry
+
+    if dest.is_symlink():
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    dest.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        dest.chmod(0o600)
+    except OSError:
+        pass
+
+
 def _prepare_isolated_agent_dir(
     settings: Settings,
     agent_dir: Path,
     provider: str,
+    *,
+    model: str = "",
+    base_url: str = "",
+    api_key: str = "",
+    api_style: str = DEFAULT_PI_API_STYLE,
 ) -> list[str]:
     """Symlink only read-only auth/model catalogs into the isolated agent dir.
 
     Never links settings.json, sessions/, hippocamp.ts, or orca-*.ts.
+    When custom base_url is configured, writes an isolated models.json inside agent_dir
+    without mutating host ~/.pi/agent/models.json.
     Returns extra CLI args (e.g. `-e .../magpie.ts` when provider == 'magpie').
     """
     agent_dir.mkdir(parents=True, exist_ok=True)
     base_pi_dir = settings.pi_auth_file.parent
     extra_args: list[str] = []
-    if not base_pi_dir.is_dir():
-        return extra_args
 
-    for fname in ("auth.json", "models.json", "models-store.json"):
-        src = base_pi_dir / fname
-        if not src.is_file():
-            continue
-        dest = agent_dir / fname
-        try:
-            if dest.is_symlink():
-                try:
-                    cur_target = dest.resolve(strict=False)
-                except OSError:
-                    cur_target = None
-                if cur_target != src.resolve(strict=False):
+    clean_base_url = (base_url or "").strip().rstrip("/")
+    symlink_names = ("auth.json", "models-store.json") if clean_base_url else ("auth.json", "models.json", "models-store.json")
+
+    if base_pi_dir.is_dir():
+        for fname in symlink_names:
+            src = base_pi_dir / fname
+            if not src.is_file():
+                continue
+            dest = agent_dir / fname
+            try:
+                if dest.is_symlink():
+                    try:
+                        cur_target = dest.resolve(strict=False)
+                    except OSError:
+                        cur_target = None
+                    if cur_target != src.resolve(strict=False):
+                        dest.unlink()
+                elif dest.exists() and fname == "models.json":
                     dest.unlink()
-            if not dest.exists() and not dest.is_symlink():
-                dest.symlink_to(src.resolve())
-        except OSError:
-            continue
+                if not dest.exists() and not dest.is_symlink():
+                    dest.symlink_to(src.resolve())
+            except OSError:
+                continue
 
-    if (provider or "").strip() == "magpie":
-        magpie_ext = base_pi_dir / "extensions" / "magpie.ts"
-        if magpie_ext.is_file():
-            extra_args.extend(["-e", str(magpie_ext.resolve())])
+        if (provider or "").strip() == "magpie":
+            magpie_ext = base_pi_dir / "extensions" / "magpie.ts"
+            if magpie_ext.is_file():
+                extra_args.extend(["-e", str(magpie_ext.resolve())])
+
+    if clean_base_url and (provider or "").strip():
+        _write_isolated_models_json(
+            agent_dir,
+            base_pi_dir,
+            provider=provider.strip(),
+            model=(model or "").strip(),
+            base_url=clean_base_url,
+            api_key=api_key,
+            api_style=api_style,
+        )
     return extra_args
+
+
+def build_pi_env(
+    settings: Settings,
+    *,
+    store: Any | None = None,
+    provider: str,
+    api_key: str = "",
+) -> dict[str, str]:
+    """Build subprocess env for isolated Pi CLI, injecting provider API key via env (never CLI args)."""
+    env = dict(os.environ)
+    env["NO_COLOR"] = "1"
+    resolved_key = resolve_pi_provider_api_key(
+        settings,
+        store=store,
+        provider=provider,
+        explicit_api_key=api_key,
+    )
+    if resolved_key:
+        for env_name in PI_PROVIDER_ENV_KEYS.get(provider, ()):
+            env[env_name] = resolved_key
+    return env
 
 
 def build_pi_command(
@@ -92,6 +188,9 @@ def build_pi_command(
     provider: str,
     model: str,
     thinking: str | None = None,
+    base_url: str = "",
+    api_key: str = "",
+    api_style: str = DEFAULT_PI_API_STYLE,
     skills: tuple[str, ...] = DEFAULT_INVEST_SKILLS,
     read_only_tools: bool = False,
     no_tools: bool = False,
@@ -101,7 +200,15 @@ def build_pi_command(
 ) -> list[str]:
     """Build strictly isolated Pi CLI invocation using explicit allowlists."""
     agent_dir = Path(settings.pi_invest_agent_dir or (settings.data_dir / "pi-invest-agent"))
-    extra_ext_args = _prepare_isolated_agent_dir(settings, agent_dir, provider)
+    extra_ext_args = _prepare_isolated_agent_dir(
+        settings,
+        agent_dir,
+        provider,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        api_style=api_style,
+    )
 
     cmd = [
         settings.pi_bin,
@@ -264,6 +371,9 @@ async def run_pi_json_turn(
     provider: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
+    api_key: str = "",
+    base_url: str = "",
+    api_style: str = "",
     skills: tuple[str, ...] = DEFAULT_INVEST_SKILLS,
     read_only_tools: bool = False,
     no_tools: bool = False,
@@ -289,6 +399,31 @@ async def run_pi_json_turn(
     )
     eff_provider = route["provider"]
     eff_model = route["model"]
+
+    pi_cfg: dict[str, Any] = {}
+    if store is not None and hasattr(store, "get_pi_agent_config"):
+        try:
+            raw_cfg = store.get_pi_agent_config()
+            if isinstance(raw_cfg, dict):
+                pi_cfg = raw_cfg
+        except Exception:
+            pi_cfg = {}
+
+    eff_api_key = resolve_pi_provider_api_key(
+        settings,
+        store=store,
+        provider=eff_provider,
+        explicit_api_key=api_key,
+    )
+    eff_base_url = (base_url or "").strip()
+    if not eff_base_url:
+        saved_prov = str(pi_cfg.get("provider") or "").strip()
+        if not saved_prov or saved_prov == eff_provider:
+            eff_base_url = str(pi_cfg.get("base_url") or settings.pi_base_url or "").strip()
+    if not eff_base_url and eff_provider == "ollama":
+        eff_base_url = settings.ollama_base_url
+    eff_api_style = (api_style or str(pi_cfg.get("api_style") or settings.pi_api_style or DEFAULT_PI_API_STYLE)).strip()
+
     sid = session_id or f"pi-{uuid.uuid4().hex[:10]}"
     cmd = build_pi_command(
         settings,
@@ -297,6 +432,9 @@ async def run_pi_json_turn(
         provider=eff_provider,
         model=eff_model,
         thinking=thinking,
+        base_url=eff_base_url,
+        api_key=eff_api_key,
+        api_style=eff_api_style,
         skills=skills,
         read_only_tools=read_only_tools,
         no_tools=no_tools,
@@ -308,8 +446,12 @@ async def run_pi_json_turn(
         heartbeat_timeout_sec if heartbeat_timeout_sec is not None else settings.pi_heartbeat_timeout_sec
     )
     cwd.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env["NO_COLOR"] = "1"
+    env = build_pi_env(
+        settings,
+        store=store,
+        provider=eff_provider,
+        api_key=eff_api_key,
+    )
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -520,6 +662,9 @@ async def ask_via_pi(
     provider: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
+    api_key: str = "",
+    base_url: str = "",
+    api_style: str = "",
     skills: tuple[str, ...] | None = None,
     read_only_tools: bool = False,
     no_tools: bool = False,
@@ -574,6 +719,9 @@ async def ask_via_pi(
         provider=eff_provider,
         model=eff_model,
         thinking=eff_thinking,
+        api_key=api_key,
+        base_url=base_url,
+        api_style=api_style,
         skills=eff_skills,
         read_only_tools=read_only_tools,
         no_tools=no_tools,

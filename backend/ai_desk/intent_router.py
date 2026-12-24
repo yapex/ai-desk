@@ -54,16 +54,48 @@ _BROAD_ACTION_KW = ("分析", "研究一下", "深度研究", "跑一遍", "做�
 _QA_ONLY_KW = ("巴菲特", "怎么看", "为什么", "库里", "笔记", "最近记了", "对比", "总结", "区别", "解释", "什么是", "请问", "查一下", "回购历史", "言行")
 
 
-def recommend_engine_for_steps(selected_steps: list[str]) -> tuple[str, str]:
+def _format_pi_model_label(settings: Settings | None = None, store: Any | None = None) -> str:
+    prov = ""
+    mod = ""
+    if store is not None and hasattr(store, "get_pi_agent_config"):
+        try:
+            pi_cfg = store.get_pi_agent_config()
+            if isinstance(pi_cfg, dict):
+                prov = str(pi_cfg.get("provider") or "").strip()
+                mod = str(pi_cfg.get("model") or "").strip()
+        except Exception:
+            pass
+    if not prov and settings is not None:
+        prov = str(settings.pi_provider or "").strip()
+    if not mod and settings is not None:
+        mod = str(settings.pi_model or "").strip()
+    if prov and mod:
+        return f"{prov}/{mod}"
+    return mod or prov or "Pi Agent"
+
+
+def recommend_engine_for_steps(
+    selected_steps: list[str],
+    *,
+    settings: Settings | None = None,
+    store: Any | None = None,
+) -> tuple[str, str]:
     s = set(selected_steps)
-    if s.intersection({"3r", "risk", "teardown"}):
+    pi_label = _format_pi_model_label(settings, store)
+    gd_enabled = True if settings is None else bool(settings.gemini_dock_enabled)
+    if gd_enabled and s.intersection({"3r", "risk", "teardown"}):
         return (
             "hybrid",
-            "Pi Agent (Helium xhigh) 负责数据准备，GeminiDock 负责实际分析（0 API 费、不可变归档）",
+            f"Pi Agent ({pi_label}) 负责数据准备，GeminiDock 负责实际分析（复用 Gemini 额度、不可变归档）",
+        )
+    if s.intersection({"3r", "risk", "teardown"}):
+        return (
+            "pi",
+            f"全流程由隔离 Pi Agent（{pi_label}）执行",
         )
     return (
         "pi",
-        "纯数据备料，默认路由至隔离 Pi Agent (Helium xhigh)",
+        f"纯数据备料，默认路由至隔离 Pi Agent（{pi_label}）",
     )
 
 
@@ -86,7 +118,9 @@ def _build_draft_plan(
         }
         for item in FLOW_STEP_CATALOG
     ]
-    engine, note = recommend_engine_for_steps(selected_steps)
+    gd_enabled = True if settings is None else bool(settings.gemini_dock_enabled)
+    pi_label = _format_pi_model_label(settings, store)
+    engine, note = recommend_engine_for_steps(selected_steps, settings=settings, store=store)
     skill_versions = read_current_skill_versions(settings) if settings is not None else {}
     existing = (
         find_recent_matching_analysis(
@@ -109,6 +143,9 @@ def _build_draft_plan(
         "selected_steps": [item["key"] for item in FLOW_STEP_CATALOG if item["key"] in sel_set],
         "available_steps": available,
         "recommended_engine": engine,
+        "available_engines": ["hybrid", "geminidock", "pi"] if gd_enabled else ["pi"],
+        "gemini_dock_enabled": gd_enabled,
+        "pi_model_label": pi_label,
         "engine_note": note,
         "skill_versions": skill_versions,
         "existing_analysis": existing,
@@ -281,6 +318,8 @@ def classify_desk_intent(
         "query": query,
         "reason": f"指令较宽泛：已展开「{short_name}」可配置流程并默认选中三件套，确认前不消耗算力。",
         "draft_plan": _build_draft_plan(
+            settings=settings,
+            store=store,
             symbol=cli_sym,
             canonical_code=canon,
             company_name=short_name,

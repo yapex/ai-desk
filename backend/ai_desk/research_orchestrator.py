@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -153,8 +154,10 @@ class ResearchOrchestrator:
         if not clean_steps:
             raise ValueError("至少需要勾选一个流程步骤。")
 
-        rec_engine, _ = recommend_engine_for_steps(clean_steps)
+        rec_engine, _ = recommend_engine_for_steps(clean_steps, settings=self._settings, store=self._store)
         eff_engine = engine_override if engine_override in ("hybrid", "geminidock", "pi") else rec_engine
+        if not self._settings.gemini_dock_enabled and eff_engine in ("hybrid", "geminidock"):
+            eff_engine = "pi"
 
         # Pre-flight Google OAuth check when Pi runs (standalone pi, or hybrid prep/l2_blind)
         if eff_engine == "pi" or (eff_engine == "hybrid" and ("prep" in clean_steps or "l2_blind" in clean_steps)):
@@ -374,7 +377,7 @@ class ResearchOrchestrator:
         if report_hint:
             summary += f"\n输出：{report_hint}"
         notified_desktop = False
-        if "PYTEST_CURRENT_TEST" not in os.environ:
+        if sys.platform == "darwin" and "PYTEST_CURRENT_TEST" not in os.environ:
             safe_title = "AI Desk 投研完成"
             safe_msg = f"{company_name} {period or '最新一期'}（{status_label}）已就绪".replace('"', "'").replace("\\", "")
             try:

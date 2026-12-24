@@ -21,6 +21,7 @@ from .config import (
     LLM_PROTOCOLS,
     LLM_REASONING_EFFORTS,
     LLM_TASK_SLOTS,
+    PI_API_STYLES,
     PI_THINKING_OPTIONS,
     WEB_RESEARCH_PROTOCOLS,
     Settings,
@@ -592,8 +593,8 @@ class DeskStore:
                 "template_id": template_id or "pi",
                 "provider": provider,
                 "model": pi_model,
-                "base_url": "",
-                "api_key": "",
+                "base_url": str(raw.get("base_url") or "").strip().rstrip("/"),
+                "api_key": str(raw.get("api_key") or "").strip(),
                 "requires_api_key": False,
                 "reasoning_effort": raw_think,
                 "t3_options": {},
@@ -660,6 +661,9 @@ class DeskStore:
         base["provider"] = self.settings.pi_provider or base["provider"]
         base["model"] = self.settings.pi_model or base["model"]
         base["thinking"] = self.settings.pi_thinking or base["thinking"]
+        base["api_key"] = (self.settings.pi_api_key or "").strip()
+        base["base_url"] = (self.settings.pi_base_url or "").strip().rstrip("/")
+        base["api_style"] = (self.settings.pi_api_style or base["api_style"]).strip()
         base["fallback_provider"] = self.settings.pi_fallback_provider or base["fallback_provider"]
         base["fallback_model"] = self.settings.pi_fallback_model or base["fallback_model"]
         base["heartbeat_timeout_sec"] = int(max(30, min(900, round(float(self.settings.pi_heartbeat_timeout_sec or 180)))))
@@ -670,6 +674,12 @@ class DeskStore:
             val = raw.get(key)
             if isinstance(val, str) and val.strip():
                 base[key] = val.strip()
+        if "api_key" in raw and isinstance(raw.get("api_key"), str):
+            base["api_key"] = raw["api_key"].strip()
+        if "base_url" in raw and isinstance(raw.get("base_url"), str):
+            base["base_url"] = raw["base_url"].strip().rstrip("/")
+        style = str(raw.get("api_style") or base["api_style"]).strip()
+        base["api_style"] = style if style in PI_API_STYLES else str(DEFAULT_PI_AGENT_CONFIG["api_style"])
         think = str(raw.get("thinking") if raw.get("thinking") is not None else base["thinking"]).strip().lower()
         base["thinking"] = think if think in PI_THINKING_OPTIONS else str(base["thinking"])
         if isinstance(raw.get("auto_fallback"), bool):
@@ -695,9 +705,19 @@ class DeskStore:
         return self._sanitize_pi_agent_config(saved if isinstance(saved, dict) else {})
 
     def save_pi_agent_config(self, patch: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(self.get_pi_agent_config())
+        current = self.get_pi_agent_config()
+        merged = dict(current)
         if isinstance(patch, dict):
-            merged.update(patch)
+            clean_patch = dict(patch)
+            clear_key = bool(clean_patch.pop("clear_api_key", False))
+            incoming_key = clean_patch.pop("api_key", None)
+            clean_patch.pop("has_api_key", None)
+            clean_patch.pop("api_key_masked", None)
+            merged.update(clean_patch)
+            if clear_key:
+                merged["api_key"] = ""
+            elif isinstance(incoming_key, str) and incoming_key.strip():
+                merged["api_key"] = incoming_key.strip()
         sanitized = self._sanitize_pi_agent_config(merged)
         self.set_setting("pi_agent_config", sanitized)
 
@@ -710,6 +730,8 @@ class DeskStore:
                     prof["provider"] = sanitized["provider"]
                     prof["model"] = sanitized["model"]
                     prof["reasoning_effort"] = sanitized["thinking"]
+                    prof["base_url"] = sanitized["base_url"]
+                    prof["api_key"] = sanitized["api_key"]
                     changed = True
                     break
             if changed:
@@ -780,21 +802,22 @@ class DeskStore:
             profiles = []
 
         if not profiles:
-            profiles = [
-                self._normalize_profile_record(
-                    {
-                        "id": "builtin-pi",
-                        "name": "专属 Pi Agent（本机隔离）",
-                        "protocol": "pi",
-                        "template_id": "pi",
-                        "provider": pi_cfg["provider"],
-                        "model": pi_cfg["model"],
-                        "reasoning_effort": pi_cfg["thinking"],
-                        "requires_api_key": False,
-                    },
-                    0,
-                ),
-                self._normalize_profile_record(
+            defaults_raw: list[dict[str, Any]] = [
+                {
+                    "id": "builtin-pi",
+                    "name": "专属 Pi Agent（隔离运行环境）",
+                    "protocol": "pi",
+                    "template_id": "pi",
+                    "provider": pi_cfg["provider"],
+                    "model": pi_cfg["model"],
+                    "base_url": pi_cfg.get("base_url", ""),
+                    "api_key": pi_cfg.get("api_key", ""),
+                    "reasoning_effort": pi_cfg["thinking"],
+                    "requires_api_key": False,
+                },
+            ]
+            if self.settings.gemini_dock_enabled:
+                defaults_raw.append(
                     {
                         "id": "builtin-gemini-dock",
                         "name": "GeminiDock（本机 Gemini.app）",
@@ -803,51 +826,48 @@ class DeskStore:
                         "model": "gemini-app-current",
                         "base_url": "",
                         "requires_api_key": False,
-                    },
-                    1,
-                ),
-                self._normalize_profile_record(
+                    }
+                )
+            if self.settings.magpie_enabled:
+                defaults_raw.append(
                     {
                         "id": "builtin-magpie",
                         "name": "Magpie 极速（本机免Key）",
                         "protocol": "openai_compatible",
                         "template_id": "magpie",
-                        "base_url": "http://127.0.0.1:3425/v1",
+                        "base_url": self.settings.magpie_base_url,
                         "model": "group/routine",
                         "api_key": "",
                         "requires_api_key": False,
                         "reasoning_effort": "none",
-                    },
-                    2,
-                ),
-                self._normalize_profile_record(
+                    }
+                )
+                defaults_raw.append(
                     {
                         "id": "builtin-magpie-flash",
                         "name": "Magpie 极速划线（hy4-flash·免Key）",
                         "protocol": "openai_compatible",
                         "template_id": "magpie",
-                        "base_url": "http://127.0.0.1:3425/v1",
+                        "base_url": self.settings.magpie_base_url,
                         "model": "tokenhub/hy4-flash",
                         "api_key": "",
                         "requires_api_key": False,
                         "reasoning_effort": "none",
-                    },
-                    3,
-                ),
-                self._normalize_profile_record(
-                    {
-                        "id": "builtin-gemini",
-                        "name": "Gemini API 直连",
-                        "protocol": "gemini",
-                        "template_id": "gemini",
-                        "base_url": legacy_gem_base,
-                        "model": legacy_gem_model,
-                        "api_key": legacy_gem_key,
-                        "requires_api_key": True,
-                    },
-                    4,
-                ),
-            ]
+                    }
+                )
+            defaults_raw.append(
+                {
+                    "id": "builtin-gemini",
+                    "name": "Gemini API 直连",
+                    "protocol": "gemini",
+                    "template_id": "gemini",
+                    "base_url": legacy_gem_base,
+                    "model": legacy_gem_model,
+                    "api_key": legacy_gem_key,
+                    "requires_api_key": True,
+                }
+            )
+            profiles = [self._normalize_profile_record(item, idx) for idx, item in enumerate(defaults_raw)]
             default_profile_id = "builtin-gemini" if legacy_ai_mode == "gemini_direct" else "builtin-pi"
         else:
             valid_ids = {p["id"] for p in profiles}
@@ -957,7 +977,7 @@ class DeskStore:
             clear_key = bool(raw.get("clear_api_key"))
             incoming_key = raw.get("api_key")
             protocol = str(raw.get("protocol") or "openai_compatible").strip()
-            if protocol in ("pi", "t3", "gemini_dock") or clear_key:
+            if protocol in ("t3", "gemini_dock") or clear_key:
                 merged_raw["api_key"] = ""
             elif isinstance(incoming_key, str) and incoming_key.strip():
                 merged_raw["api_key"] = incoming_key.strip()
@@ -1014,6 +1034,10 @@ class DeskStore:
             cur_pi["provider"] = pi_prof["provider"] or cur_pi["provider"]
             cur_pi["model"] = pi_prof["model"] or cur_pi["model"]
             cur_pi["thinking"] = pi_prof.get("reasoning_effort") or cur_pi["thinking"]
+            if pi_prof.get("base_url") is not None:
+                cur_pi["base_url"] = pi_prof.get("base_url", "")
+            if pi_prof.get("api_key") is not None:
+                cur_pi["api_key"] = pi_prof.get("api_key", "")
             self.set_setting("pi_agent_config", cur_pi)
         return self.get_runtime_ai_config()
 
@@ -1114,6 +1138,11 @@ class DeskStore:
             and qa_prof.get("requires_api_key", True)
             and not (qa_prof.get("api_key") or "").strip()
         )
+        raw_pi_cfg = self.get_pi_agent_config()
+        raw_pi_key = str(raw_pi_cfg.get("api_key") or "").strip()
+        public_pi_cfg = {k: v for k, v in raw_pi_cfg.items() if k != "api_key"}
+        public_pi_cfg["has_api_key"] = bool(raw_pi_key)
+        public_pi_cfg["api_key_masked"] = mask_secret(raw_pi_key)
         return {
             "ai_mode": ai["ai_mode"],
             "has_gemini_api_key": bool(ai["gemini_api_key"]),
@@ -1126,7 +1155,12 @@ class DeskStore:
             "pi_provider": ai["pi_provider"],
             "pi_model": ai["pi_model"],
             "pi_thinking": ai["pi_thinking"],
-            "pi_agent_config": self.get_pi_agent_config(),
+            "pi_agent_config": public_pi_cfg,
+            "capabilities": {
+                "gemini_dock_enabled": bool(self.settings.gemini_dock_enabled),
+                "magpie_enabled": bool(self.settings.magpie_enabled),
+                "mineru_enabled": bool(self.settings.mineru_service_url),
+            },
             "llm_profiles": public_profiles,
             "default_profile_id": ai["default_profile_id"],
             "task_routes": ai["task_routes"],

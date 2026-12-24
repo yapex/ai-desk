@@ -92,6 +92,10 @@ const DEFAULT_PI_AGENT_LOCAL: PiAgentConfig = {
   provider: 'google-ai-ultra',
   model: 'gemini-helium',
   thinking: 'xhigh',
+  base_url: '',
+  api_style: 'openai-completions',
+  has_api_key: false,
+  api_key_masked: '',
   fallback_provider: 'magpie',
   fallback_model: 'google/models/gemini-4-helium',
   auto_fallback: true,
@@ -106,7 +110,7 @@ const TASK_ROUTE_META: { slot: LLMTaskSlot; title: string; desc: string }[] = [
   {
     slot: 'overview',
     title: '快速预整合（⌘K 首答）',
-    desc: '推荐 Magpie Flash 免 Key 极速模型：回车 1–2s 盘点库内已有记录并显式诊断缺口',
+    desc: '推荐使用响应快的模型（留空则自动跟随默认后端）：回车 1–2s 盘点库内已有记录并显式诊断缺口',
   },
   {
     slot: 'qa',
@@ -184,6 +188,8 @@ export function SettingsModal({
   const [reauthBusy, setReauthBusy] = useState(false)
   const [curatorStatus, setCuratorStatus] = useState<CuratorStatusResponse | null>(null)
   const [curatorBusy, setCuratorBusy] = useState(false)
+  const [piApiKeyInput, setPiApiKeyInput] = useState('')
+  const [piClearApiKey, setPiClearApiKey] = useState(false)
   const [piAgentConfig, setPiAgentConfig] = useState<PiAgentConfig>(() => ({
     ...DEFAULT_PI_AGENT_LOCAL,
     ...(config.pi_agent_config || {}),
@@ -315,15 +321,29 @@ export function SettingsModal({
         defaultProfileId,
         taskRoutes,
       })
+      const piPayload: Partial<PiAgentConfig> = {
+        ...piAgentConfig,
+      }
+      if (piClearApiKey) {
+        piPayload.clear_api_key = true
+        delete piPayload.api_key
+      } else if (piApiKeyInput.trim()) {
+        piPayload.api_key = piApiKeyInput.trim()
+      } else {
+        delete piPayload.api_key
+      }
       const updated = await api.updateSettings({
         ...payload,
         filing_prefs: filingPrefs,
-        pi_agent_config: piAgentConfig,
+        pi_agent_config: piPayload,
       })
       onUpdated(updated)
       if (updated.pi_agent_config) {
         setPiAgentConfig(updated.pi_agent_config)
+        setPiApiKeyInput('')
+        setPiClearApiKey(false)
       }
+      void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
       setMessage({ text: '工作台与 Pi Agent 配置已保存并同步' })
     } catch (err) {
       setMessage({ text: err instanceof Error ? err.message : '保存失败', isError: true })
@@ -1281,8 +1301,10 @@ export function SettingsModal({
                 </div>
                 <div className="grid gap-3 sm:grid-cols-3">
                   <label className="space-y-1">
-                    <span className="font-medium opacity-75">主 Provider</span>
-                    <select
+                    <span className="font-medium opacity-75">主 Provider（可自由切换任意大模型）</span>
+                    <input
+                      type="text"
+                      list="pi-provider-datalist"
                       value={piAgentConfig.provider}
                       onChange={(e) => {
                         const nextProv = e.target.value
@@ -1296,18 +1318,17 @@ export function SettingsModal({
                               : piAgentConfig.model,
                         })
                       }}
+                      placeholder="google / anthropic / openai / deepseek / google-ai-ultra"
                       className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
                       style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-                    >
+                    />
+                    <datalist id="pi-provider-datalist">
                       {piCatalog.map((c) => (
                         <option key={c.provider} value={c.provider}>
-                          {c.provider}
+                          {c.label}
                         </option>
                       ))}
-                      {!piCatalog.some((c) => c.provider === piAgentConfig.provider) && (
-                        <option value={piAgentConfig.provider}>{piAgentConfig.provider}</option>
-                      )}
-                    </select>
+                    </datalist>
                   </label>
                   <label className="space-y-1">
                     <span className="font-medium opacity-75">主 Model ID</span>
@@ -1357,6 +1378,58 @@ export function SettingsModal({
                     </div>
                   )
                 })()}
+                {piAgentConfig.provider !== 'google-ai-ultra' && (
+                  <div className="grid gap-3 border-t pt-3 sm:grid-cols-2" style={{ borderColor: 'var(--wd-border)' }}>
+                    <label className="space-y-1">
+                      <span className="font-medium opacity-75">
+                        API Key（可选；留空自动读取环境变量或同名模型档案）
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="password"
+                          value={piApiKeyInput}
+                          onChange={(e) => {
+                            setPiApiKeyInput(e.target.value)
+                            if (e.target.value) setPiClearApiKey(false)
+                          }}
+                          placeholder={
+                            piAgentConfig.has_api_key && !piClearApiKey
+                              ? `已保存 (${piAgentConfig.api_key_masked || '••••'})，留空保持不变`
+                              : '留空则自动复用环境变量或模型档案中的 Key'
+                          }
+                          className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                          style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                        />
+                        {piAgentConfig.has_api_key && !piClearApiKey && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPiApiKeyInput('')
+                              setPiClearApiKey(true)
+                            }}
+                            className="shrink-0 rounded-lg border px-2 py-1.5 text-[11px] hover:bg-black/5"
+                            style={{ borderColor: 'var(--wd-border)' }}
+                          >
+                            清除
+                          </button>
+                        )}
+                      </div>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-medium opacity-75">
+                        自定义 Base URL（可选，接入自建网关/Ollama 时填写）
+                      </span>
+                      <input
+                        type="text"
+                        value={piAgentConfig.base_url || ''}
+                        onChange={(e) => patchPiConfig({ base_url: e.target.value })}
+                        placeholder="留空走 Provider 官方端点；例如 http://host.docker.internal:11434/v1"
+                        className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      />
+                    </label>
+                  </div>
+                )}
               </section>
 
               {/* 2. Fallback & Guardrails */}
@@ -1478,23 +1551,29 @@ export function SettingsModal({
                 </div>
               </section>
 
-              {/* 4. Google OAuth 7-Day Guard */}
+              {/* 4. Provider Auth / Readiness Status */}
               <section
                 className="rounded-xl border p-4 space-y-2.5"
                 style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="text-sm font-bold">Google AI Ultra · 7 天授权守卫</div>
+                    <div className="text-sm font-bold">
+                      {piAgentConfig.provider === 'google-ai-ultra'
+                        ? 'Google AI Ultra · 7 天授权守卫'
+                        : `Pi Provider 凭据状态（${piAgentConfig.provider}）`}
+                    </div>
                     <div className="opacity-65 mt-0.5">
-                      使用 google-ai-ultra 时提前检测过期状态，避免任务卡顿。
+                      {piAgentConfig.provider === 'google-ai-ultra'
+                        ? '仅使用 google-ai-ultra OAuth 时启用 7 天到期检测，避免任务卡顿。'
+                        : '当前未使用 Google OAuth，无需 7 天续签；通过 API Key / 环境变量 / 自定义网关驱动。'}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => {
-                        void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
+                        void api.getAgentAuthStatus(piAgentConfig.provider).then(setAuthStatus).catch(() => {})
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 hover:bg-black/5"
                       style={{ borderColor: 'var(--wd-border)' }}
@@ -1502,37 +1581,43 @@ export function SettingsModal({
                       <RefreshCw className="h-3.5 w-3.5" />
                       刷新状态
                     </button>
-                    <button
-                      type="button"
-                      disabled={reauthBusy}
-                      onClick={async () => {
-                        setReauthBusy(true)
-                        try {
-                          const job = await api.startAgentReauth(false)
-                          setMessage({ text: job.message || '已启动 Google OAuth 重新授权，请在弹出的浏览器完成登录' })
-                        } catch (err) {
-                          setMessage({ text: err instanceof Error ? err.message : '启动授权失败', isError: true })
-                        } finally {
-                          setReauthBusy(false)
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold hover:bg-black/5 disabled:opacity-50"
-                      style={{ borderColor: 'var(--wd-accent)', color: 'var(--wd-accent)' }}
-                    >
-                      {reauthBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
-                      一键重新授权
-                    </button>
+                    {piAgentConfig.provider === 'google-ai-ultra' && (
+                      <button
+                        type="button"
+                        disabled={reauthBusy}
+                        onClick={async () => {
+                          setReauthBusy(true)
+                          try {
+                            const job = await api.startAgentReauth(false)
+                            setMessage({ text: job.message || '已启动 Google OAuth 重新授权，请在弹出的浏览器完成登录' })
+                          } catch (err) {
+                            setMessage({ text: err instanceof Error ? err.message : '启动授权失败', isError: true })
+                          } finally {
+                            setReauthBusy(false)
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold hover:bg-black/5 disabled:opacity-50"
+                        style={{ borderColor: 'var(--wd-accent)', color: 'var(--wd-accent)' }}
+                      >
+                        {reauthBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
+                        一键重新授权
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="rounded-lg border px-3 py-2" style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}>
                   <div>
                     状态：<strong>{authStatus?.status || '检查中…'}</strong>
-                    {authStatus?.remaining_hours != null ? `（预计剩余 ${authStatus.remaining_hours.toFixed(1)} 小时）` : ''}
+                    {piAgentConfig.provider === 'google-ai-ultra' && authStatus?.remaining_hours != null
+                      ? `（预计剩余 ${authStatus.remaining_hours.toFixed(1)} 小时）`
+                      : ''}
                   </div>
                   <div className="opacity-70 mt-1">{authStatus?.message || ''}</div>
-                  <div className="opacity-60 mt-1">
-                    当前备用路由：<code>{piAgentConfig.fallback_provider}/{piAgentConfig.fallback_model}</code>
-                  </div>
+                  {piAgentConfig.provider === 'google-ai-ultra' && (
+                    <div className="opacity-60 mt-1">
+                      当前备用路由：<code>{piAgentConfig.fallback_provider}/{piAgentConfig.fallback_model}</code>
+                    </div>
+                  )}
                 </div>
               </section>
 
