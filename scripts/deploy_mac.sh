@@ -170,43 +170,23 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 echo "=== AI Desk Mac One-Click Deployment ==="
 echo "Output dir: $OUTPUT_DIR"
 
-# 2. Auto-detect host paths
-DEF_STATE_DIR="${AI_DESK_HOST_STATE_DIR:-$HOME/.local/state/ai-desk}"
-DEF_IR_DIR="${AI_DESK_HOST_IR_DIR:-$HOME/workspace/ir-materials}"
-DEF_INVEST_DB_DIR="${AI_DESK_HOST_INVEST_DB_DIR:-$HOME/workspace/invest-db}"
-DEF_PI_AUTH_DIR="${AI_DESK_HOST_PI_AUTH_DIR:-$HOME/.pi/agent}"
-DEF_WIKIS_DIR="${AI_DESK_HOST_WIKIS_DIR:-$OUTPUT_DIR/.docker-data/wikis}"
+# 2. Unified data root (default ~/invest_data; single mount into container /data)
+DEF_DATA_ROOT="${AI_DESK_DATA_ROOT:-$HOME/invest_data}"
 DEF_YAPEX_OB="$HOME/workspace/yapex_ob"
 DEF_BUFFETT_WIKI="$HOME/workspace/warren_buffett_wiki"
-DEF_VIC_DIG="/Users/Shared/workspace/vic-dig"
-DEF_TRACKING="$HOME/.gemini/config/skills/portfolio-tracker/config/tracking.json"
-DEF_GD_ARCHIVE="$HOME/workspace/gemini-dock/sandbox/archive"
 DEF_INVEST_SKILLS="$HOME/workspace/invest-skills/skills"
 DEF_OB_WIKI="$HOME/workspace/yapex-skills/ob-wiki"
 
-HOST_STATE_DIR="$(prompt_input 'State/SQLite directory' "$DEF_STATE_DIR")"
-HOST_IR_DIR="$(prompt_input 'ir-materials directory' "$DEF_IR_DIR")"
-HOST_INVEST_DB_DIR="$(prompt_input 'invest-db directory' "$DEF_INVEST_DB_DIR")"
-HOST_PI_AUTH_DIR="$(prompt_input 'Pi auth dir (~/.pi/agent or empty isolated dir)' "$DEF_PI_AUTH_DIR")"
+DATA_ROOT="$(prompt_input 'Unified data root directory (mounted to /data)' "$DEF_DATA_ROOT")"
+HOST_IR_DIR="${AI_DESK_HOST_IR_DIR:-$DATA_ROOT/ir-materials}"
+HOST_INVEST_DB_DIR="${AI_DESK_HOST_INVEST_DB_DIR:-$DATA_ROOT/invest-db}"
+HOST_STATE_DIR="${AI_DESK_HOST_STATE_DIR:-$DATA_ROOT/state}"
+HOST_PI_AUTH_DIR="${AI_DESK_HOST_PI_AUTH_DIR:-$DATA_ROOT/auth}"
+DEF_WIKIS_DIR="${AI_DESK_HOST_WIKIS_DIR:-$DATA_ROOT/wikis}"
 
-WIKI_MOUNTS=""
+WIKI_MOUNTS="${AI_DESK_HOST_WIKIS_LIST:-}"
 HOST_PATH_MAP=""
 PROD_VAULT_CONTAINER="/data/wikis/yapex_ob"
-
-if [[ -n "${AI_DESK_HOST_WIKIS_LIST:-}" ]]; then
-  WIKI_MOUNTS="$AI_DESK_HOST_WIKIS_LIST"
-else
-  if [[ -d "$DEF_YAPEX_OB" ]]; then
-    if [[ "$(prompt_yn "Mount yapex_ob ($DEF_YAPEX_OB)?" '1')" == "1" ]]; then
-      WIKI_MOUNTS="${WIKI_MOUNTS:+$WIKI_MOUNTS;}${DEF_YAPEX_OB}"
-    fi
-  fi
-  if [[ -d "$DEF_BUFFETT_WIKI" ]]; then
-    if [[ "$(prompt_yn "Mount warren_buffett_wiki ($DEF_BUFFETT_WIKI)?" '1')" == "1" ]]; then
-      WIKI_MOUNTS="${WIKI_MOUNTS:+$WIKI_MOUNTS;}${DEF_BUFFETT_WIKI}"
-    fi
-  fi
-fi
 
 # 3. Choose primary LLM for isolated Pi Agent
 PI_PROVIDER="${AI_DESK_PI_PROVIDER:-google}"
@@ -343,17 +323,6 @@ if [[ -n "$WIKI_MOUNTS" ]]; then
     add_path_map "$wp" "/data/wikis/${wname}"
   done
 fi
-
-if [[ -d "$DEF_VIC_DIG" ]]; then
-  append_vol "${DEF_VIC_DIG}:/data/vic-dig:ro"
-fi
-if [[ -f "$DEF_TRACKING" ]]; then
-  append_vol "${DEF_TRACKING}:/data/config/tracking.json:ro"
-fi
-if [[ -d "$DEF_GD_ARCHIVE" ]]; then
-  append_vol "${DEF_GD_ARCHIVE}:/data/geminidock-archive:ro"
-  add_path_map "$DEF_GD_ARCHIVE" "/data/geminidock-archive"
-fi
 if [[ "$LIVE_MOUNT_SKILLS" == "1" ]]; then
   if [[ -d "$DEF_INVEST_SKILLS" ]]; then
     append_vol "${DEF_INVEST_SKILLS}:/opt/ai-desk/invest-skills:ro"
@@ -412,6 +381,7 @@ AI_DESK_PROD_VAULT_PATH=${PROD_VAULT_CONTAINER}
 AI_DESK_CURATE_CRON_ENABLED=${CURATE_ENABLED}
 AI_DESK_CURATE_TIME=${CURATE_TIME}
 
+AI_DESK_DATA_ROOT=${DATA_ROOT}
 AI_DESK_HOST_STATE_DIR=${HOST_STATE_DIR}
 AI_DESK_HOST_WIKIS_DIR=${DEF_WIKIS_DIR}
 AI_DESK_HOST_IR_DIR=${HOST_IR_DIR}

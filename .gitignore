@@ -16,3 +16,4 @@ frontend/.vite/
 .env
 docker-compose.override.yml
 .docker-data/
+invest_data/

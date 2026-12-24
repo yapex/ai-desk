@@ -13,5 +13,6 @@ frontend/.vite
 !.env.example
 docker-compose.override.yml
 .docker-data
+invest_data
 *.sqlite*
 .DS_Store

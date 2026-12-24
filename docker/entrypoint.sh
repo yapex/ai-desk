@@ -103,13 +103,19 @@ if [[ "${1:-}" == "--print-rewritten-env" ]]; then
   exit 0
 fi
 
-# Bootstrap persistent directories
+# Bootstrap persistent directories under unified /data tree
 DATA_DIR="${AI_DESK_DATA_DIR:-/data/state}"
 WIKIS_ROOT="${AI_DESK_WIKIS_ROOT:-/data/wikis}"
 IR_DIR="${AI_DESK_IR_MATERIALS_DIR:-/data/ir-materials}"
 INVEST_DB_DIR="${AI_DESK_INVEST_DB_DIR:-/data/invest-db}"
-PI_AUTH_FILE="${AI_DESK_PI_AUTH_FILE:-/data/pi-auth/auth.json}"
-mkdir -p "$DATA_DIR" "$WIKIS_ROOT" "$IR_DIR" "$INVEST_DB_DIR" "$(dirname "$PI_AUTH_FILE")"
+CACHE_DIR="${DATA_PIPELINE_CACHE_DIR:-$DATA_DIR/cache/invest_data}"
+PI_AUTH_FILE="${AI_DESK_PI_AUTH_FILE:-/data/auth/auth.json}"
+if [[ ! -f "$PI_AUTH_FILE" && -f "/data/pi-auth/auth.json" ]]; then
+  echo "[ai-desk-entrypoint] Detected legacy /data/pi-auth/auth.json; using it for backward compatibility."
+  export AI_DESK_PI_AUTH_FILE="/data/pi-auth/auth.json"
+  PI_AUTH_FILE="/data/pi-auth/auth.json"
+fi
+mkdir -p "$DATA_DIR" "$CACHE_DIR" "$WIKIS_ROOT" "$IR_DIR" "$INVEST_DB_DIR" /data/addons "$(dirname "$PI_AUTH_FILE")"
 
 # Ensure git operations inside bind-mounted Wiki repos succeed in container
 if command -v git >/dev/null 2>&1; then

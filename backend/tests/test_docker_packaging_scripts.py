@@ -16,6 +16,7 @@ DOCKERFILE = REPO_ROOT / "Dockerfile"
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "deploy_mac.sh"
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_docker_image.sh"
+MIGRATE_SCRIPT = REPO_ROOT / "scripts" / "migrate_to_invest_data.sh"
 
 
 def test_entrypoint_rewrites_loopback_proxies_and_merges_no_proxy() -> None:
@@ -140,9 +141,10 @@ def test_docker_compose_manifest_and_script_syntax() -> None:
     assert "host.docker.internal:host-gateway" in svc["extra_hosts"]
     assert any("/api/health" in str(x) for x in svc["healthcheck"]["test"])
     targets = {v.rsplit(":", 1)[1] for v in svc["volumes"]}
-    assert {"/data/state", "/data/wikis", "/data/ir-materials", "/data/invest-db", "/data/pi-auth"}.issubset(targets)
+    assert "/data" in targets
+    assert any("invest_data" in str(v) for v in svc["volumes"])
 
-    for script in (ENTRYPOINT, UV_SHIM, BUILD_SCRIPT, DEPLOY_SCRIPT):
+    for script in (ENTRYPOINT, UV_SHIM, BUILD_SCRIPT, DEPLOY_SCRIPT, MIGRATE_SCRIPT):
         assert script.is_file()
         assert os.access(script, os.X_OK)
         subprocess.run(["bash", "-n", str(script)], check=True)
@@ -216,6 +218,11 @@ def test_dockerfile_defaults_to_self_contained_domestic_mirrors() -> None:
     assert "ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn" in df
     assert "ARG NPM_REGISTRY=https://registry.npmmirror.com" in df
     assert "ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple" in df
+    assert "ARG INVEST_SKILLS_REPO=https://github.com/yapex/invest-skills" in df
+    assert "DATA_PIPELINE_CACHE_DIR=/data/state/cache/invest_data" in df
+    assert "AI_DESK_AUTO_INIT_PLAYGROUND=1" in df
+    assert "AI_DESK_LEGACY_OB_WIKI=0" in df
+    assert "COPY skills/llm-wiki /opt/ai-desk/invest-skills/llm-wiki" in df
     assert "FROM ${BASE_IMAGE_REGISTRY}node:22-bookworm-slim AS frontend-builder" in df
     assert "FROM ${BASE_IMAGE_REGISTRY}python:3.12-slim-bookworm AS runtime" in df
 
@@ -223,3 +230,16 @@ def test_dockerfile_defaults_to_self_contained_domestic_mirrors() -> None:
     assert "pip.conf" not in build_sh
     assert "--official-mirrors" in build_sh
     assert "--base-registry" in build_sh
+    assert "--from-local" in build_sh
+
+
+def test_migrate_to_invest_data_dry_run_is_non_destructive(tmp_path: Path) -> None:
+    target = tmp_path / "invest_data"
+    res = subprocess.run(
+        ["bash", str(MIGRATE_SCRIPT), "--target", str(target)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "DRY-RUN" in res.stdout
+    assert not target.exists()
