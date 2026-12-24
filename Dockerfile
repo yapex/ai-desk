@@ -97,7 +97,7 @@ COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
 
 COPY --from=vendor /invest-skills /opt/ai-desk/invest-skills
 COPY --from=vendor /ob-wiki /opt/ai-desk/ob-wiki
-COPY skills/llm-wiki /opt/ai-desk/invest-skills/llm-wiki
+COPY skills/llm-wiki /opt/ai-desk/builtin-skills/llm-wiki
 RUN if [ -f /opt/ai-desk/invest-skills/data-pipeline/pyproject.toml ]; then \
         PIP_INDEX_URL="${PIP_INDEX_URL}" python3 -c 'import subprocess, sys, tomllib; deps = tomllib.load(open("/opt/ai-desk/invest-skills/data-pipeline/pyproject.toml", "rb"))["project"]["dependencies"]; subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *deps])'; \
     fi
@@ -133,6 +133,7 @@ ENV TZ=Asia/Shanghai \
     AI_DESK_GEMINI_DOCK_ARCHIVE_DIR=/data/addons/geminidock-archive \
     AI_DESK_PORTFOLIO_TRACKING_PATH=/data/addons/tracking.json \
     AI_DESK_INVEST_SKILLS_DIR=/opt/ai-desk/invest-skills \
+    AI_DESK_BUILTIN_SKILLS_DIR=/opt/ai-desk/builtin-skills \
     AI_DESK_DATA_PIPELINE_DIR=/opt/ai-desk/invest-skills/data-pipeline \
     AI_DESK_OB_WIKI_SCRIPTS_DIR=/opt/ai-desk/ob-wiki/scripts \
     AI_DESK_PI_BIN=/usr/local/bin/pi \

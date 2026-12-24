@@ -1,6 +1,8 @@
 # AI Desk
 
 > 自包含、开源、可扩展的个人投研与 LLM Wiki 桌面：**1 个容器 + 1 个大模型**即可零挂载开跑作为 Playground；挂载单一数据根目录 `~/invest_data` 并按需热开启外部放大器（MinerU / GeminiDock / Magpie）后，平滑扩展为完整多知识库投研工作台。
+>
+> **Agent 安装与使用指南**：面向 Coding / Research Agent 的确定性部署、验收与 API 速查见 [AGENTS.md](AGENTS.md)（含宿主机 `invest-skills` 仓库 Live-Mount 双向编辑方案）。
 
 ## 核心设计
 

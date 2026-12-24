@@ -253,3 +253,36 @@ def test_native_wiki_inbox_single_doc_and_mp_ingest(
     assert mp_exec["run"]["status"] == "committed"
     assert mp_exec["run"]["lint_report"]["regressed"] is False
     assert (vault / expected_mp_rel).is_file()
+
+
+def test_builtin_llm_wiki_skill_survives_external_invest_skills_mount(tmp_path: Path) -> None:
+    from ai_desk.config import list_available_invest_skills
+    from ai_desk.pi_invest_agent import build_pi_command
+
+    ext_skills = tmp_path / "ext_invest_skills"
+    (ext_skills / "data-pipeline").mkdir(parents=True)
+    (ext_skills / "data-pipeline" / "SKILL.md").write_text("---\nname: data-pipeline\n---\n", encoding="utf-8")
+
+    builtin_skills = tmp_path / "builtin_skills"
+    (builtin_skills / "llm-wiki").mkdir(parents=True)
+    (builtin_skills / "llm-wiki" / "SKILL.md").write_text("---\nname: llm-wiki\n---\n", encoding="utf-8")
+
+    listed = list_available_invest_skills(ext_skills, extra_dirs=[builtin_skills])
+    assert any(item["id"] == "llm-wiki" for item in listed)
+
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        invest_skills_dir=ext_skills,
+        builtin_skills_dir=builtin_skills,
+        pi_bin="/usr/local/bin/pi",
+    )
+    cmd = build_pi_command(
+        cfg,
+        session_id="sess-test",
+        provider="deepseek",
+        model="deepseek-chat",
+        skills=("data-pipeline", "llm-wiki"),
+        prompt="hello",
+    )
+    assert str(ext_skills / "data-pipeline") in cmd
+    assert str(builtin_skills / "llm-wiki") in cmd

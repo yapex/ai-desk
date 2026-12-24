@@ -222,7 +222,8 @@ def test_dockerfile_defaults_to_self_contained_domestic_mirrors() -> None:
     assert "DATA_PIPELINE_CACHE_DIR=/data/state/cache/invest_data" in df
     assert "AI_DESK_AUTO_INIT_PLAYGROUND=1" in df
     assert "AI_DESK_LEGACY_OB_WIKI=0" in df
-    assert "COPY skills/llm-wiki /opt/ai-desk/invest-skills/llm-wiki" in df
+    assert "COPY skills/llm-wiki /opt/ai-desk/builtin-skills/llm-wiki" in df
+    assert "AI_DESK_BUILTIN_SKILLS_DIR=/opt/ai-desk/builtin-skills" in df
     assert "FROM ${BASE_IMAGE_REGISTRY}node:22-bookworm-slim AS frontend-builder" in df
     assert "FROM ${BASE_IMAGE_REGISTRY}python:3.12-slim-bookworm AS runtime" in df
 
