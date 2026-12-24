@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <radialGradient id="wd-bg" cx="46%" cy="38%" r="68%">
+      <stop offset="0%" stop-color="#224C7A"/>
+      <stop offset="60%" stop-color="#143254"/>
+      <stop offset="100%" stop-color="#0B1E36"/>
+    </radialGradient>
+    <linearGradient id="wd-sheet-back" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E7DEC9"/>
+      <stop offset="100%" stop-color="#D5C8AF"/>
+    </linearGradient>
+    <linearGradient id="wd-sheet-front" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFDFA"/>
+      <stop offset="100%" stop-color="#F2EAE0"/>
+    </linearGradient>
+    <linearGradient id="wd-spark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle background -->
+  <rect width="128" height="128" rx="28" fill="url(#wd-bg)"/>
+
+  <!-- Subtle inner border highlight -->
+  <rect x="1" y="1" width="126" height="126" rx="27" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1.5"/>
+
+  <!-- Back dossier folder tab card -->
+  <g transform="rotate(-6 58 66)">
+    <path d="M24 34 C24 30.6 26.7 28 30 28 H47 L52 33 H83 C86.3 33 89 35.7 89 39 V95 C89 98.3 86.3 101 83 101 H30 C26.7 101 24 98.3 24 95 Z" fill="url(#wd-sheet-back)"/>
+  </g>
+
+  <!-- Front Wiki sheet -->
+  <rect x="33" y="34" width="66" height="72" rx="9" fill="#081526" opacity="0.26" transform="translate(2 3)"/>
+  <rect x="33" y="34" width="66" height="72" rx="9" fill="url(#wd-sheet-front)" stroke="#DDD1BE" stroke-width="1"/>
+
+  <!-- Teal editorial header accent (sibling cue to ai_reader) -->
+  <rect x="42" y="44" width="18" height="4.5" rx="2.25" fill="#0F766E"/>
+  <rect x="64" y="44" width="24" height="4.5" rx="2.25" fill="#CBD5E1"/>
+
+  <!-- Clean ink lines + amber highlight bar -->
+  <rect x="42" y="55" width="45" height="3.2" rx="1.6" fill="#94A3B8" opacity="0.68"/>
+  <rect x="41" y="62.5" width="38" height="6.5" rx="3" fill="#F59E0B" opacity="0.36"/>
+  <rect x="42" y="64.2" width="34" height="3.1" rx="1.55" fill="#B45309" opacity="0.72"/>
+
+  <!-- Bi-directional Wiki knowledge graph nodes -->
+  <path d="M47 89 Q58 79 67 83" stroke="#184A80" stroke-width="2.2" stroke-linecap="round" opacity="0.65"/>
+  <path d="M67 83 Q76 89 83 80" stroke="#0F766E" stroke-width="2.2" stroke-linecap="round" opacity="0.75"/>
+  <path d="M47 89 Q65 96 83 80" stroke="#94A3B8" stroke-width="1.6" stroke-dasharray="2.5 2.5" stroke-linecap="round" opacity="0.7"/>
+  <circle cx="47" cy="89" r="4.2" fill="#184A80"/>
+  <circle cx="67" cy="83" r="4.2" fill="#0F766E"/>
+  <circle cx="83" cy="80" r="4.5" fill="#D97706"/>
+  <circle cx="47" cy="89" r="1.6" fill="#FAF7F2"/>
+  <circle cx="67" cy="83" r="1.6" fill="#FAF7F2"/>
+  <circle cx="83" cy="80" r="1.7" fill="#FEF3C7"/>
+
+  <!-- Glowing 4-point AI spark crowning top-right -->
+  <path d="M97 14 L100.6 24.4 L111 28 L100.6 31.6 L97 42 L93.4 31.6 L83 28 L93.4 24.4 Z" fill="url(#wd-spark)"/>
+  <circle cx="110" cy="17" r="2.3" fill="#FEF3C7"/>
+</svg>

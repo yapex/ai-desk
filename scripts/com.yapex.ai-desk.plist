@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.yapex.ai-desk</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/Applications/AIDeskServer.app/Contents/MacOS/AIDeskServer</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>8785</string>
+    <string>--extra-listen</string>
+    <string>0.0.0.0:8786</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__HOME__/workspace/ai-desk</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>AI_DESK_BIN</key>
+    <string>__HOME__/workspace/ai-desk/.venv/bin/ai-desk</string>
+    <key>AI_DESK_T3_PROJECT</key>
+    <string>__HOME__/.local/state/ai-desk/t3-desk-room</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/ai-desk.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/ai-desk.stderr.log</string>
+</dict>
+</plist>

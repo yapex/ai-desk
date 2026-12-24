@@ -1,0 +1,40 @@
+[project]
+name = "ai-desk"
+version = "0.2.0"
+description = "AI Desk（AI 案头）：多 LLM Wiki 精读、投研流水线（GeminiDock + 隔离 Pi Agent）、沉浸式问答与夜间自动沉淀工作台"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.12.0",
+    "fastapi>=0.168.0",
+    "httpx>=0.29.0",
+    "lxml>=5.3.0",
+    "markdown>=3.11.4",
+    "pymupdf>=2.2",
+    "python-multipart>=0.0.34",
+    "pyyaml>=6.0.2",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+ai-desk = "ai_desk.server:main"
+wiki-desk = "ai_desk.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/ai_desk"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]

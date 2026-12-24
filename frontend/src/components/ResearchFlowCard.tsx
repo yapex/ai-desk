@@ -1,0 +1,429 @@
+import { useEffect, useState } from 'react'
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  Play,
+  Square,
+  XCircle,
+  BookOpen,
+} from 'lucide-react'
+import { api } from '../api/client'
+import type { ExistingAnalysisHint, ResearchDraftPlan, ResearchRunRecord } from '../types'
+import {
+  formatResearchEngineBadge,
+  formatResearchEngineHint,
+  inferResearchEngine,
+  resolveAvailableEngines,
+  type ResearchEngineOption,
+} from '../utils/researchEngine'
+
+interface ResearchFlowCardProps {
+  query: string
+  reason: string
+  plan: ResearchDraftPlan
+  activeRun: ResearchRunRecord | null
+  starting: boolean
+  error: string | null
+  onCancelCard: () => void
+  onConfirmStart: (steps: string[], engine: 'hybrid' | 'geminidock' | 'pi') => void
+  onOpenExistingReport?: (hint: ExistingAnalysisHint) => void
+  onRunUpdated: (run: ResearchRunRecord) => void
+  onOpenReports: (run: ResearchRunRecord) => void
+}
+
+function formatDurationSec(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec))
+  if (s < 60) return `${s} 秒`
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  return `${m} 分 ${rem} 秒`
+}
+
+export function ResearchFlowCard({
+  query,
+  reason,
+  plan,
+  activeRun,
+  starting,
+  error,
+  onCancelCard,
+  onConfirmStart,
+  onOpenExistingReport,
+  onRunUpdated,
+  onOpenReports,
+}: ResearchFlowCardProps) {
+  const [selected, setSelected] = useState<string[]>(plan.selected_steps)
+  const [engineOverride, setEngineOverride] = useState<ResearchEngineOption | null>(null)
+  const [cancelling, setCancelling] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    setSelected(plan.selected_steps)
+    setEngineOverride(null)
+  }, [plan.symbol, plan.period, plan.intent_kind, plan.selected_steps.join(',')])
+
+  // Poll active run & tick heartbeat clock while running
+  useEffect(() => {
+    if (!activeRun || activeRun.status !== 'running') return
+    const timer = window.setInterval(() => {
+      void api
+        .getResearchRun(activeRun.id)
+        .then((res) => onRunUpdated(res.run))
+        .catch(() => {})
+    }, 2500)
+    const tick = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => {
+      window.clearInterval(timer)
+      window.clearInterval(tick)
+    }
+  }, [activeRun?.id, activeRun?.status, onRunUpdated])
+
+  const existingHint = plan.existing_analysis || null
+  const elapsedSec =
+    activeRun && activeRun.created_at
+      ? Math.max(0, (nowMs - Date.parse(activeRun.created_at)) / 1000)
+      : 0
+  const heartbeatAgeSec =
+    activeRun && activeRun.updated_at
+      ? Math.max(0, (nowMs - Date.parse(activeRun.updated_at)) / 1000)
+      : 0
+
+  const availableEngines = resolveAvailableEngines(plan)
+  const inferredEngine = inferResearchEngine(selected, plan)
+  const effEngine: ResearchEngineOption =
+    engineOverride && availableEngines.includes(engineOverride) ? engineOverride : inferredEngine
+  const piModelLabel = plan.pi_model_label || ''
+  const toggleStep = (key: string) => {
+    setSelected((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    )
+  }
+
+  const handleStop = async () => {
+    if (!activeRun) return
+    setCancelling(true)
+    try {
+      const res = await api.cancelResearchRun(activeRun.id)
+      onRunUpdated(res.run)
+    } catch {
+      // ignore
+    } finally {
+      setCancelling(false)
+    }
+  }
+
+  return (
+    <div
+      className="flex h-full min-h-0 flex-col overflow-y-auto px-4 py-6"
+      style={{ backgroundColor: 'var(--wd-bg)', color: 'var(--wd-ink)' }}
+    >
+      <div className="mx-auto w-full max-w-2xl space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={onCancelCard}
+            className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold hover:bg-black/5"
+            style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            返回案头
+          </button>
+        </div>
+
+        {/* User Utterance Bubble */}
+        <div className="flex justify-end">
+          <div
+            className="max-w-[90%] rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm font-medium text-white shadow-sm"
+            style={{ backgroundColor: 'var(--wd-accent)' }}
+          >
+            {query}
+          </div>
+        </div>
+
+        {/* Configurable Flow Card or Live Progress */}
+        <div
+          className="rounded-2xl border p-5 shadow-sm space-y-4"
+          style={{
+            backgroundColor: 'var(--wd-surface)',
+            borderColor: 'var(--wd-border)',
+          }}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold sm:text-base">
+                {activeRun ? '投研流水线执行中' : '确认投研流程'} · {plan.company_name}
+                {plan.symbol ? `（${plan.symbol}${plan.period ? ` · ${plan.period}` : ''}）` : ''}
+              </h2>
+              <p className="mt-1 text-xs opacity-65">{reason}</p>
+            </div>
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold whitespace-nowrap ${
+                (activeRun ? activeRun.engine : effEngine) === 'pi'
+                  ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'
+                  : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+              }`}
+            >
+              {activeRun
+                ? `引擎：${formatResearchEngineBadge(activeRun.engine, piModelLabel)}`
+                : `执行引擎：${formatResearchEngineBadge(effEngine, piModelLabel)}`}
+            </span>
+          </div>
+
+          {!activeRun && availableEngines.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="opacity-60">切换执行引擎：</span>
+              {availableEngines.map((eng) => {
+                const isActive = effEngine === eng
+                const label =
+                  eng === 'hybrid'
+                    ? '混合（Pi 备料 + GeminiDock）'
+                    : eng === 'geminidock'
+                      ? '仅 GeminiDock'
+                      : `纯 Pi Agent${piModelLabel ? ` (${piModelLabel})` : ''}`
+                return (
+                  <button
+                    key={eng}
+                    type="button"
+                    onClick={() => setEngineOverride(eng)}
+                    className="rounded-lg border px-2 py-0.5 font-medium transition-colors"
+                    style={
+                      isActive
+                        ? {
+                            backgroundColor: 'var(--wd-accent-soft)',
+                            borderColor: 'var(--wd-accent)',
+                            color: 'var(--wd-accent)',
+                          }
+                        : {
+                            backgroundColor: 'var(--wd-surface-soft)',
+                            borderColor: 'var(--wd-border)',
+                            opacity: 0.7,
+                          }
+                    }
+                  >
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {!activeRun ? (
+            <>
+              {existingHint && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                    existingHint.recommend_skip
+                      ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-100'
+                      : 'border-sky-300 bg-sky-50 text-sky-900 dark:border-sky-700/60 dark:bg-sky-950/40 dark:text-sky-100'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-semibold">
+                        {existingHint.recommend_skip ? '近期已有相同分析（可跳过重跑）' : 'Skill 版本已更新（建议重跑）'}
+                      </div>
+                      <div className="mt-0.5 text-[11px] opacity-85">{existingHint.message}</div>
+                    </div>
+                  </div>
+                  {onOpenExistingReport && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenExistingReport(existingHint)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-stone-900 shadow-xs ring-1 ring-black/10 hover:bg-white"
+                    >
+                      <BookOpen className="h-3 w-3" />
+                      直接查看已有报告
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {plan.available_steps.map((opt) => {
+                  const isOn = selected.includes(opt.key)
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => toggleStep(opt.key)}
+                      className={`flex items-start justify-between gap-3 rounded-xl border p-3 text-left transition-colors ${
+                        isOn ? 'border-[var(--wd-accent)]' : 'opacity-75 hover:opacity-100'
+                      }`}
+                      style={{
+                        backgroundColor: isOn ? 'var(--wd-accent-soft)' : 'var(--wd-surface-soft)',
+                        borderColor: isOn ? 'var(--wd-accent)' : 'var(--wd-border)',
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold">{opt.label}</div>
+                        <div className="mt-0.5 text-[11px] opacity-65 leading-snug">{opt.desc}</div>
+                      </div>
+                      <span
+                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] ${
+                          isOn ? 'border-transparent text-white' : 'border-stone-400/60'
+                        }`}
+                        style={isOn ? { backgroundColor: 'var(--wd-accent)' } : undefined}
+                      >
+                        {isOn && <Check className="h-3 w-3" />}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+
+              {error && (
+                <div className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                  {error}
+                </div>
+              )}
+
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 border-t pt-3"
+                style={{ borderColor: 'var(--wd-border)' }}
+              >
+                <span className="text-[11px] opacity-60">
+                  {formatResearchEngineHint(effEngine, piModelLabel)}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onCancelCard}
+                    className="rounded-xl border px-3 py-2 text-xs font-medium hover:bg-black/5"
+                    style={{ borderColor: 'var(--wd-border)' }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={starting || selected.length === 0}
+                    onClick={() => onConfirmStart(selected, effEngine)}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                    style={{ backgroundColor: 'var(--wd-accent)' }}
+                  >
+                    {starting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                    {existingHint?.recommend_skip ? '仍要重新执行' : '一键确认，开始执行'}
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-3">
+              {activeRun.status === 'running' && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--wd-surface-soft)',
+                    borderColor: 'var(--wd-border)',
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Clock className="h-3.5 w-3.5 opacity-65" />
+                    当前阶段：{activeRun.current_step || '初始化'} · 已用时 {formatDurationSec(elapsedSec)}
+                  </span>
+                  <span className="opacity-65">
+                    最近活动 {formatDurationSec(heartbeatAgeSec)} 前
+                  </span>
+                </div>
+              )}
+              <div className="space-y-2">
+                {(activeRun.step_records || []).map((st) => (
+                  <div
+                    key={st.id}
+                    className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs"
+                    style={{
+                      backgroundColor:
+                        st.status === 'running' ? 'var(--wd-accent-soft)' : 'var(--wd-surface-soft)',
+                      borderColor: st.status === 'running' ? 'var(--wd-accent)' : 'var(--wd-border)',
+                    }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {st.status === 'done' ? (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                      ) : st.status === 'running' ? (
+                        <Loader2 className="h-4 w-4 shrink-0 animate-spin" style={{ color: 'var(--wd-accent)' }} />
+                      ) : st.status === 'error' || st.status === 'cancelled' ? (
+                        <XCircle className="h-4 w-4 shrink-0 text-rose-500" />
+                      ) : (
+                        <span className="h-3.5 w-3.5 shrink-0 rounded-full border border-stone-400/50" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold">{st.label}</div>
+                        {st.log_tail && (
+                          <div className="truncate font-mono text-[10px] opacity-60">{st.log_tail}</div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {st.l0_passed === true && (
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
+                          L0 PASS
+                        </span>
+                      )}
+                      {st.l0_passed === false && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                          L0 待核
+                        </span>
+                      )}
+                      <span className="text-[11px] opacity-65">
+                        {st.status === 'done'
+                          ? '已完成'
+                          : st.status === 'running'
+                            ? '运行中'
+                            : st.status === 'error'
+                              ? '失败'
+                              : st.status === 'cancelled'
+                                ? '已取消'
+                                : '排队'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {activeRun.error && (
+                <div className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                  {activeRun.error}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] opacity-60">
+                  状态：{activeRun.status} {activeRun.current_step ? `· ${activeRun.current_step}` : ''}
+                </span>
+                <div className="flex items-center gap-2">
+                  {activeRun.status === 'running' && (
+                    <button
+                      type="button"
+                      disabled={cancelling}
+                      onClick={() => void handleStop()}
+                      className="inline-flex items-center gap-1 rounded-xl border border-rose-300 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                    >
+                      <Square className="h-3 w-3" />
+                      停止
+                    </button>
+                  )}
+                  {activeRun.status === 'done' && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenReports(activeRun)}
+                      className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white"
+                      style={{ backgroundColor: 'var(--wd-accent)' }}
+                    >
+                      <BookOpen className="h-3.5 w-3.5" />
+                      进入全宽报告精读与问答
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
