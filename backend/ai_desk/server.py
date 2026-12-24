@@ -515,6 +515,7 @@ class StartResearchRunRequest(BaseModel):
     work_data_root: str = ""
     archive_root: str = ""
     export_audit_dir: str = ""
+    dry_run: bool = False
 
 
 class PublishResearchRunRequest(BaseModel):
@@ -934,6 +935,7 @@ def create_app(
             "work_data_root": req.work_data_root,
             "archive_root": req.archive_root,
             "export_audit_dir": req.export_audit_dir,
+            "dry_run": bool(req.dry_run),
         }
         try:
             run = await research_orch.start_run(

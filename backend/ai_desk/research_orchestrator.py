@@ -164,6 +164,9 @@ class ResearchOrchestrator:
         opts["as_of"] = clean_as_of
         isolated = bool(clean_as_of) or bool(opts.get("no_prior_context"))
         opts["no_prior_context"] = isolated
+        is_dry_run = bool(opts.get("dry_run"))
+        opts["dry_run"] = is_dry_run
+        skip_tracking = isolated or is_dry_run
 
         rec_engine, _ = recommend_engine_for_steps(clean_steps, settings=self._settings, store=self._store)
         eff_engine = engine_override if engine_override in ("hybrid", "geminidock", "pi") else rec_engine
@@ -204,7 +207,17 @@ class ResearchOrchestrator:
                     status="pending",
                 )
 
-        if canonical_code and not isolated and hasattr(self._store, "upsert_tracked_company"):
+        if isolated or is_dry_run:
+            init_l0: dict[str, Any] = {}
+            if isolated:
+                init_l0["isolated"] = True
+            if clean_as_of:
+                init_l0["as_of"] = clean_as_of
+            if is_dry_run:
+                init_l0["dry_run"] = True
+            self._store.update_research_run(run_id, l0_summary=init_l0)
+
+        if canonical_code and not skip_tracking and hasattr(self._store, "upsert_tracked_company"):
             try:
                 self._store.upsert_tracked_company(
                     canonical_code=canonical_code,
@@ -317,7 +330,9 @@ class ResearchOrchestrator:
         workup_options: dict[str, Any] | None = None,
     ) -> None:
         opts = dict(workup_options or {})
-        isolated = bool(opts.get("as_of") or opts.get("no_prior_context"))
+        clean_as_of = str(opts.get("as_of") or "").strip()
+        isolated = bool(clean_as_of) or bool(opts.get("no_prior_context"))
+        is_dry_run = bool(opts.get("dry_run"))
         ring_map = {"3r": "3r", "risk": "risk-scan", "teardown": "teardown"}
         gd_rings = [ring_map[sk] for sk in ("3r", "risk", "teardown") if sk in steps]
         self._store.update_research_run(run_id, current_step="geminidock_queued")
@@ -335,7 +350,7 @@ class ResearchOrchestrator:
             db_root=str(opts.get("db_root") or "").strip(),
             peers=list(opts.get("peers") or []),
             case_id=str(opts.get("case_id") or "").strip(),
-            as_of=str(opts.get("as_of") or "").strip(),
+            as_of=clean_as_of,
             no_prior_context=bool(opts.get("no_prior_context")),
             rehearsal_prior=str(opts.get("rehearsal_prior") or "").strip(),
             work_data_root=str(opts.get("work_data_root") or "").strip(),
@@ -343,6 +358,7 @@ class ResearchOrchestrator:
             export_audit_dir=str(opts.get("export_audit_dir") or "").strip(),
             prepare_materials=(not bool(supplied_bundle)),
             fast=True,
+            dry_run=is_dry_run,
             submit_companion=False,
             transport=self._gd_transport,
         )
@@ -399,6 +415,12 @@ class ResearchOrchestrator:
                     "engine": "geminidock",
                     "skill_versions": skill_versions,
                 }
+                if isolated:
+                    l0_sum["isolated"] = True
+                if clean_as_of:
+                    l0_sum["as_of"] = clean_as_of
+                if is_dry_run:
+                    l0_sum["dry_run"] = True
                 if res.get("audit_meta_path"):
                     l0_sum["audit_meta_path"] = resolve_geminidock_archive_dir(
                         self._settings, str(res.get("audit_meta_path"))
@@ -413,7 +435,7 @@ class ResearchOrchestrator:
                     l0_summary=l0_sum,
                     finished_at=now,
                 )
-                if not isolated:
+                if not (isolated or is_dry_run):
                     self._auto_track_done_run(symbol, company_name, period, now)
                 return
             if st in ("failed", "cancelled"):
@@ -636,7 +658,9 @@ class ResearchOrchestrator:
         workup_options: dict[str, Any] | None = None,
     ) -> None:
         opts = dict(workup_options or {})
-        isolated = bool(opts.get("as_of") or opts.get("no_prior_context"))
+        clean_as_of = str(opts.get("as_of") or "").strip()
+        isolated = bool(clean_as_of) or bool(opts.get("no_prior_context"))
+        is_dry_run = bool(opts.get("dry_run"))
         bundle_path = str(opts.get("bundle_path") or "").strip()
         manifest_path = str(opts.get("manifest_path") or "").strip()
         archive_dir = str(work_dir)
@@ -736,6 +760,7 @@ class ResearchOrchestrator:
                 export_audit_dir=str(opts.get("export_audit_dir") or "").strip(),
                 prepare_materials=(not bool(bundle_path)),
                 fast=True,
+                dry_run=is_dry_run,
                 submit_companion=False,
                 transport=self._gd_transport,
             )
@@ -858,9 +883,15 @@ class ResearchOrchestrator:
             "steps": l0_results,
             "skill_versions": skill_versions,
         }
+        if isolated:
+            l0_sum["isolated"] = True
+        if clean_as_of:
+            l0_sum["as_of"] = clean_as_of
+        if is_dry_run:
+            l0_sum["dry_run"] = True
         if notify_res is not None:
             l0_sum["notification"] = notify_res
-        if not isolated:
+        if not (isolated or is_dry_run):
             self._auto_track_done_run(symbol, company_name, period, utc_now_iso())
         self._store.update_research_run(
             run_id,
