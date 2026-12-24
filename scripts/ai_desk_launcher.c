@@ -26,12 +26,19 @@ int main(int argc, char *argv[]) {
         target = getenv("WIKI_DESK_BIN");
     }
     if (!target || !target[0]) {
-        const char *primary = "/Users/yapex/workspace/ai-desk/.venv/bin/ai-desk";
-        const char *legacy = "/Users/yapex/workspace/wiki-desk/.venv/bin/ai-desk";
-        if (access(primary, X_OK) == 0) {
-            target = primary;
+        static char primary[1024];
+        static char legacy[1024];
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(primary, sizeof(primary), "%s/workspace/ai-desk/.venv/bin/ai-desk", home);
+            snprintf(legacy, sizeof(legacy), "%s/workspace/wiki-desk/.venv/bin/ai-desk", home);
+            if (access(primary, X_OK) == 0) {
+                target = primary;
+            } else {
+                target = legacy;
+            }
         } else {
-            target = legacy;
+            target = "ai-desk";
         }
     }
 

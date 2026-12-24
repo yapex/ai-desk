@@ -8,6 +8,7 @@ import {
   KeyRound,
   Loader2,
   Moon,
+  Plug,
   Plus,
   RefreshCw,
   Route,
@@ -23,6 +24,9 @@ import type {
   AppConfig,
   CuratorPrefs,
   CuratorStatusResponse,
+  ExtensionProbeResult,
+  ExtensionsConfig,
+  ExtensionServiceKey,
   FilingAnnotationCategory,
   FilingPrefs,
   FilingScanMode,
@@ -46,7 +50,7 @@ import {
 interface SettingsModalProps {
   config: AppConfig
   wikis: WikiProfile[]
-  initialTab?: 'backends' | 'routing' | 'filings' | 'wikis' | 'agent'
+  initialTab?: 'backends' | 'routing' | 'filings' | 'wikis' | 'agent' | 'extensions'
   onClose: () => void
   onUpdated: (cfg: AppConfig) => void
   onWikisUpdated: () => Promise<void>
@@ -92,6 +96,10 @@ const DEFAULT_PI_AGENT_LOCAL: PiAgentConfig = {
   provider: 'google-ai-ultra',
   model: 'gemini-helium',
   thinking: 'xhigh',
+  base_url: '',
+  api_style: 'openai-completions',
+  has_api_key: false,
+  api_key_masked: '',
   fallback_provider: 'magpie',
   fallback_model: 'google/models/gemini-4-helium',
   auto_fallback: true,
@@ -106,7 +114,7 @@ const TASK_ROUTE_META: { slot: LLMTaskSlot; title: string; desc: string }[] = [
   {
     slot: 'overview',
     title: '快速预整合（⌘K 首答）',
-    desc: '推荐 Magpie Flash 免 Key 极速模型：回车 1–2s 盘点库内已有记录并显式诊断缺口',
+    desc: '推荐使用响应快的模型（留空则自动跟随默认后端）：回车 1–2s 盘点库内已有记录并显式诊断缺口',
   },
   {
     slot: 'qa',
@@ -179,11 +187,21 @@ export function SettingsModal({
   onWikisUpdated,
 }: SettingsModalProps) {
   const [initialPartition] = useState(() => partitionSettingsProfiles(config))
-  const [tab, setTab] = useState<'backends' | 'routing' | 'filings' | 'wikis' | 'agent'>(initialTab)
+  const [tab, setTab] = useState<'backends' | 'routing' | 'filings' | 'wikis' | 'agent' | 'extensions'>(initialTab)
+  const [extensions, setExtensions] = useState<ExtensionsConfig | null>(() => config.extensions || null)
+  const [extDraftUrls, setExtDraftUrls] = useState<Record<ExtensionServiceKey, string>>(() => ({
+    mineru: config.extensions?.mineru?.url || 'http://host.docker.internal:8792',
+    gemini_dock: config.extensions?.gemini_dock?.url || 'http://host.docker.internal:8790',
+    magpie: config.extensions?.magpie?.url || 'http://host.docker.internal:3425/v1',
+  }))
+  const [extSaving, setExtSaving] = useState<Record<string, boolean>>({})
+  const [extProbes, setExtProbes] = useState<Record<string, ExtensionProbeResult | { loading: true }>>({})
   const [authStatus, setAuthStatus] = useState<AgentAuthStatus | null>(null)
   const [reauthBusy, setReauthBusy] = useState(false)
   const [curatorStatus, setCuratorStatus] = useState<CuratorStatusResponse | null>(null)
   const [curatorBusy, setCuratorBusy] = useState(false)
+  const [piApiKeyInput, setPiApiKeyInput] = useState('')
+  const [piClearApiKey, setPiClearApiKey] = useState(false)
   const [piAgentConfig, setPiAgentConfig] = useState<PiAgentConfig>(() => ({
     ...DEFAULT_PI_AGENT_LOCAL,
     ...(config.pi_agent_config || {}),
@@ -194,6 +212,23 @@ export function SettingsModal({
     if (tab !== 'agent') return
     void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
     void api.getCuratorStatus().then(setCuratorStatus).catch(() => {})
+  }, [tab])
+
+  useEffect(() => {
+    if (tab !== 'extensions') return
+    void api
+      .getExtensions()
+      .then((res) => {
+        setExtensions(res.extensions)
+        setExtDraftUrls({
+          mineru: res.extensions.mineru.url,
+          gemini_dock: res.extensions.gemini_dock.url,
+          magpie: res.extensions.magpie.url,
+        })
+      })
+      .catch((err) => {
+        setMessage({ text: err instanceof Error ? err.message : '加载放大器状态失败', isError: true })
+      })
   }, [tab])
   const [profiles, setProfiles] = useState<DraftProfile[]>(() => initialPartition.profiles)
   const [defaultProfileId, setDefaultProfileId] = useState<string>(config.default_profile_id)
@@ -315,15 +350,29 @@ export function SettingsModal({
         defaultProfileId,
         taskRoutes,
       })
+      const piPayload: Partial<PiAgentConfig> = {
+        ...piAgentConfig,
+      }
+      if (piClearApiKey) {
+        piPayload.clear_api_key = true
+        delete piPayload.api_key
+      } else if (piApiKeyInput.trim()) {
+        piPayload.api_key = piApiKeyInput.trim()
+      } else {
+        delete piPayload.api_key
+      }
       const updated = await api.updateSettings({
         ...payload,
         filing_prefs: filingPrefs,
-        pi_agent_config: piAgentConfig,
+        pi_agent_config: piPayload,
       })
       onUpdated(updated)
       if (updated.pi_agent_config) {
         setPiAgentConfig(updated.pi_agent_config)
+        setPiApiKeyInput('')
+        setPiClearApiKey(false)
       }
+      void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
       setMessage({ text: '工作台与 Pi Agent 配置已保存并同步' })
     } catch (err) {
       setMessage({ text: err instanceof Error ? err.message : '保存失败', isError: true })
@@ -471,6 +520,7 @@ export function SettingsModal({
                 ['routing', '场景路由', Route],
                 ['filings', '财报划线', FileSpreadsheet],
                 ['wikis', 'Wiki 挂载', Database],
+                ['extensions', '放大器', Plug],
                 ['agent', 'Pi Agent 配置', Sparkles],
               ] as const
             ).map(([id, label, Icon]) => (
@@ -1266,6 +1316,198 @@ export function SettingsModal({
               </div>
             </div>
           )}
+          {tab === 'extensions' && (
+            <div className="space-y-4 text-xs">
+              <div className="space-y-1">
+                <div className="text-sm font-bold">外部能力放大器（热开关，无需重启容器）</div>
+                <p className="opacity-65">
+                  最小内核默认关闭所有外部放大器；开启后立即生效并自动同步模型档案与能力标志，关闭后自动收起对应入口。
+                </p>
+              </div>
+              {(
+                [
+                  {
+                    key: 'mineru' as const,
+                    title: 'MinerU PDF 深度解析',
+                    desc: '增强扫描件、复杂表格与双栏财报 PDF 的 Markdown 解析精度（默认探针 /health）',
+                    placeholder: 'http://host.docker.internal:8792',
+                  },
+                  {
+                    key: 'gemini_dock' as const,
+                    title: 'GeminiDock 浏览器三件套',
+                    desc: '桥接宿主机 Gemini.app 控制面运行零 API 费三环投研与深度联网（默认探针 /v1/health）',
+                    placeholder: 'http://host.docker.internal:8790',
+                  },
+                  {
+                    key: 'magpie' as const,
+                    title: 'Magpie 本机免 Key 代理',
+                    desc: '接入宿主机高速 OpenAI 兼容网关，支持极速预整合与备用路由（默认探针 /v1/models）',
+                    placeholder: 'http://host.docker.internal:3425/v1',
+                  },
+                ]
+              ).map(({ key, title, desc, placeholder }) => {
+                const entry = extensions?.[key] || { enabled: false, url: extDraftUrls[key] }
+                const isBusy = Boolean(extSaving[key])
+                const probe = extProbes[key]
+                const syncAfterUpdate = async (
+                  patch: Partial<{ enabled: boolean; url: string }>,
+                  okText: string
+                ) => {
+                  setExtSaving((prev) => ({ ...prev, [key]: true }))
+                  setMessage(null)
+                  try {
+                    const res = await api.updateExtensions({ [key]: patch })
+                    setExtensions(res.extensions)
+                    setExtDraftUrls((prev) => ({ ...prev, [key]: res.extensions[key].url }))
+                    const freshCfg = await api.getConfig()
+                    onUpdated(freshCfg)
+                    const nextPart = partitionSettingsProfiles(freshCfg)
+                    setProfiles(nextPart.profiles)
+                    setDefaultProfileId(freshCfg.default_profile_id)
+                    setTaskRoutes(sanitizeTaskRoutes(freshCfg.task_routes, nextPart.profiles))
+                    setMessage({ text: okText })
+                  } catch (err) {
+                    setMessage({
+                      text: err instanceof Error ? err.message : '更新放大器失败',
+                      isError: true,
+                    })
+                  } finally {
+                    setExtSaving((prev) => ({ ...prev, [key]: false }))
+                  }
+                }
+                const runProbe = async () => {
+                  setExtProbes((prev) => ({ ...prev, [key]: { loading: true } }))
+                  try {
+                    const res = await api.probeExtension(key, extDraftUrls[key].trim())
+                    setExtProbes((prev) => ({ ...prev, [key]: res }))
+                  } catch (err) {
+                    setExtProbes((prev) => ({
+                      ...prev,
+                      [key]: {
+                        ok: false,
+                        service: key,
+                        url: extDraftUrls[key].trim(),
+                        status_code: null,
+                        latency_ms: 0,
+                        detail: err instanceof Error ? err.message : '探测失败',
+                      },
+                    }))
+                  }
+                }
+                return (
+                  <section
+                    key={key}
+                    className="space-y-3 rounded-xl border p-4"
+                    style={{
+                      backgroundColor: 'var(--wd-surface-soft)',
+                      borderColor: entry.enabled ? 'var(--wd-accent)' : 'var(--wd-border)',
+                    }}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2 font-bold text-sm">
+                          <span>{title}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              entry.enabled
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                                : 'bg-black/5 opacity-65'
+                            }`}
+                          >
+                            {entry.enabled ? '已启用' : '已关闭'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] opacity-65">{desc}</div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        role="switch"
+                        aria-checked={entry.enabled}
+                        onClick={() =>
+                          void syncAfterUpdate(
+                            { enabled: !entry.enabled, url: extDraftUrls[key].trim() },
+                            `${title}${!entry.enabled ? '已启用' : '已关闭'}（即时生效）`
+                          )
+                        }
+                        className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50"
+                        style={{
+                          backgroundColor: entry.enabled ? 'var(--wd-accent)' : 'rgba(128,128,128,0.25)',
+                          borderColor: 'var(--wd-border)',
+                        }}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                            entry.enabled ? 'translate-x-5' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={extDraftUrls[key]}
+                        onChange={(e) =>
+                          setExtDraftUrls((prev) => ({ ...prev, [key]: e.target.value }))
+                        }
+                        placeholder={placeholder}
+                        className="min-w-[220px] flex-1 rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      />
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void syncAfterUpdate(
+                            { url: extDraftUrls[key].trim() },
+                            `${title}地址已保存`
+                          )
+                        }
+                        className="rounded-lg border px-2.5 py-1.5 text-xs hover:bg-black/5 disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      >
+                        保存地址
+                      </button>
+                      <button
+                        type="button"
+                        disabled={probe !== undefined && 'loading' in probe}
+                        onClick={() => void runProbe()}
+                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      >
+                        {probe !== undefined && 'loading' in probe ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : null}
+                        测试连接
+                      </button>
+                    </div>
+
+                    {probe && !('loading' in probe) && (
+                      <div
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] ${
+                          probe.ok
+                            ? 'bg-emerald-100/80 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                            : 'bg-rose-100/80 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200'
+                        }`}
+                      >
+                        {probe.ok ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span>
+                          {probe.detail}
+                          {probe.status_code !== null ? ` · HTTP ${probe.status_code}` : ''}
+                          {probe.latency_ms ? ` · ${probe.latency_ms}ms` : ''}
+                        </span>
+                      </div>
+                    )}
+                  </section>
+                )
+              })}
+            </div>
+          )}
           {tab === 'agent' && (
             <div className="space-y-4 text-xs">
               {/* 1. Primary Pi Agent Routing */}
@@ -1281,8 +1523,10 @@ export function SettingsModal({
                 </div>
                 <div className="grid gap-3 sm:grid-cols-3">
                   <label className="space-y-1">
-                    <span className="font-medium opacity-75">主 Provider</span>
-                    <select
+                    <span className="font-medium opacity-75">主 Provider（可自由切换任意大模型）</span>
+                    <input
+                      type="text"
+                      list="pi-provider-datalist"
                       value={piAgentConfig.provider}
                       onChange={(e) => {
                         const nextProv = e.target.value
@@ -1296,18 +1540,17 @@ export function SettingsModal({
                               : piAgentConfig.model,
                         })
                       }}
+                      placeholder="google / anthropic / openai / deepseek / google-ai-ultra"
                       className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
                       style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
-                    >
+                    />
+                    <datalist id="pi-provider-datalist">
                       {piCatalog.map((c) => (
                         <option key={c.provider} value={c.provider}>
-                          {c.provider}
+                          {c.label}
                         </option>
                       ))}
-                      {!piCatalog.some((c) => c.provider === piAgentConfig.provider) && (
-                        <option value={piAgentConfig.provider}>{piAgentConfig.provider}</option>
-                      )}
-                    </select>
+                    </datalist>
                   </label>
                   <label className="space-y-1">
                     <span className="font-medium opacity-75">主 Model ID</span>
@@ -1357,6 +1600,58 @@ export function SettingsModal({
                     </div>
                   )
                 })()}
+                {piAgentConfig.provider !== 'google-ai-ultra' && (
+                  <div className="grid gap-3 border-t pt-3 sm:grid-cols-2" style={{ borderColor: 'var(--wd-border)' }}>
+                    <label className="space-y-1">
+                      <span className="font-medium opacity-75">
+                        API Key（可选；留空自动读取环境变量或同名模型档案）
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="password"
+                          value={piApiKeyInput}
+                          onChange={(e) => {
+                            setPiApiKeyInput(e.target.value)
+                            if (e.target.value) setPiClearApiKey(false)
+                          }}
+                          placeholder={
+                            piAgentConfig.has_api_key && !piClearApiKey
+                              ? `已保存 (${piAgentConfig.api_key_masked || '••••'})，留空保持不变`
+                              : '留空则自动复用环境变量或模型档案中的 Key'
+                          }
+                          className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                          style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                        />
+                        {piAgentConfig.has_api_key && !piClearApiKey && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPiApiKeyInput('')
+                              setPiClearApiKey(true)
+                            }}
+                            className="shrink-0 rounded-lg border px-2 py-1.5 text-[11px] hover:bg-black/5"
+                            style={{ borderColor: 'var(--wd-border)' }}
+                          >
+                            清除
+                          </button>
+                        )}
+                      </div>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-medium opacity-75">
+                        自定义 Base URL（可选，接入自建网关/Ollama 时填写）
+                      </span>
+                      <input
+                        type="text"
+                        value={piAgentConfig.base_url || ''}
+                        onChange={(e) => patchPiConfig({ base_url: e.target.value })}
+                        placeholder="留空走 Provider 官方端点；例如 http://host.docker.internal:11434/v1"
+                        className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      />
+                    </label>
+                  </div>
+                )}
               </section>
 
               {/* 2. Fallback & Guardrails */}
@@ -1478,23 +1773,29 @@ export function SettingsModal({
                 </div>
               </section>
 
-              {/* 4. Google OAuth 7-Day Guard */}
+              {/* 4. Provider Auth / Readiness Status */}
               <section
                 className="rounded-xl border p-4 space-y-2.5"
                 style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="text-sm font-bold">Google AI Ultra · 7 天授权守卫</div>
+                    <div className="text-sm font-bold">
+                      {piAgentConfig.provider === 'google-ai-ultra'
+                        ? 'Google AI Ultra · 7 天授权守卫'
+                        : `Pi Provider 凭据状态（${piAgentConfig.provider}）`}
+                    </div>
                     <div className="opacity-65 mt-0.5">
-                      使用 google-ai-ultra 时提前检测过期状态，避免任务卡顿。
+                      {piAgentConfig.provider === 'google-ai-ultra'
+                        ? '仅使用 google-ai-ultra OAuth 时启用 7 天到期检测，避免任务卡顿。'
+                        : '当前未使用 Google OAuth，无需 7 天续签；通过 API Key / 环境变量 / 自定义网关驱动。'}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => {
-                        void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
+                        void api.getAgentAuthStatus(piAgentConfig.provider).then(setAuthStatus).catch(() => {})
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 hover:bg-black/5"
                       style={{ borderColor: 'var(--wd-border)' }}
@@ -1502,37 +1803,43 @@ export function SettingsModal({
                       <RefreshCw className="h-3.5 w-3.5" />
                       刷新状态
                     </button>
-                    <button
-                      type="button"
-                      disabled={reauthBusy}
-                      onClick={async () => {
-                        setReauthBusy(true)
-                        try {
-                          const job = await api.startAgentReauth(false)
-                          setMessage({ text: job.message || '已启动 Google OAuth 重新授权，请在弹出的浏览器完成登录' })
-                        } catch (err) {
-                          setMessage({ text: err instanceof Error ? err.message : '启动授权失败', isError: true })
-                        } finally {
-                          setReauthBusy(false)
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold hover:bg-black/5 disabled:opacity-50"
-                      style={{ borderColor: 'var(--wd-accent)', color: 'var(--wd-accent)' }}
-                    >
-                      {reauthBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
-                      一键重新授权
-                    </button>
+                    {piAgentConfig.provider === 'google-ai-ultra' && (
+                      <button
+                        type="button"
+                        disabled={reauthBusy}
+                        onClick={async () => {
+                          setReauthBusy(true)
+                          try {
+                            const job = await api.startAgentReauth(false)
+                            setMessage({ text: job.message || '已启动 Google OAuth 重新授权，请在弹出的浏览器完成登录' })
+                          } catch (err) {
+                            setMessage({ text: err instanceof Error ? err.message : '启动授权失败', isError: true })
+                          } finally {
+                            setReauthBusy(false)
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold hover:bg-black/5 disabled:opacity-50"
+                        style={{ borderColor: 'var(--wd-accent)', color: 'var(--wd-accent)' }}
+                      >
+                        {reauthBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
+                        一键重新授权
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="rounded-lg border px-3 py-2" style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}>
                   <div>
                     状态：<strong>{authStatus?.status || '检查中…'}</strong>
-                    {authStatus?.remaining_hours != null ? `（预计剩余 ${authStatus.remaining_hours.toFixed(1)} 小时）` : ''}
+                    {piAgentConfig.provider === 'google-ai-ultra' && authStatus?.remaining_hours != null
+                      ? `（预计剩余 ${authStatus.remaining_hours.toFixed(1)} 小时）`
+                      : ''}
                   </div>
                   <div className="opacity-70 mt-1">{authStatus?.message || ''}</div>
-                  <div className="opacity-60 mt-1">
-                    当前备用路由：<code>{piAgentConfig.fallback_provider}/{piAgentConfig.fallback_model}</code>
-                  </div>
+                  {piAgentConfig.provider === 'google-ai-ultra' && (
+                    <div className="opacity-60 mt-1">
+                      当前备用路由：<code>{piAgentConfig.fallback_provider}/{piAgentConfig.fallback_model}</code>
+                    </div>
+                  )}
                 </div>
               </section>
 
@@ -1678,7 +1985,7 @@ export function SettingsModal({
             >
               关闭
             </button>
-            {tab !== 'wikis' && (
+            {tab !== 'wikis' && tab !== 'extensions' && (
               <button
                 type="button"
                 disabled={saving}

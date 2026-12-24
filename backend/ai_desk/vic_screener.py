@@ -244,14 +244,15 @@ class VicScreenManager:
             f"--- VIC 原文 ---\n{raw_text}"
         )
 
-        # Prefer fast local Magpie HTTP route first; fall back to writeback profile once on error
+        # Prefer configured fast overview route first, then writeback/qa fallback (works with any single LLM)
         candidates: list[dict[str, Any]] = []
-        magpie_prof = self.store.get_profile_by_id("builtin-magpie")
-        if magpie_prof is not None:
-            candidates.append(magpie_prof)
-        wb_prof = self.store.resolve_llm_profile("writeback")
-        if not candidates or wb_prof.get("id") != candidates[0].get("id"):
-            candidates.append(wb_prof)
+        seen_ids: set[str] = set()
+        for slot in ("overview", "writeback", "qa"):
+            prof = self.store.resolve_llm_profile(slot)
+            pid = str(prof.get("id") or "")
+            if pid and pid not in seen_ids:
+                seen_ids.add(pid)
+                candidates.append(prof)
 
         last_exc: Exception | None = None
         for prof in candidates:

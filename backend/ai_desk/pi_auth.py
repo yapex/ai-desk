@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 import uuid
@@ -11,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .config import Settings
+from .config import PI_PROVIDER_ENV_KEYS, Settings
 
 GOOGLE_OAUTH_WINDOW_HOURS = 7.0 * 24.0
 EXPIRING_SOON_THRESHOLD_HOURS = 24.0
@@ -82,7 +83,15 @@ def _read_auth_metadata(auth_file: Path, provider: str) -> dict[str, Any]:
         return {"exists": True, "has_provider": False, "mtime_dt": None, "auth_type": ""}
 
 
-async def _default_check_runner(pi_bin: str, provider: str) -> tuple[int, str, str]:
+async def _default_check_runner(
+    pi_bin: str,
+    provider: str,
+    *,
+    agent_dir: Path | None = None,
+) -> tuple[int, str, str]:
+    env = dict(os.environ)
+    if agent_dir is not None:
+        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     try:
         proc = await asyncio.create_subprocess_exec(
             pi_bin,
@@ -92,6 +101,7 @@ async def _default_check_runner(pi_bin: str, provider: str) -> tuple[int, str, s
             provider,
             "--json",
             "--no-refresh",
+            env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -111,6 +121,75 @@ async def _default_check_runner(pi_bin: str, provider: str) -> tuple[int, str, s
     )
 
 
+def _has_provider_in_models_json(auth_file: Path, provider: str) -> bool:
+    models_json = Path(auth_file).parent / "models.json"
+    if not models_json.is_file():
+        return False
+    try:
+        raw = json.loads(models_json.read_text(encoding="utf-8"))
+        provs = raw.get("providers") if isinstance(raw, dict) else None
+        return isinstance(provs, dict) and isinstance(provs.get(provider), dict)
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def resolve_pi_provider_api_key(
+    settings: Settings,
+    *,
+    store: Any | None = None,
+    provider: str,
+    explicit_api_key: str = "",
+) -> str:
+    """Resolve API key for a Pi provider from explicit override, saved Pi config, env vars, or matching LLM profile."""
+    if (explicit_api_key or "").strip():
+        return explicit_api_key.strip()
+
+    prov = (provider or "").strip()
+    pi_cfg: dict[str, Any] = {}
+    if store is not None and hasattr(store, "get_pi_agent_config"):
+        try:
+            raw_cfg = store.get_pi_agent_config()
+            if isinstance(raw_cfg, dict):
+                pi_cfg = raw_cfg
+        except Exception:
+            pi_cfg = {}
+
+    saved_prov = str(pi_cfg.get("provider") or "").strip()
+    saved_key = str(pi_cfg.get("api_key") or "").strip()
+    if saved_key and (not saved_prov or saved_prov == prov):
+        return saved_key
+
+    if (settings.pi_api_key or "").strip() and (not settings.pi_provider or settings.pi_provider == prov):
+        return settings.pi_api_key.strip()
+
+    for env_name in PI_PROVIDER_ENV_KEYS.get(prov, ()):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val
+
+    if store is not None and hasattr(store, "get_runtime_ai_config"):
+        try:
+            rt = store.get_runtime_ai_config()
+            for prof in rt.get("llm_profiles") or []:
+                if not isinstance(prof, dict):
+                    continue
+                k = str(prof.get("api_key") or "").strip()
+                if not k:
+                    continue
+                proto = str(prof.get("protocol") or "").strip()
+                tpl = str(prof.get("template_id") or "").strip()
+                if (
+                    (prov == "google" and proto == "gemini")
+                    or (prov == "anthropic" and proto == "anthropic")
+                    or (prov == tpl)
+                ):
+                    return k
+        except Exception:
+            pass
+
+    return ""
+
+
 async def check_pi_google_auth(
     settings: Settings,
     *,
@@ -118,7 +197,7 @@ async def check_pi_google_auth(
     provider: str | None = None,
     runner_fn: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
 ) -> dict[str, Any]:
-    """Check Pi Google OAuth health and 7-day grant window without leaking secrets."""
+    """Check Pi provider readiness (7-day OAuth window for google-ai-ultra; API key / custom base URL otherwise)."""
     pi_cfg: dict[str, Any] = {}
     if store is not None and hasattr(store, "get_pi_agent_config"):
         try:
@@ -132,33 +211,61 @@ async def check_pi_google_auth(
     checked_at = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
     fallback_provider = str(pi_cfg.get("fallback_provider") or settings.pi_fallback_provider).strip()
     fallback_model = str(pi_cfg.get("fallback_model") or settings.pi_fallback_model).strip()
+    is_google_oauth = target_provider == "google-ai-ultra"
 
     base: dict[str, Any] = {
         "provider": target_provider,
         "status": "unconfigured",
         "cli_status": "",
+        "requires_oauth": is_google_oauth,
         "remaining_hours": None,
         "expires_at": None,
         "last_reauth_at": None,
         "fallback_provider": fallback_provider,
         "fallback_model": fallback_model,
-        "reauth_available": True,
+        "reauth_available": is_google_oauth,
         "message": "",
         "checked_at": checked_at,
     }
 
-    if target_provider != "google-ai-ultra":
-        # Non-Google providers do not share the 7-day interactive consent limit.
-        runner = runner_fn or _default_check_runner
-        rc, stdout, stderr = await runner(settings.pi_bin, target_provider)
+    if not is_google_oauth:
+        # Non-Google-OAuth providers can be ready via API key, custom base URL, or models.json.
+        resolved_key = resolve_pi_provider_api_key(settings, store=store, provider=target_provider)
+        custom_base = str(pi_cfg.get("base_url") or settings.pi_base_url or "").strip()
+        if resolved_key:
+            base["status"] = "ok"
+            base["cli_status"] = "api_key_ready"
+            base["message"] = f"{target_provider} 已通过 API Key 就绪"
+            return base
+        if custom_base or _has_provider_in_models_json(settings.pi_auth_file, target_provider):
+            base["status"] = "ok"
+            base["cli_status"] = "models_json_ready"
+            base["message"] = f"{target_provider} 已通过自定义端点就绪"
+            return base
+        if target_provider == "ollama":
+            base["status"] = "ok"
+            base["cli_status"] = "local_ready"
+            base["message"] = "ollama 本地端点就绪"
+            return base
+
+        if runner_fn is not None:
+            rc, stdout, stderr = await runner_fn(settings.pi_bin, target_provider)
+        else:
+            rc, stdout, stderr = await _default_check_runner(
+                settings.pi_bin,
+                target_provider,
+                agent_dir=settings.pi_auth_file.parent,
+            )
         if rc == 0:
             base["status"] = "ok"
             base["cli_status"] = "ready"
             base["message"] = f"{target_provider} 就绪"
         else:
-            base["status"] = "expired"
+            base["status"] = "unconfigured"
             base["cli_status"] = "not_ready"
-            base["message"] = (stderr or stdout or f"{target_provider} 尚未就绪").strip()[:200]
+            env_hint = PI_PROVIDER_ENV_KEYS.get(target_provider, ())
+            hint_str = f"（请配置 API Key 或环境变量 {env_hint[0]}）" if env_hint else ""
+            base["message"] = (stderr or stdout or f"{target_provider} 尚未配置凭据{hint_str}").strip()[:200]
         return base
 
     meta = _read_auth_metadata(settings.pi_auth_file, target_provider)
@@ -185,8 +292,14 @@ async def check_pi_google_auth(
         base["expires_at"] = expires_at
         base["remaining_hours"] = remaining_hours
 
-    runner = runner_fn or _default_check_runner
-    rc, stdout, stderr = await runner(settings.pi_bin, target_provider)
+    if runner_fn is not None:
+        rc, stdout, stderr = await runner_fn(settings.pi_bin, target_provider)
+    else:
+        rc, stdout, stderr = await _default_check_runner(
+            settings.pi_bin,
+            target_provider,
+            agent_dir=settings.pi_auth_file.parent,
+        )
     cli_status = ""
     try:
         parsed = json.loads(stdout.strip()) if stdout.strip().startswith("{") else {}
@@ -275,9 +388,33 @@ async def ensure_pi_route_ready(
         }
 
     if allow_fallback:
+        fb_prov = eff_fb_provider
+        fb_mod = eff_fb_model
+        if fb_prov == "magpie" and not settings.magpie_enabled and store is not None and hasattr(store, "get_runtime_ai_config"):
+            # Fall back to any configured API-key LLM profile when Magpie is disabled
+            try:
+                for prof in store.get_runtime_ai_config().get("llm_profiles") or []:
+                    if not isinstance(prof, dict) or not str(prof.get("api_key") or "").strip():
+                        continue
+                    proto = str(prof.get("protocol") or "").strip()
+                    tpl = str(prof.get("template_id") or "").strip()
+                    cand_model = str(prof.get("model") or "").strip()
+                    if not cand_model:
+                        continue
+                    if proto == "gemini":
+                        fb_prov, fb_mod = "google", cand_model
+                        break
+                    if proto == "anthropic":
+                        fb_prov, fb_mod = "anthropic", cand_model
+                        break
+                    if tpl in ("openai", "deepseek", "openrouter"):
+                        fb_prov, fb_mod = tpl, cand_model
+                        break
+            except Exception:
+                pass
         return {
-            "provider": eff_fb_provider,
-            "model": eff_fb_model,
+            "provider": fb_prov,
+            "model": fb_mod,
             "used_fallback": True,
             "fallback_reason": status["message"],
             "auth_status": status,
@@ -371,9 +508,12 @@ class PiAuthManager:
         args = [self._settings.pi_bin, "auth", "login", "google-ai-ultra"]
         if remote:
             args.append("--no-browser")
+        reauth_env = dict(os.environ)
+        reauth_env["PI_CODING_AGENT_DIR"] = str(self._settings.pi_auth_file.parent)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
+                env=reauth_env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,

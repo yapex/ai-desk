@@ -549,13 +549,20 @@ def _parse_page(rel_path: str, file_path: Path, stat_res: os.stat_result) -> Wik
     )
 
 
+def _apply_host_path_aliases(s_norm: str) -> str:
+    """Rewrite configured host path prefixes (AI_DESK_HOST_PATH_MAP='host=container;...') into container paths."""
+    from .config import map_host_to_container_path
+
+    return map_host_to_container_path(s_norm)
+
+
 def _relative_under_dir(raw_path: str, base_dir: Path, *, allow_workspace_alias: bool = False) -> str | None:
     s = unquote((raw_path or "").strip()).strip("<>")
     if s.lower().startswith("file://"):
         s = s[7:]
         if s.startswith("localhost/"):
             s = s[len("localhost"):]
-    s_norm = s.replace("\\", "/")
+    s_norm = _apply_host_path_aliases(s.replace("\\", "/"))
     base_res = base_dir.expanduser().resolve()
 
     if s_norm.startswith("~/") or s_norm.startswith("/"):

@@ -95,14 +95,16 @@ from .llm import (
     test_llm_profile,
 )
 from .ir_downloader import IrDownloadManager, IrDownloadValidationError
-from .ir_materials_qa import detect_ir_suggestion
+from .ir_materials_qa import detect_ir_suggestion, normalize_symbol_to_canonical
 from .intent_router import classify_desk_intent
+from .llm import is_loopback_url
 from .nightly_curator import run_nightly_curation
 from .pi_auth import PiAuthExpiredError, PiAuthManager
 from .pi_invest_agent import PiBridgeError, ask_via_pi
 from .research_orchestrator import ResearchOrchestrator
 from .vic_catalog import build_vic_catalog, read_vic_item_detail
 from .vic_screener import VicScreenLlmFn, VicScreenManager
+from .wiki_engine import run_wiki_cli
 from .qa_visuals import (
     VISUAL_ID_RE,
     capture_t3_visuals,
@@ -334,6 +336,42 @@ class InboxIngestOverrides(BaseModel):
     summary: str | None = None
 
 
+class ExtensionEntryPatch(BaseModel):
+    enabled: bool | None = None
+    url: str | None = None
+
+
+class UpdateExtensionsRequest(BaseModel):
+    gemini_dock: ExtensionEntryPatch | None = None
+    mineru: ExtensionEntryPatch | None = None
+    magpie: ExtensionEntryPatch | None = None
+
+
+class ProbeExtensionRequest(BaseModel):
+    service: Literal["mineru", "gemini_dock", "magpie"]
+    url: str = ""
+
+
+class UpsertTrackedCompanyRequest(BaseModel):
+    symbol: str
+    name: str = ""
+    market: str = ""
+    tier: str = "观察"
+    tracking_enabled: bool = True
+    next_report_date: str = ""
+    next_period: str = ""
+    notes: str = ""
+
+
+class PatchTrackedCompanyRequest(BaseModel):
+    name: str | None = None
+    tier: str | None = None
+    tracking_enabled: bool | None = None
+    next_report_date: str | None = None
+    next_period: str | None = None
+    notes: str | None = None
+
+
 class InboxIngestPlanRequest(BaseModel):
     wiki_id: str | None = None
     include_qa_notes: bool = False
@@ -474,6 +512,18 @@ class StartResearchRunRequest(BaseModel):
     steps: list[str] = Field(default_factory=list)
     engine: str | None = None
     allow_fallback: bool = False
+    bundle_path: str = ""
+    manifest_path: str = ""
+    ir_root: str = ""
+    db_root: str = ""
+    peers: list[str] = Field(default_factory=list)
+    case_id: str = ""
+    as_of: str = ""
+    no_prior_context: bool = False
+    rehearsal_prior: str = ""
+    work_data_root: str = ""
+    archive_root: str = ""
+    export_audit_dir: str = ""
 
 
 class PublishResearchRunRequest(BaseModel):
@@ -530,6 +580,7 @@ def create_app(
     vic_screen_llm_fn: VicScreenLlmFn | None = None,
     mineru_transport: httpx.BaseTransport | None = None,
     url_transport: httpx.AsyncBaseTransport | None = None,
+    extension_probe_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -762,21 +813,32 @@ def create_app(
     async def get_desk_radar() -> dict[str, Any]:
         recent = load_recent_research(cfg, store)
         yapex_snap = _get_yapex_snapshot()
-        earnings = load_earnings_reminders(cfg, recent, yapex_snapshot=yapex_snap)
+        earnings = load_earnings_reminders(cfg, recent, store=store, yapex_snapshot=yapex_snap)
         vic = load_vic_opportunities(cfg, store=store, yapex_snapshot=yapex_snap)
         auth_status = await pi_auth.get_status()
-        gd_sched = await get_gemini_dock_scheduler_snapshot(cfg, transport=eff_gd_transport)
+        if cfg.gemini_dock_enabled:
+            gd_sched = await get_gemini_dock_scheduler_snapshot(cfg, transport=eff_gd_transport)
+            gd_health = {
+                "enabled": True,
+                "online": gd_sched is not None,
+                "active_total": int((gd_sched or {}).get("active_total") or 0),
+                "total_slots": int((gd_sched or {}).get("total_slots") or 0),
+                "waiting_count": int((gd_sched or {}).get("waiting_count") or 0),
+            }
+        else:
+            gd_health = {
+                "enabled": False,
+                "online": False,
+                "active_total": 0,
+                "total_slots": 0,
+                "waiting_count": 0,
+            }
         return {
             "recent_research": recent,
             "earnings": earnings,
             "vic": vic,
             "auth_status": auth_status,
-            "geminidock_health": {
-                "online": gd_sched is not None,
-                "active_total": int((gd_sched or {}).get("active_total") or 0),
-                "total_slots": int((gd_sched or {}).get("total_slots") or 0),
-                "waiting_count": int((gd_sched or {}).get("waiting_count") or 0),
-            },
+            "geminidock_health": gd_health,
         }
 
     @app.get("/api/desk/vic/items")
@@ -868,16 +930,34 @@ def create_app(
 
     @app.post("/api/research/runs")
     async def start_research_run(req: StartResearchRunRequest) -> dict[str, Any]:
-        run = await research_orch.start_run(
-            symbol=req.symbol,
-            company_name=req.company_name,
-            period=req.period,
-            user_prompt=req.user_prompt,
-            intent_kind=req.intent_kind,
-            steps=req.steps,
-            engine_override=req.engine,
-            allow_fallback=req.allow_fallback,
-        )
+        workup_options = {
+            "bundle_path": req.bundle_path,
+            "manifest_path": req.manifest_path,
+            "ir_root": req.ir_root,
+            "db_root": req.db_root,
+            "peers": list(req.peers or []),
+            "case_id": req.case_id,
+            "as_of": req.as_of,
+            "no_prior_context": req.no_prior_context,
+            "rehearsal_prior": req.rehearsal_prior,
+            "work_data_root": req.work_data_root,
+            "archive_root": req.archive_root,
+            "export_audit_dir": req.export_audit_dir,
+        }
+        try:
+            run = await research_orch.start_run(
+                symbol=req.symbol,
+                company_name=req.company_name,
+                period=req.period,
+                user_prompt=req.user_prompt,
+                intent_kind=req.intent_kind,
+                steps=req.steps,
+                engine_override=req.engine,
+                allow_fallback=req.allow_fallback,
+                workup_options=workup_options,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"run": run}
 
     @app.get("/api/research/runs")
@@ -987,6 +1067,148 @@ def create_app(
         )
         return {"run": rec}
 
+    @app.get("/api/extensions")
+    async def get_extensions() -> dict[str, Any]:
+        return {
+            "extensions": store.get_extensions_config(),
+            "capabilities": {
+                "gemini_dock_enabled": bool(cfg.gemini_dock_enabled),
+                "magpie_enabled": bool(cfg.magpie_enabled),
+                "mineru_enabled": bool(cfg.mineru_service_url),
+            },
+        }
+
+    @app.put("/api/extensions")
+    async def update_extensions(req: UpdateExtensionsRequest) -> dict[str, Any]:
+        patch: dict[str, dict[str, Any]] = {}
+        for key in ("gemini_dock", "mineru", "magpie"):
+            part = getattr(req, key)
+            if part is not None:
+                patch[key] = {k: v for k, v in part.model_dump().items() if v is not None}
+        ext = store.save_extensions_config(patch)
+        return {
+            "extensions": ext,
+            "capabilities": {
+                "gemini_dock_enabled": bool(cfg.gemini_dock_enabled),
+                "magpie_enabled": bool(cfg.magpie_enabled),
+                "mineru_enabled": bool(cfg.mineru_service_url),
+            },
+        }
+
+    @app.post("/api/extensions/probe")
+    async def probe_extension(req: ProbeExtensionRequest) -> dict[str, Any]:
+        ext_cfg = store.get_extensions_config()
+        raw_url = (req.url or ext_cfg[req.service]["url"] or "").strip().rstrip("/")
+        if not raw_url.startswith(("http://", "https://")):
+            return {
+                "ok": False,
+                "service": req.service,
+                "url": raw_url,
+                "status_code": None,
+                "latency_ms": 0,
+                "detail": "URL 必须以 http:// 或 https:// 开头",
+            }
+        if req.service == "mineru":
+            probe_url = f"{raw_url}/health"
+        elif req.service == "gemini_dock":
+            probe_url = f"{raw_url}/v1/health"
+        else:
+            probe_url = f"{raw_url}/models" if raw_url.endswith("/v1") else f"{raw_url}/v1/models"
+
+        t0 = time.monotonic()
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(5.0, connect=3.0),
+            "trust_env": not is_loopback_url(probe_url),
+        }
+        if extension_probe_transport is not None:
+            client_kwargs["transport"] = extension_probe_transport
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.get(probe_url)
+            latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+            ok = 200 <= resp.status_code < 300
+            return {
+                "ok": ok,
+                "service": req.service,
+                "url": raw_url,
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "detail": "连接正常" if ok else f"HTTP {resp.status_code}",
+            }
+        except httpx.HTTPError as exc:
+            latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+            return {
+                "ok": False,
+                "service": req.service,
+                "url": raw_url,
+                "status_code": None,
+                "latency_ms": latency_ms,
+                "detail": str(exc)[:200],
+            }
+
+    @app.get("/api/desk/tracked")
+    async def list_tracked(include_disabled: bool = False) -> dict[str, Any]:
+        return {"items": store.list_tracked_companies(include_disabled=include_disabled)}
+
+    @app.post("/api/desk/tracked")
+    async def create_or_update_tracked(req: UpsertTrackedCompanyRequest) -> dict[str, Any]:
+        norm = normalize_symbol_to_canonical(req.symbol)
+        if norm:
+            canon, cli_sym, mkt = norm
+        else:
+            raw_sym = req.symbol.strip()
+            if not raw_sym:
+                raise HTTPException(status_code=400, detail="标的代码不能为空")
+            canon = raw_sym.lower()
+            cli_sym = raw_sym
+            mkt = req.market.strip().upper()
+        item = store.upsert_tracked_company(
+            canonical_code=canon,
+            symbol=cli_sym,
+            name=(req.name or cli_sym).strip(),
+            market=(req.market or mkt).strip().upper(),
+            tier=req.tier,
+            tracking_enabled=req.tracking_enabled,
+            next_report_date=req.next_report_date,
+            next_period=req.next_period,
+            notes=req.notes,
+            source="manual",
+        )
+        return {"item": item}
+
+    @app.patch("/api/desk/tracked/{code}")
+    async def patch_tracked(code: str, req: PatchTrackedCompanyRequest) -> dict[str, Any]:
+        existing = store.get_tracked_company(code)
+        if existing is None:
+            norm = normalize_symbol_to_canonical(code)
+            existing = store.get_tracked_company(norm[0]) if norm else None
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"未找到跟踪标的：{code}")
+        item = store.upsert_tracked_company(
+            canonical_code=existing["canonical_code"],
+            symbol=existing["symbol"],
+            name=req.name if req.name is not None else existing["name"],
+            market=existing["market"],
+            tier=req.tier,
+            tracking_enabled=req.tracking_enabled,
+            next_report_date=req.next_report_date,
+            next_period=req.next_period,
+            notes=req.notes,
+            source="manual",
+        )
+        return {"item": item}
+
+    @app.delete("/api/desk/tracked/{code}")
+    async def remove_tracked(code: str) -> dict[str, Any]:
+        ok = store.delete_tracked_company(code)
+        if not ok:
+            norm = normalize_symbol_to_canonical(code)
+            if norm:
+                ok = store.delete_tracked_company(norm[0])
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"未找到跟踪标的：{code}")
+        return {"ok": True, "deleted": code}
+
     @app.get("/api/config")
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
@@ -996,8 +1218,11 @@ def create_app(
                 "llm_provider_templates": LLM_PROVIDER_TEMPLATES,
                 "gemini_model_options": GEMINI_MODEL_OPTIONS,
                 "t3_model_catalog": cfg.t3_model_catalog,
-                "pi_model_catalog": load_pi_model_catalog(cfg.pi_auth_file),
-                "pi_available_skills": list_available_invest_skills(cfg.invest_skills_dir),
+                "pi_model_catalog": load_pi_model_catalog(cfg.pi_auth_file, include_magpie=cfg.magpie_enabled),
+                "pi_available_skills": list_available_invest_skills(
+                    cfg.invest_skills_dir,
+                    extra_dirs=[cfg.builtin_skills_dir],
+                ),
                 "pi_thinking_options": list(PI_THINKING_OPTIONS),
                 "wiki_presets": [
                     {"id": k, "label": v["label"], "prompt": v["prompt"]}
@@ -1031,7 +1256,7 @@ def create_app(
         protocol = ((req.protocol or "") or (stored["protocol"] if stored else "pi")).strip()
         clear_key = bool(getattr(req, "clear_api_key", False))
         raw_key = (req.api_key or "").strip()
-        if clear_key or protocol in ("pi", "t3", "gemini_dock"):
+        if clear_key or protocol in ("t3", "gemini_dock"):
             effective_key = ""
         elif raw_key:
             effective_key = raw_key
@@ -3502,6 +3727,14 @@ def bind_listen_sockets(endpoints: Sequence[tuple[str, int]]) -> list[socket.soc
 
 def main() -> None:
     import sys as _sys
+
+    if len(_sys.argv) >= 2 and _sys.argv[1] == "wiki":
+        raise SystemExit(run_wiki_cli(_sys.argv[2:]))
+
+    if len(_sys.argv) >= 2 and _sys.argv[1] in ("research", "inbox", "data"):
+        from .cli_client import run_service_cli
+
+        raise SystemExit(run_service_cli(_sys.argv[1:]))
 
     if len(_sys.argv) >= 2 and _sys.argv[1] == "curate-sessions":
         cp = argparse.ArgumentParser(prog="ai-desk curate-sessions", description="Run nightly QA session curator")

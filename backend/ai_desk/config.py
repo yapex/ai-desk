@@ -20,11 +20,32 @@ DEFAULT_GEMINI_DOCK_URL = "http://127.0.0.1:8790"
 DEFAULT_GEMINI_DOCK_APP_ID = "ai_desk"
 DEFAULT_GEMINI_DOCK_LANE = os.environ.get("AI_DESK_GEMINI_DOCK_LANE", "wiki_desk").strip() or "wiki_desk"
 DEFAULT_MINERU_SERVICE_URL = "http://127.0.0.1:8792"
+DEFAULT_MAGPIE_BASE_URL = "http://127.0.0.1:3425/v1"
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
+DEFAULT_PROD_VAULT_PATH = "/Users/Shared/workspace/yapex_ob"
 DEFAULT_PI_PROVIDER = "google-ai-ultra"
 DEFAULT_PI_MODEL = "gemini-helium"
 DEFAULT_PI_THINKING = "xhigh"
 DEFAULT_PI_FALLBACK_PROVIDER = "magpie"
 DEFAULT_PI_FALLBACK_MODEL = "google/models/gemini-4-helium"
+DEFAULT_PI_API_STYLE = "openai-completions"
+
+PI_API_STYLES: tuple[str, ...] = (
+    "openai-completions",
+    "openai-responses",
+    "anthropic-messages",
+    "google-generative-ai",
+)
+
+PI_PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "xai": ("XAI_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+}
 
 
 def _env(ai_key: str, legacy_key: str | None = None, default: str = "") -> str:
@@ -43,6 +64,18 @@ def _env_opt(ai_key: str, legacy_key: str | None = None) -> str | None:
     if legacy_key and legacy_key in os.environ:
         return os.environ[legacy_key]
     return None
+
+
+def _env_bool(ai_key: str, legacy_key: str | None = None, default: bool = True) -> bool:
+    raw = _env_opt(ai_key, legacy_key)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ("0", "false", "no", "off", "disabled"):
+        return False
+    if val in ("1", "true", "yes", "on", "enabled"):
+        return True
+    return default
 
 
 def _default_mineru_service_url() -> str:
@@ -107,6 +140,9 @@ DEFAULT_PI_AGENT_CONFIG: dict[str, Any] = {
     "provider": DEFAULT_PI_PROVIDER,
     "model": DEFAULT_PI_MODEL,
     "thinking": DEFAULT_PI_THINKING,
+    "api_key": "",
+    "base_url": "",
+    "api_style": DEFAULT_PI_API_STYLE,
     "fallback_provider": DEFAULT_PI_FALLBACK_PROVIDER,
     "fallback_model": DEFAULT_PI_FALLBACK_MODEL,
     "auto_fallback": True,
@@ -126,6 +162,7 @@ _INVEST_SKILL_LABELS: dict[str, str] = {
     "earnings-call-transcript": "财报电话会纪要",
     "retail-store-economics": "零售单店经济模型",
     "drawdown-triage": "历史回撤王子落难筛查",
+    "llm-wiki": "原生 LLM Wiki 引擎（llm-wiki）",
 }
 
 LLM_PROVIDER_TEMPLATES: list[dict[str, Any]] = [
@@ -385,12 +422,18 @@ def load_t3_model_catalog() -> list[dict[str, Any]]:
     return default_t3_model_catalog()
 
 
-def load_pi_model_catalog(auth_file: Path | None = None) -> list[dict[str, Any]]:
-    """Return available Pi Agent providers & models (google-ai-ultra + local ~/.pi/agent/models.json)."""
+def load_pi_model_catalog(
+    auth_file: Path | None = None,
+    *,
+    include_magpie: bool = True,
+) -> list[dict[str, Any]]:
+    """Return available Pi Agent providers & models (OAuth, standard API providers, and local models.json)."""
     catalog: list[dict[str, Any]] = [
         {
             "provider": "google-ai-ultra",
-            "label": "Google AI Ultra（OAuth 7天授权）",
+            "label": "Google AI Ultra（OAuth 7天授权·可选）",
+            "requires_api_key": False,
+            "env_key": "",
             "models": [
                 {"id": "gemini-helium", "label": "Gemini Helium（推荐极速）"},
                 {"id": "gemini-4-neon", "label": "Gemini 4 Neon（强推理）"},
@@ -398,13 +441,69 @@ def load_pi_model_catalog(auth_file: Path | None = None) -> list[dict[str, Any]]
                 {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon"},
                 {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite"},
             ],
-        }
+        },
+        {
+            "provider": "google",
+            "label": "Google Gemini API（API Key / Ultra 赠额）",
+            "requires_api_key": True,
+            "env_key": "GEMINI_API_KEY",
+            "models": [
+                {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
+                {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+                {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash Lite"},
+            ],
+        },
+        {
+            "provider": "anthropic",
+            "label": "Anthropic Claude（API Key）",
+            "requires_api_key": True,
+            "env_key": "ANTHROPIC_API_KEY",
+            "models": [
+                {"id": "claude-sonnet-4-20250514", "label": "Claude Sonnet 4"},
+                {"id": "claude-3-7-sonnet-latest", "label": "Claude 3.7 Sonnet"},
+                {"id": "claude-3-5-haiku-latest", "label": "Claude 3.5 Haiku"},
+            ],
+        },
+        {
+            "provider": "openai",
+            "label": "OpenAI（API Key）",
+            "requires_api_key": True,
+            "env_key": "OPENAI_API_KEY",
+            "models": [
+                {"id": "gpt-4.1", "label": "GPT-4.1"},
+                {"id": "gpt-4o", "label": "GPT-4o"},
+                {"id": "gpt-4o-mini", "label": "GPT-4o Mini"},
+                {"id": "o3-mini", "label": "o3-mini"},
+            ],
+        },
+        {
+            "provider": "deepseek",
+            "label": "DeepSeek（API Key）",
+            "requires_api_key": True,
+            "env_key": "DEEPSEEK_API_KEY",
+            "models": [
+                {"id": "deepseek-chat", "label": "DeepSeek Chat"},
+                {"id": "deepseek-reasoner", "label": "DeepSeek Reasoner"},
+            ],
+        },
+        {
+            "provider": "openrouter",
+            "label": "OpenRouter（多模型聚合 Key）",
+            "requires_api_key": True,
+            "env_key": "OPENROUTER_API_KEY",
+            "models": [
+                {"id": "google/gemini-2.5-pro", "label": "Gemini 2.5 Pro (OR)"},
+                {"id": "anthropic/claude-sonnet-4", "label": "Claude Sonnet 4 (OR)"},
+                {"id": "openai/gpt-4.1", "label": "GPT-4.1 (OR)"},
+                {"id": "deepseek/deepseek-chat-v3-0324", "label": "DeepSeek V3 (OR)"},
+            ],
+        },
     ]
-    seen_providers: set[str] = {"google-ai-ultra"}
+    seen_providers: set[str] = {c["provider"] for c in catalog}
 
     base_dir = Path(auth_file).parent if auth_file is not None else (Path.home() / ".pi" / "agent")
     models_json = base_dir / "models.json"
-    loaded_extra = False
+    loaded_magpie = False
     if models_json.is_file():
         try:
             raw = json.loads(models_json.read_text(encoding="utf-8"))
@@ -412,6 +511,8 @@ def load_pi_model_catalog(auth_file: Path | None = None) -> list[dict[str, Any]]
             if isinstance(provs, dict):
                 for pname, pval in provs.items():
                     if not isinstance(pval, dict) or pname in seen_providers:
+                        continue
+                    if pname == "magpie" and not include_magpie:
                         continue
                     ms = [
                         {
@@ -425,20 +526,31 @@ def load_pi_model_catalog(auth_file: Path | None = None) -> list[dict[str, Any]]
                         continue
                     seen_providers.add(pname)
                     label = (
-                        "Magpie（本机免Key路由组·推荐备用）"
+                        "Magpie（本机免Key路由组·可选）"
                         if pname == "magpie"
                         else pname
                     )
-                    catalog.append({"provider": pname, "label": label, "models": ms})
-                    loaded_extra = True
+                    catalog.append(
+                        {
+                            "provider": pname,
+                            "label": label,
+                            "requires_api_key": False,
+                            "env_key": "",
+                            "models": ms,
+                        }
+                    )
+                    if pname == "magpie":
+                        loaded_magpie = True
         except (OSError, json.JSONDecodeError):
             pass
 
-    if not loaded_extra and "magpie" not in seen_providers:
+    if include_magpie and not loaded_magpie and "magpie" not in seen_providers:
         catalog.append(
             {
                 "provider": "magpie",
-                "label": "Magpie（本机免Key路由组·推荐备用）",
+                "label": "Magpie（本机免Key路由组·可选）",
+                "requires_api_key": False,
+                "env_key": "",
                 "models": [
                     {"id": "google/models/gemini-4-helium", "label": "Gemini 4 Helium（Magpie）"},
                     {"id": "group/senior", "label": "group/senior（深度路由组）"},
@@ -450,11 +562,13 @@ def load_pi_model_catalog(auth_file: Path | None = None) -> list[dict[str, Any]]
     return catalog
 
 
-def list_available_invest_skills(invest_skills_dir: Path) -> list[dict[str, str]]:
-    """Scan local invest-skills directory for mountable SKILL.md folders."""
+def list_available_invest_skills(
+    invest_skills_dir: Path,
+    extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+) -> list[dict[str, str]]:
+    """Scan local invest-skills and optional built-in skill directories for SKILL.md folders."""
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    root = Path(invest_skills_dir)
 
     for skill_name in DEFAULT_INVEST_SKILLS:
         seen.add(skill_name)
@@ -466,7 +580,10 @@ def list_available_invest_skills(invest_skills_dir: Path) -> list[dict[str, str]
             }
         )
 
-    if root.is_dir():
+    for base in (invest_skills_dir, *(extra_dirs or ())):
+        root = Path(base)
+        if not root.is_dir():
+            continue
         for child in sorted(root.iterdir()):
             if not child.is_dir() or child.name in seen or child.name.startswith("."):
                 continue
@@ -480,6 +597,62 @@ def list_available_invest_skills(invest_skills_dir: Path) -> list[dict[str, str]
                     }
                 )
     return out
+
+
+def _build_known_or_generic_wiki_profile(
+    wiki_dir: Path,
+    *,
+    sort_order: int,
+    has_buffett: bool = False,
+) -> dict[str, Any]:
+    wid = wiki_dir.name
+    resolved = str(wiki_dir.resolve())
+    if wid == "yapex_ob":
+        return {
+            "id": "yapex_ob",
+            "name": "投研与认知库 (yapex_ob)",
+            "root_path": resolved,
+            "entry_page": "index.md",
+            "schema_page": "SCHEMA.md",
+            "agents_page": "AGENTS.md",
+            "log_page": "log.md",
+            "pinned_pages": ["index.md", "追踪台账.md", "定时任务台账.md", "SCHEMA.md", "log.md"],
+            "include_top": [],
+            "linked_wiki_ids": ["warren_buffett_wiki"] if has_buffett else [],
+            "sort_order": sort_order,
+        }
+    if wid == "warren_buffett_wiki":
+        return {
+            "id": "warren_buffett_wiki",
+            "name": "巴菲特知识库 (Buffett Wiki)",
+            "root_path": resolved,
+            "entry_page": "index.md",
+            "schema_page": "SCHEMA.md",
+            "agents_page": "",
+            "log_page": "wiki/log.md",
+            "pinned_pages": ["index.md", "SCHEMA.md", "wiki/log.md", "README.md"],
+            "include_top": ["index.md", "SCHEMA.md", "README.md", "log.md", "wiki", "raw", "docs"],
+            "linked_wiki_ids": [],
+            "sort_order": sort_order,
+        }
+    entry_page = "index.md" if (wiki_dir / "index.md").is_file() else ("README.md" if (wiki_dir / "README.md").is_file() else "")
+    schema_page = "SCHEMA.md" if (wiki_dir / "SCHEMA.md").is_file() else ""
+    agents_page = "AGENTS.md" if (wiki_dir / "AGENTS.md").is_file() else ""
+    log_page = "log.md" if (wiki_dir / "log.md").is_file() else ("wiki/log.md" if (wiki_dir / "wiki" / "log.md").is_file() else "")
+    pinned = [p for p in (entry_page, schema_page, log_page) if p]
+    return {
+        "id": wid,
+        "name": wid,
+        "root_path": resolved,
+        "entry_page": entry_page or "index.md",
+        "schema_page": schema_page,
+        "agents_page": agents_page,
+        "log_page": log_page,
+        "pinned_pages": pinned,
+        "include_top": [],
+        "linked_wiki_ids": [],
+        "sort_order": sort_order,
+    }
 
 
 def default_wiki_profiles() -> list[dict[str, Any]]:
@@ -496,6 +669,35 @@ def default_wiki_profiles() -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             return []
 
+    wikis_root_raw = _env("AI_DESK_WIKIS_ROOT", "WIKI_DESK_WIKIS_ROOT").strip()
+    if wikis_root_raw:
+        root_dir = Path(wikis_root_raw).expanduser()
+        if _env_bool("AI_DESK_AUTO_INIT_PLAYGROUND", default=False):
+            from .wiki_engine import ensure_playground_wiki
+
+            ensure_playground_wiki(root_dir)
+        if root_dir.is_dir():
+            children = [
+                c
+                for c in sorted(root_dir.iterdir(), key=lambda p: p.name.lower())
+                if c.is_dir()
+                and not c.name.startswith(".")
+                and (
+                    (c / "index.md").is_file()
+                    or (c / "SCHEMA.md").is_file()
+                    or (c / "README.md").is_file()
+                    or (c / ".git").exists()
+                )
+            ]
+            has_buffett = any(c.name == "warren_buffett_wiki" for c in children)
+            # Keep yapex_ob first if present
+            children.sort(key=lambda p: (0 if p.name == "yapex_ob" else (1 if p.name == "warren_buffett_wiki" else 2), p.name.lower()))
+            return [
+                _build_known_or_generic_wiki_profile(c, sort_order=idx, has_buffett=has_buffett)
+                for idx, c in enumerate(children)
+            ]
+        return []
+
     profiles: list[dict[str, Any]] = []
     workspace = Path.home() / "workspace"
 
@@ -503,36 +705,12 @@ def default_wiki_profiles() -> list[dict[str, Any]]:
     buffett_dir = workspace / "warren_buffett_wiki"
     if yapex_dir.is_dir():
         profiles.append(
-            {
-                "id": "yapex_ob",
-                "name": "投研与认知库 (yapex_ob)",
-                "root_path": str(yapex_dir.resolve()),
-                "entry_page": "index.md",
-                "schema_page": "SCHEMA.md",
-                "agents_page": "AGENTS.md",
-                "log_page": "log.md",
-                "pinned_pages": ["index.md", "追踪台账.md", "定时任务台账.md", "SCHEMA.md", "log.md"],
-                "include_top": [],
-                "linked_wiki_ids": ["warren_buffett_wiki"] if buffett_dir.is_dir() else [],
-                "sort_order": 0,
-            }
+            _build_known_or_generic_wiki_profile(yapex_dir, sort_order=0, has_buffett=buffett_dir.is_dir())
         )
 
     if buffett_dir.is_dir():
         profiles.append(
-            {
-                "id": "warren_buffett_wiki",
-                "name": "巴菲特知识库 (Buffett Wiki)",
-                "root_path": str(buffett_dir.resolve()),
-                "entry_page": "index.md",
-                "schema_page": "SCHEMA.md",
-                "agents_page": "",
-                "log_page": "wiki/log.md",
-                "pinned_pages": ["index.md", "SCHEMA.md", "wiki/log.md", "README.md"],
-                "include_top": ["index.md", "SCHEMA.md", "README.md", "log.md", "wiki", "raw", "docs"],
-                "linked_wiki_ids": [],
-                "sort_order": 1,
-            }
+            _build_known_or_generic_wiki_profile(buffett_dir, sort_order=1, has_buffett=True)
         )
 
     return profiles
@@ -644,6 +822,13 @@ def _default_invest_skills_dir() -> Path:
     return Path.home() / "workspace" / "invest-skills" / "skills"
 
 
+def _default_builtin_skills_dir() -> Path:
+    env_dir = _env("AI_DESK_BUILTIN_SKILLS_DIR").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path(__file__).resolve().parents[2] / "skills"
+
+
 def _default_portfolio_tracking_path() -> Path:
     env_path = _env("AI_DESK_PORTFOLIO_TRACKING_PATH").strip()
     if env_path:
@@ -687,6 +872,23 @@ def _default_gemini_dock_archive_dir() -> Path:
     if env_dir:
         return Path(env_dir).expanduser()
     return Path.home() / "workspace" / "gemini-dock" / "sandbox" / "archive"
+
+
+def _default_prod_vault_path() -> Path:
+    env_path = _env("AI_DESK_PROD_VAULT_PATH", "WIKI_DESK_PROD_VAULT_PATH").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return Path(DEFAULT_PROD_VAULT_PATH)
+
+
+def _default_magpie_base_url() -> str:
+    explicit = _env("AI_DESK_MAGPIE_URL", "WIKI_DESK_MAGPIE_URL").strip()
+    return (explicit or DEFAULT_MAGPIE_BASE_URL).rstrip("/")
+
+
+def _default_ollama_base_url() -> str:
+    explicit = _env("AI_DESK_OLLAMA_URL", "WIKI_DESK_OLLAMA_URL").strip()
+    return (explicit or DEFAULT_OLLAMA_BASE_URL).rstrip("/")
 
 
 def _default_t3_attachments_dir() -> Path | None:
@@ -742,6 +944,9 @@ class Settings:
     pi_provider: str = field(default_factory=lambda: _env("AI_DESK_PI_PROVIDER", default=DEFAULT_PI_PROVIDER))
     pi_model: str = field(default_factory=lambda: _env("AI_DESK_PI_MODEL", default=DEFAULT_PI_MODEL))
     pi_thinking: str = field(default_factory=lambda: _env("AI_DESK_PI_THINKING", default=DEFAULT_PI_THINKING))
+    pi_api_key: str = field(default_factory=lambda: _env("AI_DESK_PI_API_KEY", default=""))
+    pi_base_url: str = field(default_factory=lambda: _env("AI_DESK_PI_BASE_URL", default=""))
+    pi_api_style: str = field(default_factory=lambda: _env("AI_DESK_PI_API_STYLE", default=DEFAULT_PI_API_STYLE))
     pi_fallback_provider: str = field(
         default_factory=lambda: _env("AI_DESK_PI_FALLBACK_PROVIDER", default=DEFAULT_PI_FALLBACK_PROVIDER)
     )
@@ -752,6 +957,15 @@ class Settings:
         default_factory=lambda: float(_env("AI_DESK_PI_HEARTBEAT_TIMEOUT_SEC", default="180.0"))
     )
     zg_bin: str = field(default_factory=_default_zg_bin)
+    gemini_dock_enabled: bool = field(
+        default_factory=lambda: _env_bool("AI_DESK_ENABLE_GEMINIDOCK", "WIKI_DESK_ENABLE_GEMINIDOCK", default=True)
+    )
+    magpie_enabled: bool = field(
+        default_factory=lambda: _env_bool("AI_DESK_ENABLE_MAGPIE", "WIKI_DESK_ENABLE_MAGPIE", default=True)
+    )
+    magpie_base_url: str = field(default_factory=_default_magpie_base_url)
+    ollama_base_url: str = field(default_factory=_default_ollama_base_url)
+    prod_vault_path: Path = field(default_factory=_default_prod_vault_path)
     gemini_dock_url: str = field(default_factory=_default_gemini_dock_url)
     gemini_dock_reserve_sec: float = field(
         default_factory=lambda: float(_env("AI_DESK_GEMINI_DOCK_RESERVE_SEC", "WIKI_DESK_GEMINI_DOCK_RESERVE_SEC", "0.0"))
@@ -765,6 +979,7 @@ class Settings:
     invest_db_dir: Path = field(default_factory=_default_invest_db_dir)
     data_pipeline_dir: Path = field(default_factory=_default_data_pipeline_dir)
     invest_skills_dir: Path = field(default_factory=_default_invest_skills_dir)
+    builtin_skills_dir: Path = field(default_factory=_default_builtin_skills_dir)
     portfolio_tracking_path: Path = field(default_factory=_default_portfolio_tracking_path)
     vic_dig_dir: Path = field(default_factory=_default_vic_dig_dir)
     sec_tickers_cache_path: Path = field(default_factory=_default_sec_tickers_cache_path)
@@ -773,6 +988,12 @@ class Settings:
     gemini_dock_archive_dir: Path = field(default_factory=_default_gemini_dock_archive_dir)
     writeback_trigger_hooks: bool = field(
         default_factory=lambda: _env("AI_DESK_WRITEBACK_TRIGGER_HOOKS", "WIKI_DESK_WRITEBACK_TRIGGER_HOOKS", "1").strip() != "0"
+    )
+    auto_init_playground: bool = field(
+        default_factory=lambda: _env_bool("AI_DESK_AUTO_INIT_PLAYGROUND", default=False)
+    )
+    legacy_ob_wiki_enabled: bool = field(
+        default_factory=lambda: _env_bool("AI_DESK_LEGACY_OB_WIKI", default=True)
     )
     inbox_history_limit: int = field(
         default_factory=lambda: int(_env("AI_DESK_INBOX_HISTORY_LIMIT", "WIKI_DESK_INBOX_HISTORY_LIMIT", "20"))
@@ -798,11 +1019,13 @@ class Settings:
         self.invest_db_dir = Path(self.invest_db_dir).expanduser().resolve()
         self.data_pipeline_dir = Path(self.data_pipeline_dir).expanduser().resolve()
         self.invest_skills_dir = Path(self.invest_skills_dir).expanduser().resolve()
+        self.builtin_skills_dir = Path(self.builtin_skills_dir).expanduser().resolve()
         self.portfolio_tracking_path = Path(self.portfolio_tracking_path).expanduser()
         self.vic_dig_dir = Path(self.vic_dig_dir).expanduser()
         self.sec_tickers_cache_path = Path(self.sec_tickers_cache_path).expanduser()
         self.ob_wiki_scripts_dir = Path(self.ob_wiki_scripts_dir).expanduser().resolve()
         self.gemini_dock_archive_dir = Path(self.gemini_dock_archive_dir).expanduser().resolve()
+        self.prod_vault_path = Path(self.prod_vault_path).expanduser().resolve()
         if not (self.t3_project or "").strip():
             env_t3_proj = (
                 _env("AI_DESK_T3_PROJECT", "WIKI_DESK_T3_PROJECT")
@@ -858,3 +1081,78 @@ class Settings:
     @property
     def research_runs_dir(self) -> Path:
         return self.data_dir / "research_runs"
+
+
+def parse_host_path_map() -> list[tuple[str, str]]:
+    """Parse AI_DESK_HOST_PATH_MAP='host=container;...' and AI_DESK_HOST_DATA_ROOT into (host, container) prefix pairs."""
+    pairs: list[tuple[str, str]] = []
+    raw_map = _env("AI_DESK_HOST_PATH_MAP", "WIKI_DESK_HOST_PATH_MAP").strip()
+    if raw_map:
+        for entry in raw_map.split(";"):
+            if "=" not in entry:
+                continue
+            host_p, cont_p = entry.split("=", 1)
+            h_clean = host_p.strip().replace("\\", "/").rstrip("/")
+            c_clean = cont_p.strip().replace("\\", "/").rstrip("/")
+            if h_clean and c_clean:
+                pairs.append((h_clean, c_clean))
+    host_data_root = (
+        _env("AI_DESK_HOST_DATA_ROOT", "WIKI_DESK_HOST_DATA_ROOT").strip()
+        or _env("AI_DESK_DATA_ROOT").strip()
+    ).replace("\\", "/").rstrip("/")
+    if host_data_root.startswith("/") and host_data_root != "/data" and not any(c == "/data" for _, c in pairs):
+        pairs.append((host_data_root, "/data"))
+    return pairs
+
+
+def map_host_to_container_path(raw_path: str) -> str:
+    """Rewrite configured host path prefixes into container paths (longest host prefix first)."""
+    s = (raw_path or "").strip()
+    if not s:
+        return ""
+    s_norm = s.replace("\\", "/")
+    pairs = sorted(parse_host_path_map(), key=lambda item: len(item[0]), reverse=True)
+    for host_p, cont_p in pairs:
+        if s_norm == host_p:
+            return cont_p
+        if s_norm.startswith(host_p + "/"):
+            return cont_p + s_norm[len(host_p) :]
+    return s_norm
+
+
+def map_container_to_host_path(raw_path: str) -> str:
+    """Rewrite configured container path prefixes into host paths (longest container prefix first)."""
+    s = (raw_path or "").strip()
+    if not s:
+        return ""
+    s_norm = s.replace("\\", "/")
+    pairs = sorted(parse_host_path_map(), key=lambda item: len(item[1]), reverse=True)
+    for host_p, cont_p in pairs:
+        if s_norm == cont_p:
+            return host_p
+        if s_norm.startswith(cont_p + "/"):
+            return host_p + s_norm[len(cont_p) :]
+    return s_norm
+
+
+def resolve_geminidock_archive_dir(settings: Settings, raw_archive_dir: str) -> str:
+    """Translate a host-returned GeminiDock archive_dir into a readable local/container path."""
+    s = (raw_archive_dir or "").strip()
+    if not s:
+        return ""
+    mapped = map_host_to_container_path(s)
+    try:
+        if Path(mapped).is_dir():
+            return mapped
+    except OSError:
+        pass
+    name = Path(mapped.rstrip("/\\")).name
+    if name and name not in (".", "..") and "/" not in name and "\\" not in name:
+        try:
+            archive_root = settings.gemini_dock_archive_dir.resolve()
+            cand = (archive_root / name).resolve()
+            if cand.is_relative_to(archive_root) and cand.is_dir():
+                return str(cand)
+        except OSError:
+            pass
+    return mapped

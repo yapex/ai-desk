@@ -8,6 +8,10 @@ import type {
   CuratorStatusResponse,
   DeskIntentResponse,
   DeskRadarResponse,
+  ExtensionEntry,
+  ExtensionProbeResult,
+  ExtensionServiceKey,
+  ExtensionsResponse,
   FilingAnnotation,
   FilingAnnotationsResponse,
   FilingCatalogCompany,
@@ -36,6 +40,7 @@ import type {
   QAThread,
   ReaderPrefs,
   ResearchRunRecord,
+  TrackedCompany,
   VicCatalogCounts,
   VicCatalogItem,
   VicCatalogResponse,
@@ -837,5 +842,64 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
+    }),
+
+  getExtensions: () => reqJson<ExtensionsResponse>('/api/extensions'),
+
+  updateExtensions: (payload: Partial<Record<ExtensionServiceKey, Partial<ExtensionEntry>>>) =>
+    reqJson<ExtensionsResponse>('/api/extensions', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  probeExtension: (service: ExtensionServiceKey, url = '') =>
+    reqJson<ExtensionProbeResult>('/api/extensions/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ service, url }),
+    }),
+
+  listTrackedCompanies: (includeDisabled = true) =>
+    reqJson<{ items: TrackedCompany[] }>(
+      `/api/desk/tracked?include_disabled=${includeDisabled ? 'true' : 'false'}`
+    ),
+
+  upsertTrackedCompany: (payload: {
+    symbol: string
+    name?: string
+    market?: string
+    tier?: string
+    tracking_enabled?: boolean
+    next_report_date?: string
+    next_period?: string
+    notes?: string
+  }) =>
+    reqJson<{ item: TrackedCompany }>('/api/desk/tracked', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  patchTrackedCompany: (
+    code: string,
+    payload: Partial<{
+      name: string
+      tier: string
+      tracking_enabled: boolean
+      next_report_date: string
+      next_period: string
+      notes: string
+    }>
+  ) =>
+    reqJson<{ item: TrackedCompany }>(`/api/desk/tracked/${encodeURIComponent(code)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTrackedCompany: (code: string) =>
+    reqJson<{ ok: boolean; deleted: string }>(`/api/desk/tracked/${encodeURIComponent(code)}`, {
+      method: 'DELETE',
     }),
 }

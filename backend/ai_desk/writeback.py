@@ -19,6 +19,13 @@ from .config import Settings
 from .db import DeskStore
 from .llm import complete_llm_prompt, extract_json_from_llm
 from .qa_visuals import read_qa_visual_html, sync_thread_t3_visuals
+from .wiki_engine import (
+    save_wiki_asset,
+    write_wiki_idea,
+    write_wiki_mp,
+    write_wiki_page,
+    write_wiki_report,
+)
 from .wiki_index import (
     WikiIndexManager,
     WikiIndexSnapshot,
@@ -207,7 +214,7 @@ def _is_git_repo_sync(root: Path) -> bool:
 def detect_wiki_adapter(settings: Settings, wiki: dict[str, Any]) -> str:
     root = Path(wiki["root_path"]).expanduser().resolve()
     wid = str(wiki.get("id") or "").strip().lower()
-    has_ob_cli = (settings.ob_wiki_scripts_dir / "wiki.py").is_file()
+    has_ob_cli = settings.legacy_ob_wiki_enabled and (settings.ob_wiki_scripts_dir / "wiki.py").is_file()
     if has_ob_cli:
         if wid == "yapex_ob":
             return "yapex_ob"
@@ -221,6 +228,13 @@ def detect_wiki_adapter(settings: Settings, wiki: dict[str, Any]) -> str:
                 pass
     if wid == "warren_buffett_wiki" or (root / "wiki" / "log.md").is_file():
         return "warren_buffett"
+    if (
+        wid == "yapex_ob"
+        or (root / "entities").is_dir()
+        or (root / "raw" / "reports").is_dir()
+        or (root / "raw" / "ideas").is_dir()
+    ):
+        return "native_wiki"
     return "generic"
 
 
@@ -477,7 +491,7 @@ def _preview_target_relpath(
     today_compact = date.today().strftime("%Y%m%d")
     today_iso = date.today().isoformat()
 
-    if adapter == "yapex_ob":
+    if adapter in ("yapex_ob", "native_wiki"):
         if intent == "raw":
             if page_type == "report" and company.strip():
                 comp = _sanitize_filename(company)
@@ -699,12 +713,32 @@ def _copy_thread_visuals_to_wiki(
     root: Path,
     adapter: str,
     visuals: list[dict[str, Any]],
+    *,
+    company: str = "",
 ) -> dict[str, tuple[str, str]]:
     if not visuals:
         return {}
+    copied: dict[str, tuple[str, str]] = {}
+    if adapter == "native_wiki":
+        for item in visuals:
+            vid = str(item.get("id") or "").strip()
+            if not vid:
+                continue
+            raw_bytes = read_qa_visual_html(settings, vid)
+            if raw_bytes is None:
+                continue
+            title = str(item.get("title") or "交互图表").strip() or "交互图表"
+            rel = save_wiki_asset(
+                root,
+                content=raw_bytes,
+                name=f"qa-visual-{vid}",
+                ext=".html",
+                company=company,
+            )
+            copied[vid] = (rel, title)
+        return copied
     rel_dir = "wiki/assets/qa-visuals" if adapter == "warren_buffett" else "assets/qa-visuals"
     dest_dir = root / rel_dir
-    copied: dict[str, tuple[str, str]] = {}
     for item in visuals:
         vid = str(item.get("id") or "").strip()
         if not vid:
@@ -1374,7 +1408,7 @@ def _snapshot_file_texts(root: Path, rel_paths: tuple[str, ...]) -> dict[str, st
 def _build_yapex_ob_env(settings: Settings, root: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["OBSIDIAN_VAULT_PATH"] = str(root)
-    prod_vault = Path("/Users/Shared/workspace/yapex_ob").resolve()
+    prod_vault = settings.prod_vault_path.resolve()
     if not settings.writeback_trigger_hooks or root.resolve() != prod_vault:
         iso_home = settings.data_dir / ".isolated_home"
         iso_home.mkdir(parents=True, exist_ok=True)
@@ -1680,6 +1714,53 @@ def _apply_buffett_write_sync(
     return touched
 
 
+def _apply_native_wiki_write_sync(
+    root: Path,
+    *,
+    intent: str,
+    title: str,
+    page_type: str,
+    category: str,
+    company: str,
+    target_name: str,
+    tags: list[str],
+    sources: list[str],
+    summary: str,
+    markdown: str,
+    fixed_name: str = "",
+) -> list[str]:
+    if intent == "raw":
+        if page_type == "mp":
+            return write_wiki_mp(root, title=title, markdown=markdown, tags=tags, sources=sources)
+        if page_type == "report" and company.strip():
+            return write_wiki_report(
+                root,
+                company=company,
+                title=title,
+                markdown=markdown,
+                tags=tags,
+                sources=sources,
+                fixed_name=fixed_name,
+            )
+        return write_wiki_idea(
+            root,
+            title=title,
+            category=category,
+            markdown=markdown,
+            tags=tags,
+            sources=sources,
+        )
+    return write_wiki_page(
+        root,
+        page_type=page_type,
+        name=target_name or title,
+        markdown=markdown,
+        tags=tags,
+        sources=sources,
+        summary=summary,
+    )
+
+
 def _apply_generic_write_sync(
     root: Path,
     wiki: dict[str, Any],
@@ -1840,6 +1921,7 @@ async def apply_writeback(
                             root,
                             adapter,
                             thread_visuals,
+                            company=company,
                         )
                     done_msgs = [
                         m
@@ -1911,6 +1993,35 @@ async def apply_writeback(
                         (p for p in tr_written if p.endswith(".md") and p not in ("index.md", "log.md")),
                         "",
                     )
+                elif adapter == "native_wiki":
+                    tr_md = render_verbatim_thread_markdown(
+                        thread_obj,
+                        transcript_rel_path=f"raw/ideas/对话产出/{_sanitize_filename(tr_title)}.md",
+                        visual_rel_by_id=copied_visuals,
+                        current_root=root,
+                        ir_materials_dir=settings.ir_materials_dir,
+                        other_wikis=other_wikis,
+                        current_wiki_id=wiki_id,
+                    )
+                    tr_written = await asyncio.to_thread(
+                        _apply_native_wiki_write_sync,
+                        root,
+                        intent="raw",
+                        title=tr_title,
+                        page_type="idea",
+                        category="对话产出",
+                        company="",
+                        target_name=tr_title,
+                        tags=clean_tags,
+                        sources=clean_sources,
+                        summary=f"{clean_title} 完整对话实录",
+                        markdown=tr_md,
+                    )
+                    transcript_touched = tr_written
+                    transcript_rel = next(
+                        (p for p in tr_written if p.endswith(".md") and p not in ("index.md", "log.md")),
+                        "",
+                    )
                 else:
                     tr_rel = (
                         f"raw/other/{today_iso}-{_sanitize_filename(tr_title)}.md"
@@ -1958,6 +2069,21 @@ async def apply_writeback(
             if adapter == "yapex_ob":
                 main_touched = await _apply_yapex_ob_write(
                     settings,
+                    root,
+                    intent=eff_intent,
+                    title=clean_title,
+                    page_type=page_type,
+                    category=category,
+                    company=company,
+                    target_name=target_name or clean_title,
+                    tags=clean_tags,
+                    sources=clean_sources,
+                    summary=summary,
+                    markdown=clean_body,
+                )
+            elif adapter == "native_wiki":
+                main_touched = await asyncio.to_thread(
+                    _apply_native_wiki_write_sync,
                     root,
                     intent=eff_intent,
                     title=clean_title,

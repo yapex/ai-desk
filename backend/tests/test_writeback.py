@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from ai_desk.config import Settings
@@ -141,7 +143,12 @@ def _setup_client(tmp_path: Path, wikis: list[dict[str, Any]], monkeypatch) -> t
     data_dir = tmp_path / "state"
     monkeypatch.setenv("WIKI_DESK_DATA_DIR", str(data_dir))
     monkeypatch.setenv("WIKI_DESK_WIKIS_JSON", json.dumps(wikis))
-    scripts_dir = Path("/Users/yapex/workspace/yapex-skills/ob-wiki/scripts")
+    scripts_dir = Path(
+        os.environ.get("AI_DESK_OB_WIKI_SCRIPTS_DIR")
+        or (Path.home() / "workspace" / "yapex-skills" / "ob-wiki" / "scripts")
+    )
+    if any(w.get("id") == "yapex_ob" for w in wikis) and not (scripts_dir / "wiki.py").is_file():
+        pytest.skip("optional legacy ob-wiki CLI not installed")
     cfg = Settings(
         data_dir=data_dir,
         ob_wiki_scripts_dir=scripts_dir,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -34,7 +35,7 @@ class GeminiAPIError(LLMAPIError):
     pass
 
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "host.docker.internal"})
 _CLIENT_POOL: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[bool, httpx.AsyncClient]] = (
     WeakKeyDictionary()
 )
@@ -48,7 +49,14 @@ def is_loopback_url(url: str) -> bool:
         host = (urlparse(raw).hostname or "").strip().lower()
     except ValueError:
         return False
-    return host in _LOOPBACK_HOSTS
+    if host in _LOOPBACK_HOSTS:
+        return True
+    extra_raw = os.environ.get("AI_DESK_NO_PROXY_HOSTS", "").strip()
+    if extra_raw:
+        extra_hosts = {h.strip().lower() for h in extra_raw.split(",") if h.strip()}
+        if host in extra_hosts:
+            return True
+    return False
 
 
 def _build_client_kwargs(
@@ -569,6 +577,8 @@ async def test_llm_profile(
                     provider=provider,
                     model=model,
                     thinking="off",
+                    api_key=str(profile.get("api_key") or ""),
+                    base_url=str(profile.get("base_url") or ""),
                     no_tools=True,
                     no_session=True,
                     include_invest_redlines=False,
@@ -835,6 +845,8 @@ async def complete_llm_prompt(
                 provider=provider,
                 model=model,
                 thinking=thinking,
+                api_key=str(profile.get("api_key") or ""),
+                base_url=str(profile.get("base_url") or ""),
                 no_tools=True,
                 no_session=True,
                 include_invest_redlines=False,

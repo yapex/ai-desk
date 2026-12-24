@@ -32,8 +32,19 @@ import os, pathlib, plistlib
 
 src = pathlib.Path(os.environ["PLIST_SRC_VAL"])
 dst = pathlib.Path(os.environ["PLIST_DST_VAL"])
+home = os.environ["HOME"]
+
+def expand_home(val):
+    if isinstance(val, str):
+        return val.replace("__HOME__", home)
+    if isinstance(val, list):
+        return [expand_home(x) for x in val]
+    if isinstance(val, dict):
+        return {k: expand_home(v) for k, v in val.items()}
+    return val
+
 with src.open("rb") as fh:
-    data = plistlib.load(fh)
+    data = expand_home(plistlib.load(fh))
 data["WorkingDirectory"] = os.environ["ROOT_DIR_VAL"]
 env = dict(data.get("EnvironmentVariables") or {})
 env["AI_DESK_BIN"] = os.environ["AI_DESK_BIN_VAL"]

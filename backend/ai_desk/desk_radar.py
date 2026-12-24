@@ -8,7 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from .config import Settings
+from .config import Settings, resolve_geminidock_archive_dir
 from .ir_materials_qa import normalize_symbol_to_canonical
 from .vic_catalog import build_vic_catalog
 
@@ -200,7 +200,7 @@ def load_recent_research(
             if item.get("status") == "running":
                 deduped.append(item)
                 continue
-            arch_raw = str(item.get("archive_dir") or "").strip()
+            arch_raw = resolve_geminidock_archive_dir(settings, str(item.get("archive_dir") or "").strip())
             arch_key = ""
             if arch_raw:
                 try:
@@ -358,49 +358,85 @@ def _has_yapex_report(yapex_snapshot: Any | None, name: str, period: str) -> boo
     return False
 
 
+def estimate_next_earnings_window(
+    market: str,
+    *,
+    last_period: str = "",
+    today: date | None = None,
+) -> tuple[str, str]:
+    """Deterministically estimate next earnings report period and filing deadline date (CN/HK/US)."""
+    ref = today or date.today()
+    mkt = (market or "").strip().upper()
+    if mkt in ("HK", "港股"):
+        windows = (
+            (3, 31, f"{ref.year - 1}FY"),
+            (8, 31, f"{ref.year}H1"),
+            (15, 31, f"{ref.year}FY"),  # next year 03-31
+        )
+    elif mkt in ("CN", "A股", "SH", "SZ", "BJ"):
+        windows = (
+            (4, 30, f"{ref.year - 1}FY/Q1"),
+            (8, 31, f"{ref.year}H1"),
+            (10, 31, f"{ref.year}Q3"),
+            (16, 30, f"{ref.year}FY/Q1"),  # next year 04-30
+        )
+    else:
+        # US default (quarterly 10-Q/10-K approximate windows)
+        windows = (
+            (2, 28, f"{ref.year - 1}FY"),
+            (5, 15, f"{ref.year}Q1"),
+            (8, 15, f"{ref.year}Q2"),
+            (11, 15, f"{ref.year}Q3"),
+            (14, 28, f"{ref.year}FY"),  # next year 02-28
+        )
+
+    lp_norm = re.sub(r"[\s_\-]", "", (last_period or "").upper())
+    for month, day, period_lbl in windows:
+        yr = ref.year + (month - 1) // 12
+        mo = ((month - 1) % 12) + 1
+        est_dt = date(yr, mo, day)
+        if est_dt >= ref:
+            p_norm = re.sub(r"[\s_\-]", "", period_lbl.upper())
+            if lp_norm and p_norm == lp_norm:
+                continue
+            return period_lbl, est_dt.isoformat()
+    next_yr = ref.year + 1
+    if mkt in ("HK", "港股"):
+        return f"{ref.year}FY", date(next_yr, 3, 31).isoformat()
+    if mkt in ("CN", "A股", "SH", "SZ", "BJ"):
+        return f"{ref.year}FY/Q1", date(next_yr, 4, 30).isoformat()
+    return f"{ref.year}FY", date(next_yr, 2, 28).isoformat()
+
+
 def load_earnings_reminders(
     settings: Settings,
     recent_runs: list[dict[str, Any]],
     *,
+    store: Any | None = None,
     yapex_snapshot: Any | None = None,
     today: date | None = None,
 ) -> dict[str, Any]:
-    """Read portfolio-tracker tracking.json (read-only) and cross-check completed teardowns."""
-    tracking_file = settings.portfolio_tracking_path
-    if not tracking_file.is_file():
-        return {"explicit_alerts": [], "calendar_items": [], "tracking_available": False}
-
-    raw = _safe_read_json(tracking_file)
-    companies = raw.get("companies") if isinstance(raw, dict) else []
-    if not isinstance(companies, list):
-        return {"explicit_alerts": [], "calendar_items": [], "tracking_available": False}
-
+    """Build earnings calendar from AI Desk tracked_companies (primary) + optional tracking.json."""
     today_dt = today or date.today()
     calendar_items: list[dict[str, Any]] = []
     explicit_alerts: list[dict[str, Any]] = []
+    seen_sym_keys: set[str] = set()
 
-    for co in companies:
-        if not isinstance(co, dict) or not co.get("tracking_enabled", False):
-            continue
-        ec = co.get("earnings_calendar")
-        if not isinstance(ec, dict):
-            continue
-        next_report_str = str(ec.get("next_report") or "").strip()[:10]
-        if not next_report_str:
-            continue
+    def _evaluate_entry(
+        *,
+        ticker: str,
+        canonical_code: str,
+        name: str,
+        tier: str,
+        period: str,
+        next_report_str: str,
+        source: str,
+    ) -> dict[str, Any] | None:
         try:
-            rep_dt = date.fromisoformat(next_report_str)
+            rep_dt = date.fromisoformat(next_report_str[:10])
         except ValueError:
-            continue
-
-        ticker = str(co.get("ticker") or "").strip()
-        name = str(co.get("name") or ticker).strip()
-        tier = str(co.get("tier") or "观察").strip()
-        period = str(ec.get("period") or "").strip()
-        source = str(ec.get("source") or "").strip()
-        norm = normalize_symbol_to_canonical(ticker)
-        canonical_code = norm[0] if norm else ""
-        sym_key = _safe_symbol_key(ticker)
+            return None
+        sym_key = _safe_symbol_key(canonical_code or ticker)
         days_delta = (rep_dt - today_dt).days
 
         matched_run_id = ""
@@ -425,21 +461,101 @@ def load_earnings_reminders(
         else:
             status = "scheduled"
 
-        item = {
+        return {
             "ticker": ticker,
             "canonical_code": canonical_code,
             "name": name,
             "tier": tier,
             "period": period,
-            "next_report": next_report_str,
+            "next_report": rep_dt.isoformat(),
             "days_delta": days_delta,
             "source": source,
             "status": status,
             "matched_run_id": matched_run_id,
         }
-        calendar_items.append(item)
-        if tier == "持仓" and status == "due_pending":
-            explicit_alerts.append(item)
+
+    # 1) Primary source: self-maintained SQLite tracked_companies
+    if store is not None and hasattr(store, "list_tracked_companies"):
+        try:
+            tracked_rows = store.list_tracked_companies(include_disabled=False)
+        except Exception:
+            tracked_rows = []
+        for row in tracked_rows:
+            code = str(row.get("canonical_code") or "").strip()
+            ticker = str(row.get("symbol") or code).strip()
+            name = str(row.get("name") or ticker).strip()
+            tier = str(row.get("tier") or "观察").strip()
+            market = str(row.get("market") or "").strip()
+            period = str(row.get("next_period") or "").strip()
+            next_report_str = str(row.get("next_report_date") or "").strip()[:10]
+            source = str(row.get("source") or "manual").strip()
+            if not next_report_str:
+                est_period, est_date = estimate_next_earnings_window(
+                    market,
+                    last_period=str(row.get("last_analyzed_period") or ""),
+                    today=today_dt,
+                )
+                period = period or est_period
+                next_report_str = est_date
+                source = "auto_estimated"
+            item = _evaluate_entry(
+                ticker=ticker,
+                canonical_code=code,
+                name=name,
+                tier=tier,
+                period=period,
+                next_report_str=next_report_str,
+                source=source,
+            )
+            if item is not None:
+                sym_key = _safe_symbol_key(code or ticker)
+                if sym_key:
+                    seen_sym_keys.add(sym_key)
+                calendar_items.append(item)
+                if tier == "持仓" and item["status"] == "due_pending":
+                    explicit_alerts.append(item)
+
+    # 2) Optional legacy/external portfolio-tracker tracking.json (merged without overriding tracked_companies)
+    tracking_file = settings.portfolio_tracking_path
+    has_tracking_file = False
+    if tracking_file.is_file():
+        raw = _safe_read_json(tracking_file)
+        companies = raw.get("companies") if isinstance(raw, dict) else []
+        if isinstance(companies, list):
+            has_tracking_file = True
+            for co in companies:
+                if not isinstance(co, dict) or not co.get("tracking_enabled", False):
+                    continue
+                ec = co.get("earnings_calendar")
+                if not isinstance(ec, dict):
+                    continue
+                next_report_str = str(ec.get("next_report") or "").strip()[:10]
+                if not next_report_str:
+                    continue
+                ticker = str(co.get("ticker") or "").strip()
+                norm = normalize_symbol_to_canonical(ticker)
+                canonical_code = norm[0] if norm else ""
+                sym_key = _safe_symbol_key(canonical_code or ticker)
+                if sym_key and sym_key in seen_sym_keys:
+                    continue
+                item = _evaluate_entry(
+                    ticker=ticker,
+                    canonical_code=canonical_code,
+                    name=str(co.get("name") or ticker).strip(),
+                    tier=str(co.get("tier") or "观察").strip(),
+                    period=str(ec.get("period") or "").strip(),
+                    next_report_str=next_report_str,
+                    source=str(ec.get("source") or "").strip(),
+                )
+                if item is not None:
+                    if sym_key:
+                        seen_sym_keys.add(sym_key)
+                    calendar_items.append(item)
+                    if item["tier"] == "持仓" and item["status"] == "due_pending":
+                        explicit_alerts.append(item)
+
+    if not calendar_items and not has_tracking_file:
+        return {"explicit_alerts": [], "calendar_items": [], "tracking_available": False}
 
     status_rank = {"due_pending": 0, "upcoming": 1, "scheduled": 2, "done": 3}
     tier_rank = {"持仓": 0, "观察": 1}

@@ -100,6 +100,12 @@ export interface PiAgentConfig {
   provider: string
   model: string
   thinking: LLMReasoningEffort
+  base_url?: string
+  api_style?: string
+  has_api_key?: boolean
+  api_key_masked?: string
+  api_key?: string
+  clear_api_key?: boolean
   fallback_provider: string
   fallback_model: string
   auto_fallback: boolean
@@ -111,7 +117,59 @@ export interface PiAgentConfig {
 export interface PiProviderCatalog {
   provider: string
   label: string
+  requires_api_key?: boolean
+  env_key?: string
   models: { id: string; label: string }[]
+}
+
+export interface DeskCapabilities {
+  gemini_dock_enabled: boolean
+  magpie_enabled: boolean
+  mineru_enabled: boolean
+}
+
+export type ExtensionServiceKey = 'mineru' | 'gemini_dock' | 'magpie'
+
+export interface ExtensionEntry {
+  enabled: boolean
+  url: string
+}
+
+export interface ExtensionsConfig {
+  gemini_dock: ExtensionEntry
+  mineru: ExtensionEntry
+  magpie: ExtensionEntry
+}
+
+export interface ExtensionsResponse {
+  extensions: ExtensionsConfig
+  capabilities: DeskCapabilities
+}
+
+export interface ExtensionProbeResult {
+  ok: boolean
+  service: ExtensionServiceKey
+  url: string
+  status_code: number | null
+  latency_ms: number
+  detail: string
+}
+
+export interface TrackedCompany {
+  canonical_code: string
+  symbol: string
+  name: string
+  market: string
+  tier: string
+  tracking_enabled: boolean
+  next_report_date: string
+  next_period: string
+  last_analyzed_period: string
+  last_analyzed_at: string
+  source: string
+  notes: string
+  created_at: string
+  updated_at: string
 }
 
 export interface PiSkillOption {
@@ -133,6 +191,9 @@ export interface AppConfig {
   pi_model?: string
   pi_thinking?: LLMReasoningEffort
   pi_agent_config?: PiAgentConfig
+  capabilities?: DeskCapabilities
+  extensions?: ExtensionsConfig
+  needs_onboarding?: boolean
   llm_profiles: LLMProfilePublic[]
   default_profile_id: string
   task_routes: LLMTaskRoutes
@@ -825,6 +886,7 @@ export interface AgentAuthStatus {
   provider: string
   status: 'ok' | 'expiring_soon' | 'expired' | 'unconfigured'
   cli_status?: string
+  requires_oauth?: boolean
   remaining_hours: number | null
   expires_at: string | null
   last_reauth_at?: string | null
@@ -1016,6 +1078,7 @@ export interface DeskRadarResponse {
   }
   auth_status: AgentAuthStatus
   geminidock_health: {
+    enabled?: boolean
     online: boolean
     active_total: number
     total_slots: number
@@ -1088,6 +1151,9 @@ export interface ResearchDraftPlan {
   selected_steps: string[]
   available_steps: ResearchFlowStepOption[]
   recommended_engine: 'hybrid' | 'geminidock' | 'pi'
+  available_engines?: ('hybrid' | 'geminidock' | 'pi')[]
+  gemini_dock_enabled?: boolean
+  pi_model_label?: string
   engine_note: string
   skill_versions?: Record<string, string>
   existing_analysis?: ExistingAnalysisHint | null

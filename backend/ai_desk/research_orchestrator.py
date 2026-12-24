@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -13,7 +15,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from .config import Settings
+from .config import Settings, resolve_geminidock_archive_dir
 from .db import DeskStore, utc_now_iso
 from .desk_radar import read_archive_reports, read_current_skill_versions
 from .gemini_dock_bridge import (
@@ -145,16 +147,28 @@ class ResearchOrchestrator:
         steps: list[str],
         engine_override: str | None = None,
         allow_fallback: bool = False,
+        workup_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         norm = normalize_symbol_to_canonical(symbol)
         canonical_code = norm[0] if norm else ""
         cli_sym = norm[1] if norm else symbol.strip()
+        market = norm[2] if norm else ""
         clean_steps = [s for s in steps if s in STEP_LABELS]
         if not clean_steps:
             raise ValueError("至少需要勾选一个流程步骤。")
 
-        rec_engine, _ = recommend_engine_for_steps(clean_steps)
+        opts = dict(workup_options or {})
+        clean_as_of = str(opts.get("as_of") or "").strip()
+        if clean_as_of and not re.match(r"^20\d{2}-\d{2}-\d{2}$", clean_as_of):
+            raise ValueError(f"非法 as_of 日期格式 {clean_as_of!r}，须为 YYYY-MM-DD")
+        opts["as_of"] = clean_as_of
+        isolated = bool(clean_as_of) or bool(opts.get("no_prior_context"))
+        opts["no_prior_context"] = isolated
+
+        rec_engine, _ = recommend_engine_for_steps(clean_steps, settings=self._settings, store=self._store)
         eff_engine = engine_override if engine_override in ("hybrid", "geminidock", "pi") else rec_engine
+        if not self._settings.gemini_dock_enabled and eff_engine in ("hybrid", "geminidock"):
+            eff_engine = "pi"
 
         # Pre-flight Google OAuth check when Pi runs (standalone pi, or hybrid prep/l2_blind)
         if eff_engine == "pi" or (eff_engine == "hybrid" and ("prep" in clean_steps or "l2_blind" in clean_steps)):
@@ -190,10 +204,35 @@ class ResearchOrchestrator:
                     status="pending",
                 )
 
+        if canonical_code and not isolated and hasattr(self._store, "upsert_tracked_company"):
+            try:
+                self._store.upsert_tracked_company(
+                    canonical_code=canonical_code,
+                    symbol=cli_sym,
+                    name=(company_name or cli_sym).strip(),
+                    market=market,
+                    source="auto_research",
+                )
+            except Exception:
+                pass
+
         ev = asyncio.Event()
         self._cancel_events[run_id] = ev
         task = asyncio.create_task(
-            self._execute_run(run_id, cli_sym, canonical_code, run["company_name"], run["period"], user_prompt, clean_steps, eff_engine, work_dir, allow_fallback, ev)
+            self._execute_run(
+                run_id,
+                cli_sym,
+                canonical_code,
+                run["company_name"],
+                run["period"],
+                user_prompt,
+                clean_steps,
+                eff_engine,
+                work_dir,
+                allow_fallback,
+                ev,
+                opts,
+            )
         )
         self._tasks[run_id] = task
         return self._store.get_research_run(run_id) or run
@@ -211,14 +250,16 @@ class ResearchOrchestrator:
         work_dir: Path,
         allow_fallback: bool,
         cancel_ev: asyncio.Event,
+        workup_options: dict[str, Any] | None = None,
     ) -> None:
+        opts = dict(workup_options or {})
         try:
             if engine == "hybrid":
                 await self._execute_hybrid_pipeline(
-                    run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev
+                    run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev, opts
                 )
             elif engine == "geminidock":
-                await self._execute_geminidock(run_id, symbol, company_name, period, user_prompt, steps, cancel_ev)
+                await self._execute_geminidock(run_id, symbol, company_name, period, user_prompt, steps, cancel_ev, opts)
             else:
                 await self._execute_pi_pipeline(run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev)
         except asyncio.CancelledError:
@@ -273,14 +314,34 @@ class ResearchOrchestrator:
         focus: str,
         steps: list[str],
         cancel_ev: asyncio.Event,
+        workup_options: dict[str, Any] | None = None,
     ) -> None:
+        opts = dict(workup_options or {})
+        isolated = bool(opts.get("as_of") or opts.get("no_prior_context"))
+        ring_map = {"3r": "3r", "risk": "risk-scan", "teardown": "teardown"}
+        gd_rings = [ring_map[sk] for sk in ("3r", "risk", "teardown") if sk in steps]
         self._store.update_research_run(run_id, current_step="geminidock_queued")
+        supplied_bundle = str(opts.get("bundle_path") or "").strip()
         enq = await enqueue_invest_workup_job(
             self._settings,
             symbol=symbol,
             company_name=company_name,
             period="" if period == "最新一期" else period,
             focus=focus,
+            rings=gd_rings or None,
+            bundle_path=supplied_bundle,
+            manifest_path=str(opts.get("manifest_path") or "").strip(),
+            ir_root=str(opts.get("ir_root") or "").strip(),
+            db_root=str(opts.get("db_root") or "").strip(),
+            peers=list(opts.get("peers") or []),
+            case_id=str(opts.get("case_id") or "").strip(),
+            as_of=str(opts.get("as_of") or "").strip(),
+            no_prior_context=bool(opts.get("no_prior_context")),
+            rehearsal_prior=str(opts.get("rehearsal_prior") or "").strip(),
+            work_data_root=str(opts.get("work_data_root") or "").strip(),
+            archive_root=str(opts.get("archive_root") or "").strip(),
+            export_audit_dir=str(opts.get("export_audit_dir") or "").strip(),
+            prepare_materials=(not bool(supplied_bundle)),
             fast=True,
             submit_companion=False,
             transport=self._gd_transport,
@@ -312,7 +373,9 @@ class ResearchOrchestrator:
             self._store.update_research_run(run_id, current_step=f"geminidock:{stage}")
             if st == "done":
                 res = info.get("result") or {}
-                arch_dir = str(res.get("archive_dir") or "").strip()
+                raw_arch = str(res.get("archive_dir") or "").strip()
+                raw_export = str(opts.get("export_audit_dir") or "").strip()
+                arch_dir = resolve_geminidock_archive_dir(self._settings, raw_export or raw_arch)
                 l0_ok = bool(res.get("l0_passed", True))
                 now = utc_now_iso()
                 for sk in EXEC_ORDER:
@@ -336,6 +399,10 @@ class ResearchOrchestrator:
                     "engine": "geminidock",
                     "skill_versions": skill_versions,
                 }
+                if res.get("audit_meta_path"):
+                    l0_sum["audit_meta_path"] = resolve_geminidock_archive_dir(
+                        self._settings, str(res.get("audit_meta_path"))
+                    )
                 if notify_res is not None:
                     l0_sum["notification"] = notify_res
                 self._store.update_research_run(
@@ -346,6 +413,8 @@ class ResearchOrchestrator:
                     l0_summary=l0_sum,
                     finished_at=now,
                 )
+                if not isolated:
+                    self._auto_track_done_run(symbol, company_name, period, now)
                 return
             if st in ("failed", "cancelled"):
                 now = utc_now_iso()
@@ -359,6 +428,28 @@ class ResearchOrchestrator:
                 )
                 return
             await asyncio.sleep(max(0.01, float(self._gd_poll_interval_sec)))
+
+    def _auto_track_done_run(self, symbol: str, company_name: str, period: str, finished_at: str) -> None:
+        if not hasattr(self._store, "upsert_tracked_company"):
+            return
+        norm = normalize_symbol_to_canonical(symbol)
+        code = norm[0] if norm else ""
+        cli_sym = norm[1] if norm else (symbol or "").strip()
+        mkt = norm[2] if norm else ""
+        if not code:
+            return
+        try:
+            self._store.upsert_tracked_company(
+                canonical_code=code,
+                symbol=cli_sym,
+                name=(company_name or cli_sym).strip(),
+                market=mkt,
+                last_analyzed_period=(period or "").strip(),
+                last_analyzed_at=finished_at,
+                source="auto_research",
+            )
+        except Exception:
+            pass
 
     def _run_auto_notify_step(
         self,
@@ -374,7 +465,7 @@ class ResearchOrchestrator:
         if report_hint:
             summary += f"\n输出：{report_hint}"
         notified_desktop = False
-        if "PYTEST_CURRENT_TEST" not in os.environ:
+        if sys.platform == "darwin" and "PYTEST_CURRENT_TEST" not in os.environ:
             safe_title = "AI Desk 投研完成"
             safe_msg = f"{company_name} {period or '最新一期'}（{status_label}）已就绪".replace('"', "'").replace("\\", "")
             try:
@@ -542,9 +633,12 @@ class ResearchOrchestrator:
         work_dir: Path,
         allow_fallback: bool,
         cancel_ev: asyncio.Event,
+        workup_options: dict[str, Any] | None = None,
     ) -> None:
-        bundle_path = ""
-        manifest_path = ""
+        opts = dict(workup_options or {})
+        isolated = bool(opts.get("as_of") or opts.get("no_prior_context"))
+        bundle_path = str(opts.get("bundle_path") or "").strip()
+        manifest_path = str(opts.get("manifest_path") or "").strip()
         archive_dir = str(work_dir)
         l0_ok = True
         l0_results: dict[str, Any] = {}
@@ -630,6 +724,16 @@ class ResearchOrchestrator:
                 rings=gd_rings,
                 bundle_path=bundle_path,
                 manifest_path=manifest_path,
+                ir_root=str(opts.get("ir_root") or "").strip(),
+                db_root=str(opts.get("db_root") or "").strip(),
+                peers=list(opts.get("peers") or []),
+                case_id=str(opts.get("case_id") or "").strip(),
+                as_of=str(opts.get("as_of") or "").strip(),
+                no_prior_context=bool(opts.get("no_prior_context")),
+                rehearsal_prior=str(opts.get("rehearsal_prior") or "").strip(),
+                work_data_root=str(opts.get("work_data_root") or "").strip(),
+                archive_root=str(opts.get("archive_root") or "").strip(),
+                export_audit_dir=str(opts.get("export_audit_dir") or "").strip(),
                 prepare_materials=(not bool(bundle_path)),
                 fast=True,
                 submit_companion=False,
@@ -665,7 +769,8 @@ class ResearchOrchestrator:
                 self._store.update_research_run(run_id, current_step=f"geminidock:{stage}")
                 if st == "done":
                     res = info.get("result") or {}
-                    archive_dir = str(res.get("archive_dir") or work_dir).strip()
+                    raw_arch = str(res.get("archive_dir") or "").strip()
+                    archive_dir = resolve_geminidock_archive_dir(self._settings, raw_arch) if raw_arch else str(work_dir)
                     l0_ok = bool(res.get("l0_passed", True))
                     now = utc_now_iso()
                     for sk in analysis_steps:
@@ -755,6 +860,8 @@ class ResearchOrchestrator:
         }
         if notify_res is not None:
             l0_sum["notification"] = notify_res
+        if not isolated:
+            self._auto_track_done_run(symbol, company_name, period, utc_now_iso())
         self._store.update_research_run(
             run_id,
             status="done",
@@ -1060,6 +1167,8 @@ class ResearchOrchestrator:
             )
 
         all_passed = bool(l0_results) and all(bool(v.get("passed")) for v in l0_results.values())
+        fin_now = utc_now_iso()
+        self._auto_track_done_run(symbol, company_name, period, fin_now)
         self._store.update_research_run(
             run_id,
             status="done",
@@ -1105,7 +1214,8 @@ class ResearchOrchestrator:
         run = self._store.get_research_run(run_id)
         if run is None:
             return None
-        arch = str(run.get("archive_dir") or run.get("work_dir") or "").strip()
+        raw_arch = str(run.get("archive_dir") or run.get("work_dir") or "").strip()
+        arch = resolve_geminidock_archive_dir(self._settings, raw_arch) if raw_arch else ""
         if arch:
             ap = Path(arch)
             # Reuse GeminiDock archive reader if inside archive root
@@ -1118,6 +1228,7 @@ class ResearchOrchestrator:
                 pass
             if ap.is_dir():
                 reports: list[dict[str, Any]] = []
+                seen_keys: set[str] = set()
                 for sk in ("3r", "risk", "teardown", "l2_blind"):
                     fp = ap / STEP_REPORT_FILENAME[sk]
                     if fp.is_file():
@@ -1132,7 +1243,43 @@ class ResearchOrchestrator:
                                 "char_count": len(content),
                             }
                         )
-                return {
+                        seen_keys.add(sk)
+                rep_sub = ap / "reports"
+                if rep_sub.is_dir():
+                    pref_map = (
+                        ("3r", "01_3r_"),
+                        ("risk", "02_risk_scan_"),
+                        ("teardown", "03_teardown_"),
+                        ("l2_blind", "04_l2_blind_"),
+                    )
+                    for sk, pref in pref_map:
+                        if sk in seen_keys:
+                            continue
+                        matches = sorted(p for p in rep_sub.glob(f"{pref}*.md") if p.is_file())
+                        if matches:
+                            fp = matches[0]
+                            content = fp.read_text(encoding="utf-8", errors="replace")
+                            reports.append(
+                                {
+                                    "key": sk,
+                                    "label": STEP_LABELS[sk],
+                                    "filename": fp.name,
+                                    "rel_path": f"reports/{fp.name}",
+                                    "content": content,
+                                    "char_count": len(content),
+                                }
+                            )
+                            seen_keys.add(sk)
+                audit_meta: dict[str, Any] | None = None
+                audit_fp = ap / "audit_meta.json"
+                if audit_fp.is_file():
+                    try:
+                        parsed_meta = json.loads(audit_fp.read_text(encoding="utf-8"))
+                        if isinstance(parsed_meta, dict):
+                            audit_meta = parsed_meta
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                res_obj: dict[str, Any] = {
                     "run_id": run_id,
                     "symbol": run["symbol"],
                     "company_dir": run["canonical_code"],
@@ -1144,6 +1291,9 @@ class ResearchOrchestrator:
                     "archive_dir": str(ap),
                     "reports": reports,
                 }
+                if audit_meta is not None:
+                    res_obj["audit_meta"] = audit_meta
+                return res_obj
         return {
             "run_id": run_id,
             "symbol": run["symbol"],

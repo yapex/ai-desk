@@ -7,7 +7,13 @@ from typing import Any
 
 import httpx
 
-from .config import DEFAULT_GEMINI_DOCK_APP_ID, DEFAULT_GEMINI_DOCK_LANE, DEFAULT_GEMINI_DOCK_URL, Settings
+from .config import (
+    DEFAULT_GEMINI_DOCK_APP_ID,
+    DEFAULT_GEMINI_DOCK_LANE,
+    DEFAULT_GEMINI_DOCK_URL,
+    Settings,
+    map_container_to_host_path,
+)
 
 DEFAULT_GEMINI_DOCK_MODEL = "gemini-app-current"
 
@@ -451,6 +457,17 @@ async def enqueue_invest_workup_job(
     rings: list[str] | None = None,
     bundle_path: str = "",
     manifest_path: str = "",
+    ir_root: str = "",
+    db_root: str = "",
+    peers: list[str] | None = None,
+    case_id: str = "",
+    as_of: str = "",
+    no_prior_context: bool = False,
+    rehearsal_prior: str = "",
+    work_data_root: str = "",
+    archive_root: str = "",
+    export_audit_dir: str = "",
+    save_db: bool | None = None,
     prepare_materials: bool = True,
     fast: bool = True,
     submit_companion: bool = True,
@@ -464,6 +481,9 @@ async def enqueue_invest_workup_job(
     url = resolve_gemini_dock_url(settings, base_url)
     ring_label = "三件套" if (not rings or len(rings) >= 3) else "/".join(rings)
     label = f"{company_name or sym} {period or '最新'} {ring_label}".strip()[:80]
+    clean_as_of = (as_of or "").strip()
+    isolated = bool(clean_as_of) or bool(no_prior_context)
+    eff_submit_companion = False if isolated else bool(submit_companion)
     payload: dict[str, Any] = {
         "symbol": sym,
         "company_name": (company_name or "").strip(),
@@ -473,14 +493,39 @@ async def enqueue_invest_workup_job(
         "prepare_materials": bool(prepare_materials),
         "auto_archive": True,
         "render_html": True,
-        "submit_companion": bool(submit_companion),
+        "submit_companion": eff_submit_companion,
     }
+    if isolated:
+        payload["no_prior_context"] = True
+        payload["save_db"] = False
+    elif save_db is not None:
+        payload["save_db"] = bool(save_db)
+    if clean_as_of:
+        payload["as_of"] = clean_as_of
+    if case_id and case_id.strip():
+        payload["case_id"] = case_id.strip()
     if rings:
         payload["rings"] = list(rings)
     if bundle_path and bundle_path.strip():
-        payload["bundle_path"] = bundle_path.strip()
+        payload["bundle_path"] = map_container_to_host_path(bundle_path.strip())
     if manifest_path and manifest_path.strip():
-        payload["manifest_path"] = manifest_path.strip()
+        payload["manifest_path"] = map_container_to_host_path(manifest_path.strip())
+    if ir_root and ir_root.strip():
+        payload["ir_root"] = map_container_to_host_path(ir_root.strip())
+    if db_root and db_root.strip():
+        payload["db_root"] = map_container_to_host_path(db_root.strip())
+    if peers:
+        clean_peers = [map_container_to_host_path(str(p).strip()) for p in peers if str(p).strip()]
+        if clean_peers:
+            payload["peers"] = clean_peers
+    if rehearsal_prior and rehearsal_prior.strip():
+        payload["rehearsal_prior"] = map_container_to_host_path(rehearsal_prior.strip())
+    if work_data_root and work_data_root.strip():
+        payload["work_data_root"] = map_container_to_host_path(work_data_root.strip())
+    if archive_root and archive_root.strip():
+        payload["archive_root"] = map_container_to_host_path(archive_root.strip())
+    if export_audit_dir and export_audit_dir.strip():
+        payload["export_audit_dir"] = map_container_to_host_path(export_audit_dir.strip())
     body = {
         "task_type": "invest.workup",
         "priority": 1,

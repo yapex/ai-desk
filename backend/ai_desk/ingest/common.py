@@ -14,6 +14,7 @@ from ..writeback import (
     WritebackError,
     _apply_buffett_write_sync,
     _apply_generic_write_sync,
+    _apply_native_wiki_write_sync,
     _apply_yapex_ob_write,
 )
 
@@ -191,6 +192,22 @@ async def write_item_via_adapter(
     if adapter == "yapex_ob":
         return await _apply_yapex_ob_write(
             settings,
+            root,
+            intent=intent,
+            title=title,
+            page_type=page_type,
+            category=category,
+            company=company,
+            target_name=target_name,
+            tags=tags,
+            sources=sources,
+            summary=summary,
+            markdown=markdown,
+            fixed_name=fixed_name,
+        )
+    if adapter == "native_wiki":
+        return await asyncio.to_thread(
+            _apply_native_wiki_write_sync,
             root,
             intent=intent,
             title=title,
