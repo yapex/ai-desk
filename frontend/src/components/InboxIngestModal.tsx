@@ -39,6 +39,7 @@ interface InboxIngestModalProps {
   onWikiMutated: (wikiId: string) => Promise<void>
   onInboxIngested: (doc: InboxDoc) => Promise<void>
   onInboxReverted: () => Promise<void>
+  onIngestSuccess?: (run: WritebackRun, title: string) => void
 }
 
 const OB_CATEGORIES = ['精读', '对话产出', '随机概念', '随机漫步', '播客', '未分类']
@@ -55,6 +56,7 @@ export function InboxIngestModal({
   onWikiMutated,
   onInboxIngested,
   onInboxReverted,
+  onIngestSuccess,
 }: InboxIngestModalProps) {
   const [targetWikiId, setTargetWikiId] = useState('')
   const [includeQaNotes, setIncludeQaNotes] = useState(false)
@@ -185,9 +187,14 @@ export function InboxIngestModal({
         overrides: hasOv ? overrides : undefined,
         selected_item_ids: isMulti ? selectedIds : undefined,
       })
-      setResultRun(res.run)
       await onInboxIngested(res.doc)
       await onWikiMutated(res.run.wiki_id)
+      if (!res.run.lint_report?.regressed && onIngestSuccess) {
+        onIngestSuccess(res.run, doc.title)
+        onClose()
+      } else {
+        setResultRun(res.run)
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '执行合规入库失败')
     } finally {

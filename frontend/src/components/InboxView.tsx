@@ -16,6 +16,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -59,6 +60,7 @@ interface InboxViewProps {
   activeDoc: InboxDoc | null
   activeWikiId: string
   wikis: WikiProfile[]
+  ingestingDocId?: string | null
   listError?: string | null
   prefs: ReaderPrefs
   aiOpen: boolean
@@ -74,7 +76,11 @@ interface InboxViewProps {
   onAskSelection: (quote: string) => void
   onSelectionChangeCoarse: (quote: string) => void
   onReviewStatusChange: (docId: string, status: InboxReviewStatus) => Promise<void>
-  onApproveIngest: (doc: InboxDoc, hasQANotes: boolean) => void
+  onApproveIngest: (
+    doc: InboxDoc,
+    hasQANotes: boolean,
+    options?: { forceModal?: boolean }
+  ) => void
   onOpenIngestReport: (runId: string) => void
   onJumpToWikiPage: (wikiId: string, relPath: string) => void
   onWikiMutated?: (wikiId: string) => Promise<void>
@@ -110,6 +116,7 @@ export function InboxView({
   activeDoc,
   activeWikiId,
   wikis,
+  ingestingDocId = null,
   listError = null,
   prefs,
   aiOpen,
@@ -443,13 +450,8 @@ export function InboxView({
     }
   }
 
-  const handleQuickIngestFromCard = async (doc: InboxDoc) => {
-    try {
-      const full = await api.getInboxDoc(doc.doc_id, false, true)
-      onApproveIngest(full, (full.question_count || 0) > 0)
-    } catch {
-      onApproveIngest(doc, (doc.question_count || 0) > 0)
-    }
+  const handleQuickIngestFromCard = (doc: InboxDoc) => {
+    onApproveIngest(doc, (doc.question_count || 0) > 0)
   }
 
   const handleToggleBatchMode = () => {
@@ -673,7 +675,8 @@ export function InboxView({
                     onClick={() =>
                       onApproveIngest(
                         activeDoc,
-                        qaThreadCount > 0 || (activeDoc.question_count || 0) > 0
+                        qaThreadCount > 0 || (activeDoc.question_count || 0) > 0,
+                        { forceModal: true }
                       )
                     }
                     className="rounded-lg border px-2 py-1 text-xs font-medium hover:bg-black/5"
@@ -686,17 +689,39 @@ export function InboxView({
                 <>
                   <button
                     type="button"
+                    disabled={Boolean(ingestingDocId)}
                     onClick={() =>
                       onApproveIngest(
                         activeDoc,
                         qaThreadCount > 0 || (activeDoc.question_count || 0) > 0
                       )
                     }
-                    className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
-                    title="审阅通过：将本篇稿件合规落盘并提交进 Wiki"
+                    className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                    title="一键合规入库（单篇直达，可随时撤销回滚）"
                   >
-                    <Check className="h-3.5 w-3.5" />
-                    同意入库
+                    {ingestingDocId === activeDoc.doc_id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Check className="h-3.5 w-3.5" />
+                    )}
+                    {ingestingDocId === activeDoc.doc_id ? '入库中...' : '同意入库'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(ingestingDocId)}
+                    onClick={() =>
+                      onApproveIngest(
+                        activeDoc,
+                        qaThreadCount > 0 || (activeDoc.question_count || 0) > 0,
+                        { forceModal: true }
+                      )
+                    }
+                    className="rounded-lg border p-1 opacity-70 hover:bg-black/5 hover:opacity-100 disabled:opacity-40"
+                    style={{ borderColor: 'var(--wd-border)' }}
+                    title="自定义入库位置与选项"
+                    aria-label="自定义入库位置与选项"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
                   </button>
                   {activeDoc.review_status !== 'rejected' ? (
                     <button
@@ -1212,12 +1237,17 @@ export function InboxView({
                               {doc.review_status !== 'ingested' ? (
                                 <button
                                   type="button"
-                                  onClick={() => void handleQuickIngestFromCard(doc)}
-                                  className="flex items-center gap-1 rounded-lg bg-emerald-600/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-600/20"
-                                  title="审阅通过：合规写入 Wiki"
+                                  disabled={Boolean(ingestingDocId)}
+                                  onClick={() => handleQuickIngestFromCard(doc)}
+                                  className="flex items-center gap-1 rounded-lg bg-emerald-600/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-600/20 disabled:opacity-50"
+                                  title="一键合规入库（单篇直达，可随时撤销回滚）"
                                 >
-                                  <Check className="h-3 w-3" />
-                                  同意入库
+                                  {ingestingDocId === doc.doc_id ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Check className="h-3 w-3" />
+                                  )}
+                                  {ingestingDocId === doc.doc_id ? '入库中...' : '同意入库'}
                                 </button>
                               ) : doc.ingested_run_id ? (
                                 <button

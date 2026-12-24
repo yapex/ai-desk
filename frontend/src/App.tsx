@@ -15,6 +15,12 @@ import { WikiSidebar } from './components/WikiSidebar'
 import type { WritebackInboxDocInfo } from './components/WritebackModal'
 import { initPwaAutoUpdate } from './utils/pwaUpdate'
 import { DEFAULT_INBOX_STATUS_FILTER } from './utils/inboxBatch'
+import {
+  formatIngestSuccessToast,
+  pickPrimaryIngestedPath,
+  resolveDefaultIngestWikiId,
+  shouldAutoExecuteInboxIngest,
+} from './utils/inboxIngest'
 import { useEdgeSwipeBack } from './utils/useEdgeSwipeBack'
 import {
   resolveAiDeskContext,
@@ -65,6 +71,7 @@ import type {
   WikiProfile,
   WikiTreeNode,
   WritebackIntent,
+  WritebackRun,
 } from './types'
 
 const DEFAULT_FILING_PREFS: FilingPrefs = {
@@ -169,6 +176,7 @@ export default function App() {
     DEFAULT_INBOX_STATUS_FILTER
   )
   const [activeInboxDoc, setActiveInboxDoc] = useState<InboxDoc | null>(null)
+  const [ingestingDocId, setIngestingDocId] = useState<string | null>(null)
 
   const [threads, setThreads] = useState<QAThread[]>([])
   const [activeThread, setActiveThread] = useState<QAThread | null>(null)
@@ -202,6 +210,8 @@ export default function App() {
     text: string
     actionLabel?: string
     onAction?: () => void
+    secondaryActionLabel?: string
+    onSecondaryAction?: () => void
   } | null>(null)
   const [inboxError, setInboxError] = useState<string | null>(null)
   const errorTimerRef = useRef<number | null>(null)
@@ -234,16 +244,32 @@ export default function App() {
     setModalMode('maximized')
   }, [])
 
-  const notifyToast = useCallback((text: string, actionLabel?: string, onAction?: () => void) => {
-    setInfoToast({ text, actionLabel, onAction })
-    if (infoTimerRef.current !== null) {
-      window.clearTimeout(infoTimerRef.current)
-    }
-    infoTimerRef.current = window.setTimeout(() => {
-      setInfoToast(null)
-      infoTimerRef.current = null
-    }, 5000)
-  }, [])
+  const notifyToast = useCallback(
+    (
+      text: string,
+      actionLabel?: string,
+      onAction?: () => void,
+      secondaryActionLabel?: string,
+      onSecondaryAction?: () => void,
+      durationMs = 5000
+    ) => {
+      setInfoToast({
+        text,
+        actionLabel,
+        onAction,
+        secondaryActionLabel,
+        onSecondaryAction,
+      })
+      if (infoTimerRef.current !== null) {
+        window.clearTimeout(infoTimerRef.current)
+      }
+      infoTimerRef.current = window.setTimeout(() => {
+        setInfoToast(null)
+        infoTimerRef.current = null
+      }, durationMs)
+    },
+    []
+  )
 
   const reportError = useCallback((prefix: string, err: unknown) => {
     console.warn(prefix, err)
@@ -1232,15 +1258,87 @@ export default function App() {
     }
   }
 
-  const handleApproveInboxIngest = (doc: InboxDoc, hasQANotes: boolean) => {
-    setInboxIngestDoc({
-      docId: doc.doc_id,
-      title: doc.title,
-      format: doc.format,
-      sourceHint: doc.source_hint,
-      hasQANotes,
-    })
-    setInboxIngestOpen(true)
+  const handleQuickRevertRun = async (runId: string) => {
+    try {
+      const updated = await api.revertWritebackRun(runId)
+      await handleWikiMutated(updated.wiki_id)
+      await handleInboxReverted()
+      notifyToast('已通过 git revert 撤销入库')
+    } catch (err) {
+      reportError('Git 回滚失败', err)
+    }
+  }
+
+  const notifyIngestSuccess = (run: WritebackRun, fallbackTitle: string) => {
+    const text = formatIngestSuccessToast(run, fallbackTitle)
+    const primaryPath = pickPrimaryIngestedPath(run.target_paths)
+    const primaryAction = run.lint_report?.regressed
+      ? { label: '查看报告', handler: () => handleOpenIngestReport(run.id) }
+      : primaryPath
+        ? {
+            label: '去查看 ↗',
+            handler: () => void handleNavigateFromWriteback(run.wiki_id, primaryPath),
+          }
+        : { label: '查看报告', handler: () => handleOpenIngestReport(run.id) }
+    const canRevert = Boolean(run.commit_after)
+    notifyToast(
+      text,
+      primaryAction.label,
+      primaryAction.handler,
+      canRevert ? '撤销回滚' : undefined,
+      canRevert ? () => void handleQuickRevertRun(run.id) : undefined,
+      7000
+    )
+  }
+
+  const handleApproveInboxIngest = (
+    doc: InboxDoc,
+    hasQANotes: boolean,
+    options?: { forceModal?: boolean }
+  ) => {
+    const openModal = () => {
+      setInboxIngestDoc({
+        docId: doc.doc_id,
+        title: doc.title,
+        format: doc.format,
+        sourceHint: doc.source_hint,
+        hasQANotes,
+      })
+      setInboxIngestOpen(true)
+    }
+
+    if (options?.forceModal) {
+      openModal()
+      return
+    }
+
+    if (ingestingDocId) return
+    const wikiId = resolveDefaultIngestWikiId(wikis, activeWikiId)
+    setIngestingDocId(doc.doc_id)
+
+    void (async () => {
+      try {
+        const plan = await api.planInboxIngest(doc.doc_id, {
+          wiki_id: wikiId || undefined,
+          include_qa_notes: hasQANotes,
+        })
+        if (!shouldAutoExecuteInboxIngest(plan)) {
+          openModal()
+          return
+        }
+        const res = await api.executeInboxIngest(doc.doc_id, {
+          wiki_id: plan.wiki_id || wikiId || undefined,
+          include_qa_notes: hasQANotes,
+        })
+        await handleInboxIngested(res.doc)
+        await handleWikiMutated(res.run.wiki_id)
+        notifyIngestSuccess(res.run, doc.title)
+      } catch (err) {
+        reportError('合规入库失败', err)
+      } finally {
+        setIngestingDocId(null)
+      }
+    })()
   }
 
   const handleOpenFullWritebackEditor = async (info: WritebackInboxDocInfo) => {
@@ -1498,6 +1596,18 @@ export default function App() {
                 style={{ backgroundColor: 'var(--wd-accent)' }}
               >
                 {infoToast.actionLabel}
+              </button>
+            )}
+            {infoToast.secondaryActionLabel && infoToast.onSecondaryAction && (
+              <button
+                type="button"
+                onClick={() => {
+                  infoToast.onSecondaryAction?.()
+                  setInfoToast(null)
+                }}
+                className="shrink-0 rounded-full border border-rose-300 bg-rose-50/90 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+              >
+                {infoToast.secondaryActionLabel}
               </button>
             )}
             <button
@@ -1886,6 +1996,7 @@ export default function App() {
             activeDoc={activeInboxDoc}
             activeWikiId={activeWikiId}
             wikis={wikis}
+            ingestingDocId={ingestingDocId}
             listError={inboxError}
             prefs={
               config?.reader_prefs || {
@@ -2013,6 +2124,7 @@ export default function App() {
             onWikiMutated={handleWikiMutated}
             onInboxIngested={handleInboxIngested}
             onInboxReverted={handleInboxReverted}
+            onIngestSuccess={(run, title) => notifyIngestSuccess(run, title)}
           />
         )}
 
