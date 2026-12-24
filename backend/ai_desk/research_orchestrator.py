@@ -14,7 +14,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from .config import Settings
+from .config import Settings, resolve_geminidock_archive_dir
 from .db import DeskStore, utc_now_iso
 from .desk_radar import read_archive_reports, read_current_skill_versions
 from .gemini_dock_bridge import (
@@ -328,7 +328,7 @@ class ResearchOrchestrator:
             self._store.update_research_run(run_id, current_step=f"geminidock:{stage}")
             if st == "done":
                 res = info.get("result") or {}
-                arch_dir = str(res.get("archive_dir") or "").strip()
+                arch_dir = resolve_geminidock_archive_dir(self._settings, str(res.get("archive_dir") or "").strip())
                 l0_ok = bool(res.get("l0_passed", True))
                 now = utc_now_iso()
                 for sk in EXEC_ORDER:
@@ -704,7 +704,8 @@ class ResearchOrchestrator:
                 self._store.update_research_run(run_id, current_step=f"geminidock:{stage}")
                 if st == "done":
                     res = info.get("result") or {}
-                    archive_dir = str(res.get("archive_dir") or work_dir).strip()
+                    raw_arch = str(res.get("archive_dir") or "").strip()
+                    archive_dir = resolve_geminidock_archive_dir(self._settings, raw_arch) if raw_arch else str(work_dir)
                     l0_ok = bool(res.get("l0_passed", True))
                     now = utc_now_iso()
                     for sk in analysis_steps:
@@ -1147,7 +1148,8 @@ class ResearchOrchestrator:
         run = self._store.get_research_run(run_id)
         if run is None:
             return None
-        arch = str(run.get("archive_dir") or run.get("work_dir") or "").strip()
+        raw_arch = str(run.get("archive_dir") or run.get("work_dir") or "").strip()
+        arch = resolve_geminidock_archive_dir(self._settings, raw_arch) if raw_arch else ""
         if arch:
             ap = Path(arch)
             # Reuse GeminiDock archive reader if inside archive root

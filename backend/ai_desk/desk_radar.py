@@ -8,7 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from .config import Settings
+from .config import Settings, resolve_geminidock_archive_dir
 from .ir_materials_qa import normalize_symbol_to_canonical
 from .vic_catalog import build_vic_catalog
 
@@ -200,7 +200,7 @@ def load_recent_research(
             if item.get("status") == "running":
                 deduped.append(item)
                 continue
-            arch_raw = str(item.get("archive_dir") or "").strip()
+            arch_raw = resolve_geminidock_archive_dir(settings, str(item.get("archive_dir") or "").strip())
             arch_key = ""
             if arch_raw:
                 try:
