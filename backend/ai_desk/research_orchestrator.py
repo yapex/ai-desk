@@ -150,6 +150,7 @@ class ResearchOrchestrator:
         norm = normalize_symbol_to_canonical(symbol)
         canonical_code = norm[0] if norm else ""
         cli_sym = norm[1] if norm else symbol.strip()
+        market = norm[2] if norm else ""
         clean_steps = [s for s in steps if s in STEP_LABELS]
         if not clean_steps:
             raise ValueError("至少需要勾选一个流程步骤。")
@@ -192,6 +193,18 @@ class ResearchOrchestrator:
                     label=STEP_LABELS[sk],
                     status="pending",
                 )
+
+        if canonical_code and hasattr(self._store, "upsert_tracked_company"):
+            try:
+                self._store.upsert_tracked_company(
+                    canonical_code=canonical_code,
+                    symbol=cli_sym,
+                    name=(company_name or cli_sym).strip(),
+                    market=market,
+                    source="auto_research",
+                )
+            except Exception:
+                pass
 
         ev = asyncio.Event()
         self._cancel_events[run_id] = ev
@@ -349,6 +362,7 @@ class ResearchOrchestrator:
                     l0_summary=l0_sum,
                     finished_at=now,
                 )
+                self._auto_track_done_run(symbol, company_name, period, now)
                 return
             if st in ("failed", "cancelled"):
                 now = utc_now_iso()
@@ -362,6 +376,28 @@ class ResearchOrchestrator:
                 )
                 return
             await asyncio.sleep(max(0.01, float(self._gd_poll_interval_sec)))
+
+    def _auto_track_done_run(self, symbol: str, company_name: str, period: str, finished_at: str) -> None:
+        if not hasattr(self._store, "upsert_tracked_company"):
+            return
+        norm = normalize_symbol_to_canonical(symbol)
+        code = norm[0] if norm else ""
+        cli_sym = norm[1] if norm else (symbol or "").strip()
+        mkt = norm[2] if norm else ""
+        if not code:
+            return
+        try:
+            self._store.upsert_tracked_company(
+                canonical_code=code,
+                symbol=cli_sym,
+                name=(company_name or cli_sym).strip(),
+                market=mkt,
+                last_analyzed_period=(period or "").strip(),
+                last_analyzed_at=finished_at,
+                source="auto_research",
+            )
+        except Exception:
+            pass
 
     def _run_auto_notify_step(
         self,
@@ -758,6 +794,7 @@ class ResearchOrchestrator:
         }
         if notify_res is not None:
             l0_sum["notification"] = notify_res
+        self._auto_track_done_run(symbol, company_name, period, utc_now_iso())
         self._store.update_research_run(
             run_id,
             status="done",
@@ -1063,6 +1100,8 @@ class ResearchOrchestrator:
             )
 
         all_passed = bool(l0_results) and all(bool(v.get("passed")) for v in l0_results.values())
+        fin_now = utc_now_iso()
+        self._auto_track_done_run(symbol, company_name, period, fin_now)
         self._store.update_research_run(
             run_id,
             status="done",

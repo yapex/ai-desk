@@ -267,7 +267,7 @@ def plan_html_multipage_auto(
             page_title = _sanitize_filename(f"{page_title}-{idx + 1}")
         used_titles.add(page_title)
 
-        if adapter == "yapex_ob":
+        if adapter in ("yapex_ob", "native_wiki"):
             target_rel = f"raw/ideas/精读/{page_title}.md"
         elif adapter == "warren_buffett":
             target_rel = f"raw/other/{today_iso}-{page_title}.md"

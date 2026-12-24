@@ -591,7 +591,7 @@ def build_workup_plan_sync(
     v_risk = extract_verdict(md_risk, "排雷报告")
     v_td = extract_verdict(md_td, "财报拆解")
 
-    if adapter == "yapex_ob":
+    if adapter in ("yapex_ob", "native_wiki"):
         to_archive, fixed_specs = scan_workup_archives(
             root,
             company=company,
@@ -789,7 +789,7 @@ def build_workup_plan_sync(
         md_sum = md_map["summary"].read_text(encoding="utf-8", errors="replace").strip()
         sum_rel = (
             f"raw/reports/{company}/{company}-三环总览-{today_compact}.md"
-            if adapter == "yapex_ob"
+            if adapter in ("yapex_ob", "native_wiki")
             else f"raw/{company}-三环总览-{today_compact}.md"
         )
         sum_reason = "导览汇总页，默认不入库；勾选后按一次性报告保存"
@@ -832,7 +832,7 @@ def build_workup_plan_sync(
         t_title = f"电话会议纪要-{stem}"
         t_rel = (
             f"raw/reports/{company}/{company}-{t_title}-{today_compact}.md"
-            if adapter == "yapex_ob"
+            if adapter in ("yapex_ob", "native_wiki")
             else f"raw/{company}-{t_title}-{today_compact}.md"
         )
         t_reason = "原始电话会议纪要（通常留存工作盒），勾选后可一并归档"

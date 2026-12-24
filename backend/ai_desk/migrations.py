@@ -222,6 +222,33 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
             ),
         ),
     ),
+    (
+        9,
+        "tracked_companies_table",
+        "qa_threads",
+        lambda c: c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS tracked_companies (
+                canonical_code TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                market TEXT NOT NULL DEFAULT '',
+                tier TEXT NOT NULL DEFAULT '观察',
+                tracking_enabled INTEGER NOT NULL DEFAULT 1,
+                next_report_date TEXT NOT NULL DEFAULT '',
+                next_period TEXT NOT NULL DEFAULT '',
+                last_analyzed_period TEXT NOT NULL DEFAULT '',
+                last_analyzed_at TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'manual',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tracked_companies_tier
+            ON tracked_companies(tracking_enabled, tier, updated_at DESC);
+            """
+        ),
+    ),
 )
 
 

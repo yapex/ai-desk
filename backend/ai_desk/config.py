@@ -666,6 +666,10 @@ def default_wiki_profiles() -> list[dict[str, Any]]:
     wikis_root_raw = _env("AI_DESK_WIKIS_ROOT", "WIKI_DESK_WIKIS_ROOT").strip()
     if wikis_root_raw:
         root_dir = Path(wikis_root_raw).expanduser()
+        if _env_bool("AI_DESK_AUTO_INIT_PLAYGROUND", default=False):
+            from .wiki_engine import ensure_playground_wiki
+
+            ensure_playground_wiki(root_dir)
         if root_dir.is_dir():
             children = [
                 c
@@ -970,6 +974,12 @@ class Settings:
     gemini_dock_archive_dir: Path = field(default_factory=_default_gemini_dock_archive_dir)
     writeback_trigger_hooks: bool = field(
         default_factory=lambda: _env("AI_DESK_WRITEBACK_TRIGGER_HOOKS", "WIKI_DESK_WRITEBACK_TRIGGER_HOOKS", "1").strip() != "0"
+    )
+    auto_init_playground: bool = field(
+        default_factory=lambda: _env_bool("AI_DESK_AUTO_INIT_PLAYGROUND", default=False)
+    )
+    legacy_ob_wiki_enabled: bool = field(
+        default_factory=lambda: _env_bool("AI_DESK_LEGACY_OB_WIKI", default=True)
     )
     inbox_history_limit: int = field(
         default_factory=lambda: int(_env("AI_DESK_INBOX_HISTORY_LIMIT", "WIKI_DESK_INBOX_HISTORY_LIMIT", "20"))

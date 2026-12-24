@@ -93,14 +93,16 @@ from .llm import (
     test_llm_profile,
 )
 from .ir_downloader import IrDownloadManager, IrDownloadValidationError
-from .ir_materials_qa import detect_ir_suggestion
+from .ir_materials_qa import detect_ir_suggestion, normalize_symbol_to_canonical
 from .intent_router import classify_desk_intent
+from .llm import is_loopback_url
 from .nightly_curator import run_nightly_curation
 from .pi_auth import PiAuthExpiredError, PiAuthManager
 from .pi_invest_agent import PiBridgeError, ask_via_pi
 from .research_orchestrator import ResearchOrchestrator
 from .vic_catalog import build_vic_catalog, read_vic_item_detail
 from .vic_screener import VicScreenLlmFn, VicScreenManager
+from .wiki_engine import run_wiki_cli
 from .qa_visuals import (
     VISUAL_ID_RE,
     capture_t3_visuals,
@@ -325,6 +327,42 @@ class InboxIngestOverrides(BaseModel):
     summary: str | None = None
 
 
+class ExtensionEntryPatch(BaseModel):
+    enabled: bool | None = None
+    url: str | None = None
+
+
+class UpdateExtensionsRequest(BaseModel):
+    gemini_dock: ExtensionEntryPatch | None = None
+    mineru: ExtensionEntryPatch | None = None
+    magpie: ExtensionEntryPatch | None = None
+
+
+class ProbeExtensionRequest(BaseModel):
+    service: Literal["mineru", "gemini_dock", "magpie"]
+    url: str = ""
+
+
+class UpsertTrackedCompanyRequest(BaseModel):
+    symbol: str
+    name: str = ""
+    market: str = ""
+    tier: str = "观察"
+    tracking_enabled: bool = True
+    next_report_date: str = ""
+    next_period: str = ""
+    notes: str = ""
+
+
+class PatchTrackedCompanyRequest(BaseModel):
+    name: str | None = None
+    tier: str | None = None
+    tracking_enabled: bool | None = None
+    next_report_date: str | None = None
+    next_period: str | None = None
+    notes: str | None = None
+
+
 class InboxIngestPlanRequest(BaseModel):
     wiki_id: str | None = None
     include_qa_notes: bool = False
@@ -521,6 +559,7 @@ def create_app(
     vic_screen_llm_fn: VicScreenLlmFn | None = None,
     mineru_transport: httpx.BaseTransport | None = None,
     url_transport: httpx.AsyncBaseTransport | None = None,
+    extension_probe_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -753,7 +792,7 @@ def create_app(
     async def get_desk_radar() -> dict[str, Any]:
         recent = load_recent_research(cfg, store)
         yapex_snap = _get_yapex_snapshot()
-        earnings = load_earnings_reminders(cfg, recent, yapex_snapshot=yapex_snap)
+        earnings = load_earnings_reminders(cfg, recent, store=store, yapex_snapshot=yapex_snap)
         vic = load_vic_opportunities(cfg, store=store, yapex_snapshot=yapex_snap)
         auth_status = await pi_auth.get_status()
         if cfg.gemini_dock_enabled:
@@ -988,6 +1027,148 @@ def create_app(
             mode_override=req.mode,
         )
         return {"run": rec}
+
+    @app.get("/api/extensions")
+    async def get_extensions() -> dict[str, Any]:
+        return {
+            "extensions": store.get_extensions_config(),
+            "capabilities": {
+                "gemini_dock_enabled": bool(cfg.gemini_dock_enabled),
+                "magpie_enabled": bool(cfg.magpie_enabled),
+                "mineru_enabled": bool(cfg.mineru_service_url),
+            },
+        }
+
+    @app.put("/api/extensions")
+    async def update_extensions(req: UpdateExtensionsRequest) -> dict[str, Any]:
+        patch: dict[str, dict[str, Any]] = {}
+        for key in ("gemini_dock", "mineru", "magpie"):
+            part = getattr(req, key)
+            if part is not None:
+                patch[key] = {k: v for k, v in part.model_dump().items() if v is not None}
+        ext = store.save_extensions_config(patch)
+        return {
+            "extensions": ext,
+            "capabilities": {
+                "gemini_dock_enabled": bool(cfg.gemini_dock_enabled),
+                "magpie_enabled": bool(cfg.magpie_enabled),
+                "mineru_enabled": bool(cfg.mineru_service_url),
+            },
+        }
+
+    @app.post("/api/extensions/probe")
+    async def probe_extension(req: ProbeExtensionRequest) -> dict[str, Any]:
+        ext_cfg = store.get_extensions_config()
+        raw_url = (req.url or ext_cfg[req.service]["url"] or "").strip().rstrip("/")
+        if not raw_url.startswith(("http://", "https://")):
+            return {
+                "ok": False,
+                "service": req.service,
+                "url": raw_url,
+                "status_code": None,
+                "latency_ms": 0,
+                "detail": "URL 必须以 http:// 或 https:// 开头",
+            }
+        if req.service == "mineru":
+            probe_url = f"{raw_url}/health"
+        elif req.service == "gemini_dock":
+            probe_url = f"{raw_url}/v1/health"
+        else:
+            probe_url = f"{raw_url}/models" if raw_url.endswith("/v1") else f"{raw_url}/v1/models"
+
+        t0 = time.monotonic()
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(5.0, connect=3.0),
+            "trust_env": not is_loopback_url(probe_url),
+        }
+        if extension_probe_transport is not None:
+            client_kwargs["transport"] = extension_probe_transport
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.get(probe_url)
+            latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+            ok = 200 <= resp.status_code < 300
+            return {
+                "ok": ok,
+                "service": req.service,
+                "url": raw_url,
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "detail": "连接正常" if ok else f"HTTP {resp.status_code}",
+            }
+        except httpx.HTTPError as exc:
+            latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+            return {
+                "ok": False,
+                "service": req.service,
+                "url": raw_url,
+                "status_code": None,
+                "latency_ms": latency_ms,
+                "detail": str(exc)[:200],
+            }
+
+    @app.get("/api/desk/tracked")
+    async def list_tracked(include_disabled: bool = False) -> dict[str, Any]:
+        return {"items": store.list_tracked_companies(include_disabled=include_disabled)}
+
+    @app.post("/api/desk/tracked")
+    async def create_or_update_tracked(req: UpsertTrackedCompanyRequest) -> dict[str, Any]:
+        norm = normalize_symbol_to_canonical(req.symbol)
+        if norm:
+            canon, cli_sym, mkt = norm
+        else:
+            raw_sym = req.symbol.strip()
+            if not raw_sym:
+                raise HTTPException(status_code=400, detail="标的代码不能为空")
+            canon = raw_sym.lower()
+            cli_sym = raw_sym
+            mkt = req.market.strip().upper()
+        item = store.upsert_tracked_company(
+            canonical_code=canon,
+            symbol=cli_sym,
+            name=(req.name or cli_sym).strip(),
+            market=(req.market or mkt).strip().upper(),
+            tier=req.tier,
+            tracking_enabled=req.tracking_enabled,
+            next_report_date=req.next_report_date,
+            next_period=req.next_period,
+            notes=req.notes,
+            source="manual",
+        )
+        return {"item": item}
+
+    @app.patch("/api/desk/tracked/{code}")
+    async def patch_tracked(code: str, req: PatchTrackedCompanyRequest) -> dict[str, Any]:
+        existing = store.get_tracked_company(code)
+        if existing is None:
+            norm = normalize_symbol_to_canonical(code)
+            existing = store.get_tracked_company(norm[0]) if norm else None
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"未找到跟踪标的：{code}")
+        item = store.upsert_tracked_company(
+            canonical_code=existing["canonical_code"],
+            symbol=existing["symbol"],
+            name=req.name if req.name is not None else existing["name"],
+            market=existing["market"],
+            tier=req.tier,
+            tracking_enabled=req.tracking_enabled,
+            next_report_date=req.next_report_date,
+            next_period=req.next_period,
+            notes=req.notes,
+            source="manual",
+        )
+        return {"item": item}
+
+    @app.delete("/api/desk/tracked/{code}")
+    async def remove_tracked(code: str) -> dict[str, Any]:
+        ok = store.delete_tracked_company(code)
+        if not ok:
+            norm = normalize_symbol_to_canonical(code)
+            if norm:
+                ok = store.delete_tracked_company(norm[0])
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"未找到跟踪标的：{code}")
+        return {"ok": True, "deleted": code}
 
     @app.get("/api/config")
     @app.get("/api/settings")
@@ -3425,6 +3606,9 @@ def bind_listen_sockets(endpoints: Sequence[tuple[str, int]]) -> list[socket.soc
 
 def main() -> None:
     import sys as _sys
+
+    if len(_sys.argv) >= 2 and _sys.argv[1] == "wiki":
+        raise SystemExit(run_wiki_cli(_sys.argv[2:]))
 
     if len(_sys.argv) >= 2 and _sys.argv[1] == "curate-sessions":
         cp = argparse.ArgumentParser(prog="ai-desk curate-sessions", description="Run nightly QA session curator")

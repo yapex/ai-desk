@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +50,7 @@ def plan_declared_manifest(
 
         if act == "write_report" and company:
             intent = "raw"
-            if adapter == "yapex_ob" and fixed_name:
+            if adapter in ("yapex_ob", "native_wiki") and fixed_name:
                 target_rel = f"raw/reports/{company}/{company}-{_sanitize_filename(fixed_name)}.md"
             else:
                 target_rel = _preview_target_relpath(
@@ -63,10 +64,12 @@ def plan_declared_manifest(
                 )
         elif act == "write_mp":
             intent = "raw"
-            target_rel = (
-                f"raw/公众号文章/{title}.md"
-                if adapter == "yapex_ob"
-                else _preview_target_relpath(
+            if adapter == "yapex_ob":
+                target_rel = f"raw/公众号文章/{title}.md"
+            elif adapter == "native_wiki":
+                target_rel = f"raw/mp/{date.today().strftime('%Y%m%d')}_{title}.md"
+            else:
+                target_rel = _preview_target_relpath(
                     adapter,
                     intent="raw",
                     page_type="idea",
@@ -75,7 +78,6 @@ def plan_declared_manifest(
                     title=title,
                     target_name=target_name,
                 )
-            )
         elif act == "write_page":
             intent = str(item.get("intent") or "new_topic")
             target_rel = _preview_target_relpath(
@@ -212,7 +214,7 @@ def plan_single_doc_auto(
             page_type = str(ov["page_type"]).strip()
         elif company:
             page_type = "report"
-        elif looks_like_mp and adapter == "yapex_ob":
+        elif looks_like_mp and adapter in ("yapex_ob", "native_wiki"):
             page_type = "mp"
         else:
             page_type = "idea"
@@ -223,11 +225,15 @@ def plan_single_doc_auto(
     target_name = _sanitize_filename(str(ov.get("target_name") or title), fallback=title)
     summary = str(ov.get("summary") or meta.get("summary") or "").strip()
 
-    if adapter == "yapex_ob" and default_intent == "raw" and page_type == "mp":
-        clean_mp_title = title[4:].strip() if title.startswith("公众号-") else title
-        target_rel = f"raw/公众号文章/{_sanitize_filename(clean_mp_title)}.md"
-        title = _sanitize_filename(clean_mp_title)
-        desc = "识别为公众号文章，自动归档至 raw/公众号文章/"
+    if adapter in ("yapex_ob", "native_wiki") and default_intent == "raw" and page_type == "mp":
+        clean_mp_title = _sanitize_filename(title[4:].strip() if title.startswith("公众号-") else title)
+        if adapter == "yapex_ob":
+            target_rel = f"raw/公众号文章/{clean_mp_title}.md"
+            desc = "识别为公众号文章，自动归档至 raw/公众号文章/"
+        else:
+            target_rel = f"raw/mp/{date.today().strftime('%Y%m%d')}_{clean_mp_title}.md"
+            desc = "识别为网页/公众号文章，自动归档至 raw/mp/"
+        title = clean_mp_title
     elif default_intent == "raw" and page_type == "report" and company:
         target_rel = _preview_target_relpath(
             adapter,

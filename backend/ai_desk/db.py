@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -15,6 +16,9 @@ from typing import Any, Iterator
 from .config import (
     DEFAULT_CURATOR_PREFS,
     DEFAULT_FILING_PREFS,
+    DEFAULT_GEMINI_DOCK_URL,
+    DEFAULT_MAGPIE_BASE_URL,
+    DEFAULT_MINERU_SERVICE_URL,
     DEFAULT_PI_AGENT_CONFIG,
     FILING_CATEGORIES,
     FILING_SCAN_MODES,
@@ -22,6 +26,7 @@ from .config import (
     LLM_REASONING_EFFORTS,
     LLM_TASK_SLOTS,
     PI_API_STYLES,
+    PI_PROVIDER_ENV_KEYS,
     PI_THINKING_OPTIONS,
     WEB_RESEARCH_PROTOCOLS,
     Settings,
@@ -265,6 +270,26 @@ CREATE TABLE IF NOT EXISTS curation_runs (
 CREATE INDEX IF NOT EXISTS idx_curation_runs_created
 ON curation_runs(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS tracked_companies (
+    canonical_code TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    market TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT '观察',
+    tracking_enabled INTEGER NOT NULL DEFAULT 1,
+    next_report_date TEXT NOT NULL DEFAULT '',
+    next_period TEXT NOT NULL DEFAULT '',
+    last_analyzed_period TEXT NOT NULL DEFAULT '',
+    last_analyzed_at TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracked_companies_tier
+ON tracked_companies(tracking_enabled, tier, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS vic_item_states (
     idea_id TEXT PRIMARY KEY,
     user_priority TEXT NOT NULL DEFAULT '',
@@ -295,6 +320,7 @@ class DeskStore:
         self.settings = settings
         self._lock = threading.RLock()
         self._init_db()
+        self.apply_extensions_to_settings()
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -736,6 +762,8 @@ class DeskStore:
                     break
             if changed:
                 self.set_setting("ai_config", saved_ai)
+        if str(sanitized.get("api_key") or "").strip() or str(sanitized.get("base_url") or "").strip():
+            self.mark_onboarding_completed(True)
         return sanitized
 
     def get_runtime_ai_config(self) -> dict[str, Any]:
@@ -1039,6 +1067,13 @@ class DeskStore:
             if pi_prof.get("api_key") is not None:
                 cur_pi["api_key"] = pi_prof.get("api_key", "")
             self.set_setting("pi_agent_config", cur_pi)
+        if any(
+            str(p.get("api_key") or "").strip()
+            or (p.get("protocol") == "openai_compatible" and not p.get("requires_api_key", True) and str(p.get("base_url") or "").strip())
+            or p.get("protocol") == "gemini_dock"
+            for p in normalized
+        ):
+            self.mark_onboarding_completed(True)
         return self.get_runtime_ai_config()
 
     def save_reader_prefs(self, prefs: dict[str, Any]) -> dict[str, Any]:
@@ -1156,6 +1191,8 @@ class DeskStore:
             "pi_model": ai["pi_model"],
             "pi_thinking": ai["pi_thinking"],
             "pi_agent_config": public_pi_cfg,
+            "extensions": self.get_extensions_config(),
+            "needs_onboarding": self.compute_needs_onboarding(),
             "capabilities": {
                 "gemini_dock_enabled": bool(self.settings.gemini_dock_enabled),
                 "magpie_enabled": bool(self.settings.magpie_enabled),
@@ -2451,3 +2488,338 @@ class DeskStore:
                 (iid,),
             ).fetchone()
         return self._serialize_vic_state(row)
+
+    # ---------- Hot-Toggle Amplifier Extensions & Onboarding ----------
+
+    def _default_extensions_config(self) -> dict[str, dict[str, Any]]:
+        return {
+            "gemini_dock": {
+                "enabled": bool(self.settings.gemini_dock_enabled),
+                "url": (self.settings.gemini_dock_url or DEFAULT_GEMINI_DOCK_URL).rstrip("/"),
+            },
+            "mineru": {
+                "enabled": bool((self.settings.mineru_service_url or "").strip()),
+                "url": (
+                    self.settings.mineru_service_url
+                    or os.environ.get("AI_DESK_MINERU_DEFAULT_URL", "").strip()
+                    or DEFAULT_MINERU_SERVICE_URL
+                ).rstrip("/"),
+            },
+            "magpie": {
+                "enabled": bool(self.settings.magpie_enabled),
+                "url": (self.settings.magpie_base_url or DEFAULT_MAGPIE_BASE_URL).rstrip("/"),
+            },
+        }
+
+    def _sanitize_extensions_config(self, raw: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+        base = self._default_extensions_config()
+        if not isinstance(raw, dict):
+            return base
+        for key in ("gemini_dock", "mineru", "magpie"):
+            entry = raw.get(key)
+            if not isinstance(entry, dict):
+                continue
+            if isinstance(entry.get("enabled"), bool):
+                base[key]["enabled"] = entry["enabled"]
+            url_raw = entry.get("url")
+            if isinstance(url_raw, str) and url_raw.strip():
+                base[key]["url"] = url_raw.strip().rstrip("/")
+        return base
+
+    def get_extensions_config(self) -> dict[str, dict[str, Any]]:
+        saved = self.get_setting("extensions_config", None)
+        return self._sanitize_extensions_config(saved if isinstance(saved, dict) else None)
+
+    def apply_extensions_to_settings(self, cfg: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+        ext = self._sanitize_extensions_config(cfg) if cfg is not None else self.get_extensions_config()
+        self.settings.gemini_dock_enabled = bool(ext["gemini_dock"]["enabled"])
+        self.settings.gemini_dock_url = str(ext["gemini_dock"]["url"]).rstrip("/")
+        self.settings.mineru_service_url = (
+            str(ext["mineru"]["url"]).rstrip("/") if ext["mineru"]["enabled"] else ""
+        )
+        self.settings.magpie_enabled = bool(ext["magpie"]["enabled"])
+        self.settings.magpie_base_url = str(ext["magpie"]["url"]).rstrip("/")
+        return ext
+
+    def save_extensions_config(self, patch: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        cur = self.get_extensions_config()
+        merged: dict[str, Any] = {k: dict(v) for k, v in cur.items()}
+        if isinstance(patch, dict):
+            for key in ("gemini_dock", "mineru", "magpie"):
+                if isinstance(patch.get(key), dict):
+                    merged[key].update(patch[key])
+        sanitized = self._sanitize_extensions_config(merged)
+        self.set_setting("extensions_config", sanitized)
+        self.apply_extensions_to_settings(sanitized)
+
+        saved_ai = self.get_setting("ai_config", None)
+        if isinstance(saved_ai, dict) and isinstance(saved_ai.get("llm_profiles"), list):
+            profs = [dict(p) for p in saved_ai["llm_profiles"] if isinstance(p, dict)]
+            ids = {str(p.get("id") or "") for p in profs}
+            changed = False
+
+            if sanitized["gemini_dock"]["enabled"]:
+                if "builtin-gemini-dock" not in ids:
+                    profs.append(
+                        self._normalize_profile_record(
+                            {
+                                "id": "builtin-gemini-dock",
+                                "name": "GeminiDock（本机 Gemini.app）",
+                                "protocol": "gemini_dock",
+                                "template_id": "gemini_dock",
+                                "model": "gemini-app-current",
+                                "base_url": sanitized["gemini_dock"]["url"],
+                                "requires_api_key": False,
+                            },
+                            len(profs),
+                        )
+                    )
+                    changed = True
+                else:
+                    for p in profs:
+                        if p.get("id") == "builtin-gemini-dock":
+                            p["base_url"] = sanitized["gemini_dock"]["url"]
+                            changed = True
+            else:
+                new_profs = [p for p in profs if p.get("id") != "builtin-gemini-dock"]
+                if len(new_profs) != len(profs) and new_profs:
+                    profs = new_profs
+                    changed = True
+
+            if sanitized["magpie"]["enabled"]:
+                if "builtin-magpie" not in {str(p.get("id") or "") for p in profs}:
+                    profs.append(
+                        self._normalize_profile_record(
+                            {
+                                "id": "builtin-magpie",
+                                "name": "Magpie 极速（本机免Key）",
+                                "protocol": "openai_compatible",
+                                "template_id": "magpie",
+                                "base_url": sanitized["magpie"]["url"],
+                                "model": "group/routine",
+                                "api_key": "",
+                                "requires_api_key": False,
+                                "reasoning_effort": "none",
+                            },
+                            len(profs),
+                        )
+                    )
+                    changed = True
+                else:
+                    for p in profs:
+                        if p.get("id") in ("builtin-magpie", "builtin-magpie-flash"):
+                            p["base_url"] = sanitized["magpie"]["url"]
+                            changed = True
+            else:
+                new_profs = [p for p in profs if p.get("id") not in ("builtin-magpie", "builtin-magpie-flash")]
+                if len(new_profs) != len(profs) and new_profs:
+                    profs = new_profs
+                    changed = True
+
+            if changed and profs:
+                valid_ids = {str(p.get("id") or "") for p in profs}
+                saved_ai["llm_profiles"] = profs
+                if saved_ai.get("default_profile_id") not in valid_ids:
+                    saved_ai["default_profile_id"] = profs[0]["id"]
+                if isinstance(saved_ai.get("task_routes"), dict):
+                    for slot, pid in list(saved_ai["task_routes"].items()):
+                        if pid and pid not in valid_ids:
+                            saved_ai["task_routes"][slot] = None
+                self.set_setting("ai_config", saved_ai)
+        return sanitized
+
+    def compute_needs_onboarding(self) -> bool:
+        import os as _os
+
+        if self.get_setting("onboarding_completed", False):
+            return False
+        pi_cfg = self.get_pi_agent_config()
+        if str(pi_cfg.get("api_key") or "").strip():
+            return False
+        if str(pi_cfg.get("base_url") or "").strip():
+            return False
+        if str(pi_cfg.get("provider") or "").strip() == "google-ai-ultra" and self.settings.pi_auth_file.is_file():
+            return False
+        for env_keys in PI_PROVIDER_ENV_KEYS.values():
+            for ek in env_keys:
+                if (_os.environ.get(ek) or "").strip():
+                    return False
+        if self.settings.gemini_dock_enabled or self.settings.magpie_enabled:
+            return False
+        ai = self.get_runtime_ai_config()
+        for prof in ai.get("llm_profiles") or []:
+            if not isinstance(prof, dict):
+                continue
+            if str(prof.get("api_key") or "").strip():
+                return False
+            proto = str(prof.get("protocol") or "").strip()
+            if proto == "openai_compatible" and not prof.get("requires_api_key", True) and str(prof.get("base_url") or "").strip():
+                return False
+        return True
+
+    def mark_onboarding_completed(self, completed: bool = True) -> None:
+        self.set_setting("onboarding_completed", bool(completed))
+
+    # ---------- Self-Maintained Tracked Companies & Earnings Calendar ----------
+
+    @staticmethod
+    def _serialize_tracked_company(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        return {
+            "canonical_code": str(r.get("canonical_code") or ""),
+            "symbol": str(r.get("symbol") or ""),
+            "name": str(r.get("name") or ""),
+            "market": str(r.get("market") or ""),
+            "tier": str(r.get("tier") or "观察"),
+            "tracking_enabled": bool(r.get("tracking_enabled", 1)),
+            "next_report_date": str(r.get("next_report_date") or ""),
+            "next_period": str(r.get("next_period") or ""),
+            "last_analyzed_period": str(r.get("last_analyzed_period") or ""),
+            "last_analyzed_at": str(r.get("last_analyzed_at") or ""),
+            "source": str(r.get("source") or "manual"),
+            "notes": str(r.get("notes") or ""),
+            "created_at": str(r.get("created_at") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+
+    def list_tracked_companies(self, *, include_disabled: bool = False) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            if include_disabled:
+                rows = conn.execute(
+                    "SELECT * FROM tracked_companies ORDER BY tracking_enabled DESC, tier ASC, updated_at DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM tracked_companies WHERE tracking_enabled = 1 ORDER BY tier ASC, updated_at DESC"
+                ).fetchall()
+        return [self._serialize_tracked_company(r) for r in rows]
+
+    def get_tracked_company(self, canonical_code: str) -> dict[str, Any] | None:
+        code = (canonical_code or "").strip()
+        if not code:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM tracked_companies WHERE canonical_code = ?",
+                (code,),
+            ).fetchone()
+        return self._serialize_tracked_company(row) if row is not None else None
+
+    def upsert_tracked_company(
+        self,
+        *,
+        canonical_code: str,
+        symbol: str,
+        name: str = "",
+        market: str = "",
+        tier: str | None = None,
+        tracking_enabled: bool | None = None,
+        next_report_date: str | None = None,
+        next_period: str | None = None,
+        last_analyzed_period: str | None = None,
+        last_analyzed_at: str | None = None,
+        source: str = "manual",
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        code = (canonical_code or "").strip()
+        if not code:
+            raise ValueError("canonical_code 不能为空")
+        now = utc_now_iso()
+        is_auto = source == "auto_research"
+        with self._lock, self._conn() as conn:
+            existing = conn.execute(
+                "SELECT * FROM tracked_companies WHERE canonical_code = ?",
+                (code,),
+            ).fetchone()
+            if existing is not None:
+                ex = dict(existing)
+                eff_symbol = (symbol or ex.get("symbol") or code).strip()
+                eff_name = (name or ex.get("name") or eff_symbol).strip()
+                eff_market = (market or ex.get("market") or "").strip().upper()
+                eff_tier = ex.get("tier") if (is_auto or tier is None) else (tier.strip() or "观察")
+                eff_enabled = int(ex.get("tracking_enabled", 1)) if (is_auto or tracking_enabled is None) else int(bool(tracking_enabled))
+                eff_next_date = ex.get("next_report_date") if (is_auto or next_report_date is None) else next_report_date.strip()[:10]
+                eff_next_period = ex.get("next_period") if (is_auto or next_period is None) else next_period.strip()
+                eff_last_period = (
+                    last_analyzed_period.strip()
+                    if (last_analyzed_period is not None and last_analyzed_period.strip())
+                    else str(ex.get("last_analyzed_period") or "")
+                )
+                eff_last_at = (
+                    last_analyzed_at.strip()
+                    if (last_analyzed_at is not None and last_analyzed_at.strip())
+                    else str(ex.get("last_analyzed_at") or "")
+                )
+                eff_notes = ex.get("notes") if (is_auto or notes is None) else notes.strip()
+                eff_source = str(ex.get("source") or source) if is_auto else source
+                conn.execute(
+                    """
+                    UPDATE tracked_companies
+                    SET symbol = ?, name = ?, market = ?, tier = ?, tracking_enabled = ?,
+                        next_report_date = ?, next_period = ?, last_analyzed_period = ?,
+                        last_analyzed_at = ?, source = ?, notes = ?, updated_at = ?
+                    WHERE canonical_code = ?
+                    """,
+                    (
+                        eff_symbol,
+                        eff_name,
+                        eff_market,
+                        eff_tier,
+                        eff_enabled,
+                        eff_next_date,
+                        eff_next_period,
+                        eff_last_period,
+                        eff_last_at,
+                        eff_source,
+                        eff_notes,
+                        now,
+                        code,
+                    ),
+                )
+            else:
+                eff_symbol = (symbol or code).strip()
+                eff_name = (name or eff_symbol).strip()
+                eff_market = (market or "").strip().upper()
+                eff_tier = (tier or "观察").strip() or "观察"
+                eff_enabled = 1 if tracking_enabled is None else int(bool(tracking_enabled))
+                conn.execute(
+                    """
+                    INSERT INTO tracked_companies (
+                        canonical_code, symbol, name, market, tier, tracking_enabled,
+                        next_report_date, next_period, last_analyzed_period, last_analyzed_at,
+                        source, notes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        code,
+                        eff_symbol,
+                        eff_name,
+                        eff_market,
+                        eff_tier,
+                        eff_enabled,
+                        (next_report_date or "").strip()[:10],
+                        (next_period or "").strip(),
+                        (last_analyzed_period or "").strip(),
+                        (last_analyzed_at or "").strip(),
+                        source,
+                        (notes or "").strip(),
+                        now,
+                        now,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM tracked_companies WHERE canonical_code = ?",
+                (code,),
+            ).fetchone()
+        return self._serialize_tracked_company(row)
+
+    def delete_tracked_company(self, canonical_code: str) -> bool:
+        code = (canonical_code or "").strip()
+        if not code:
+            return False
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM tracked_companies WHERE canonical_code = ?",
+                (code,),
+            )
+            return cur.rowcount > 0
