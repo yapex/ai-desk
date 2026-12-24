@@ -1,6 +1,6 @@
 # AGENTS.md — AI Desk Agent 安装与使用指南
 
-> 本文档面向自动化 Agent（Coding Agent / Research Agent / 运维 Agent）。所有路径、环境变量、CLI 子命令与 HTTP API 均来自仓库当前实现；执行安装、联调或运维操作时直接按本手册执行与验收，不要凭记忆猜参数。
+> 本文档面向自动化 Agent（Coding Agent / Research Agent / 运维 Agent），聚焦**部署路径、容器挂载、机器自检与运维硬红线**等无法仅靠接口代码推断的运行时知识。**HTTP API、CLI 参数与环境变量的唯一事实源是仓库源码与运行时自省（`/openapi.json`、`--help`）**，执行调用前请直接核对，不要背诵静态文档字段。
 
 ## 1. 定位与容器内路径布局
 
@@ -119,108 +119,58 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
 
 # 5. 容器内数据管线与内置 LLM Wiki 校验
 docker exec ai-desk ls -la /opt/ai-desk/builtin-skills/llm-wiki/SKILL.md
-docker exec ai-desk uv run --project /opt/ai-desk/invest-skills/data-pipeline \
-  python /opt/ai-desk/invest-skills/data-pipeline/scripts/data_pipeline.py doctor
+docker exec ai-desk ai-desk data doctor
 docker exec ai-desk ai-desk wiki lint /data/wikis/workspace --json  # 若存在 workspace
 ```
 
-## 4. Agent 使用接口速查（仅列已核验路由与 CLI）
+## 4. 实时自省与源码入口（Code-as-Docs）
 
-### 4.1 编程式配置 1 个主 LLM（解除 Playground 引导）
+> 不要在文档里维护第二份接口拷贝。发起调用前用以下自省命令或直接读对应源码获取最新契约。
+
+### 4.1 运行时查询 HTTP API 与 Pydantic Schema
 
 ```bash
-curl -fsS -X PUT "$BASE/api/settings" -H 'Content-Type: application/json' -d '{
-  "llm_profiles": [
-    {
-      "id": "onboarding-primary",
-      "name": "DeepSeek",
-      "protocol": "openai_compatible",
-      "template_id": "deepseek",
-      "provider": "deepseek",
-      "model": "deepseek-chat",
-      "base_url": "https://api.deepseek.com/v1",
-      "api_key": "<YOUR_KEY>",
-      "requires_api_key": true
-    }
-  ],
-  "default_profile_id": "onboarding-primary",
-  "task_routes": {"overview": null, "qa": null, "research": null, "writeback": null, "annotate": null},
-  "pi_agent_config": {
-    "provider": "deepseek",
-    "model": "deepseek-chat",
-    "api_style": "openai-completions",
-    "base_url": "https://api.deepseek.com/v1",
-    "api_key": "<YOUR_KEY>"
-  }
-}'
-# 实测 LLM 连通性（返回 ok / latency_ms / reply_preview / error）
-curl -fsS -X POST "$BASE/api/llm/test" -H 'Content-Type: application/json' \
-  -d '{"profile_id":"onboarding-primary"}'
+# 按前缀筛选当前运行实例暴露的全部路由与方法
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsS "$BASE/openapi.json" \
+  | python3 -c "import json,sys; p=json.load(sys.stdin)['paths']; print('\n'.join(f'{k}: {sorted(v)}' for k,v in sorted(p.items()) if k.startswith('/api/')))"
+
+# 查看某请求模型完整字段（例：StartResearchRunRequest）
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsS "$BASE/openapi.json" \
+  | python3 -c "import json,sys; s=json.load(sys.stdin)['components']['schemas']; print(json.dumps(s['StartResearchRunRequest'], ensure_ascii=False, indent=2))"
 ```
 
-### 4.2 外部放大器热开关（无需重启容器）
+浏览器可直达 `$BASE/docs` 查看交互式 OpenAPI 文档。
 
-- `GET /api/extensions` — 查询三放大器配置与 `capabilities`
-- `PUT /api/extensions` — 切换或改地址，例：`{"mineru":{"enabled":true,"url":"http://host.docker.internal:8792"}}`
-- `POST /api/extensions/probe` — 在线探活，例：`{"service":"gemini_dock"}`（可选传 `url`）
-
-### 4.3 多知识库与联邦检索
-
-- `GET /api/wikis` / `POST /api/wikis` / `PATCH /api/wikis/{wiki_id}` / `DELETE /api/wikis/{wiki_id}`
-- `GET /api/wikis/{wiki_id}/tree?refresh=false`
-- `GET /api/wikis/{wiki_id}/page?path=index.md`
-- `GET /api/wikis/{wiki_id}/search?q=自由现金流&federated=true`
-- `POST /api/qa/ask`（SSE 流式问答）；`POST /api/qa/messages/{message_id}/answer-now`（热切快答）
-
-### 4.4 收件箱投递、原子入库与回滚
-
-- 投递：`POST /api/docs`（Markdown/HTML）、`POST /api/docs/url`（网页/公众号/PDF URL）、`POST /api/docs/upload`（Multipart 文件）
-- 列表与管理：`GET /api/docs`、`GET/PATCH/DELETE /api/docs/{doc_id}`、`POST /api/docs/batch`
-- 规划与执行：`POST /api/docs/{doc_id}/ingest/plan` → `POST /api/docs/{doc_id}/ingest/execute`
-- 审计与回滚：`GET /api/writeback/runs`、`GET /api/writeback/runs/{run_id}`、`POST /api/writeback/runs/{run_id}/revert`
-
-### 4.5 投研流程编排
-
-- 意图分流（**不会启动重任务**）：`POST /api/desk/intent`，体 `{"text":"拆一下腾讯最新一期财报"}`
-- 显式启动：`POST /api/research/runs`
-- 查询/取消/读报告/正式发布：`GET /api/research/runs`、`GET /api/research/runs/{run_id}`、`POST /api/research/runs/{run_id}/cancel`、`GET /api/research/runs/{run_id}/reports`、`POST /api/research/runs/{run_id}/publish`
-
-### 4.6 自维护跟踪公司与财报日历
-
-- `GET /api/desk/tracked?include_disabled=true`
-- `POST /api/desk/tracked` — 例：`{"symbol":"00700.HK","name":"腾讯控股","tier":"持仓"}`（`next_report_date` 留空则按市场自动估算）
-- `PATCH /api/desk/tracked/{code}` / `DELETE /api/desk/tracked/{code}`
-- `GET /api/desk/radar` — 返回 `recent_research`、`earnings.calendar_items`、`vic`、`geminidock_health`
-
-### 4.7 原生 CLI 子命令
+### 4.2 运行时查询 CLI 参数契约
 
 ```bash
-# 服务启动
-ai-desk --host 127.0.0.1 --port 8785 [--extra-listen 0.0.0.0:8786]
+# 统一服务 CLI（支持宿主机薄调用 --server ${AI_DESK_URL:-http://127.0.0.1:8785} 或 docker exec ai-desk ai-desk ...）
+ai-desk research --help && ai-desk research run --help
+ai-desk inbox --help && ai-desk inbox submit --help
+ai-desk data --help
 
-# 内置 LLM Wiki 引擎
-ai-desk wiki init <vault_dir> --title "Workspace"
-ai-desk wiki page <vault_dir> --type entity --name "公司名" --body-file note.md
-ai-desk wiki report <vault_dir> --company "公司名" --title "3R分析" --fixed-name "3R分析" --body-file 3r.md
-ai-desk wiki idea <vault_dir> --title "主题" --category "对话产出" --body-file idea.md
-ai-desk wiki mp <vault_dir> --title "文章标题" --body-file mp.md
-ai-desk wiki lint <vault_dir> --json
+# 内置 LLM Wiki 引擎（参数以 argparse 为准，勿凭记忆猜 flag 名）
+ai-desk wiki --help && ai-desk wiki page --help && ai-desk wiki report --help
 
 # 夜间会话自动萃取
-ai-desk curate-sessions --mode inbox_review --json
-
-# 通用服务 CLI（支持宿主机薄调用 --server ${AI_DESK_URL:-http://127.0.0.1:8785} 或 docker exec ai-desk ai-desk ...）
-ai-desk research run 00700.HK --period 2026Q3 --rings teardown --engine hybrid --wait --out-dir ./out --json
-ai-desk research run AAPL --period 2017Q2 --rings 3r --engine geminidock --as-of 2017-05-03 --export-audit-dir /data/rehearsal/runs/s0 --wait --json
-ai-desk research status <run_id> --json
-ai-desk research cancel <run_id> --json
-ai-desk research reports <run_id> --out-dir ./out --json
-ai-desk inbox submit --file ./note.md --title "标题" --json
-ai-desk inbox url "https://example.com/article" --json
-ai-desk inbox list --limit 10 --json
-ai-desk data doctor
-ai-desk data validate /path/to/bundle.json --target teardown
+ai-desk curate-sessions --help
 ```
+
+### 4.3 源码唯一事实源索引
+
+| 接口 / 能力域 | 唯一事实源（源码入口 & 关键符号） | 运行时自省方式 |
+| --- | --- | --- |
+| **HTTP API 全量路由与请求/响应 Schema** | `backend/ai_desk/server.py`（`*Request` Pydantic 模型、`create_app`） | `GET /openapi.json` 或 `/docs` |
+| **统一服务 CLI（`research` / `inbox` / `data`）** | `backend/ai_desk/cli_client.py`（`run_service_cli`）、`backend/ai_desk/server.py`（`main`） | `ai-desk {research,inbox,data} --help` 及各子命令 `--help` |
+| **原生 LLM Wiki CLI（`ai-desk wiki`）** | `backend/ai_desk/wiki_engine.py`（`run_wiki_cli`）、`skills/llm-wiki/SKILL.md` | `ai-desk wiki --help` 及各子命令 `--help` |
+| **全部环境变量、默认值与容器↔宿主机路径映射** | `backend/ai_desk/config.py`（`Settings`、`parse_host_path_map`、`map_container_to_host_path`、`resolve_geminidock_archive_dir`）、`.env.example` | `GET /api/settings` |
+| **投研编排与隔离透传（Pi / GeminiDock / Hybrid / `as_of`）** | `backend/ai_desk/research_orchestrator.py`（`ResearchOrchestrator`）、`backend/ai_desk/gemini_dock_bridge.py`（`enqueue_invest_workup_job`） | `POST /api/desk/intent`、`GET /api/research/runs/{id}` |
+| **意图分流、雷达与自维护财报日历** | `backend/ai_desk/intent_router.py`（`classify_desk_intent`）、`backend/ai_desk/desk_radar.py`、`backend/ai_desk/db.py` | `GET /api/desk/radar`、`GET /api/desk/tracked` |
+| **收件箱投递、入库规划与原子回滚** | `backend/ai_desk/inbox_store.py`、`backend/ai_desk/inbox_ingest.py`、`backend/ai_desk/writeback.py` | `GET /api/docs`、`GET /api/writeback/runs` |
+| **容器镜像、代理改写与部署脚本** | `Dockerfile`、`docker-compose.yml`、`docker/entrypoint.sh`、`docker/uv-shim.sh`、`scripts/deploy_mac.sh`、`scripts/build_docker_image.sh`、`scripts/migrate_to_invest_data.sh` | 各脚本 `--help`、`docker compose config` |
+| **可执行契约与回归用例（权威行为示例）** | `backend/tests/`（重点：`test_cli_service_interface.py`、`test_intent_and_research_runs.py`、`test_extensions_and_tracked_calendar.py`、`test_wiki_engine_and_playground.py`、`test_docker_packaging_scripts.py`） | `uv run pytest -q` |
+
+> 提示：`/api/desk/intent` 仅做意图分流、不会启动重任务；实际执行投研请显式调用 `POST /api/research/runs` 或 `ai-desk research run`。配置 1 个主 LLM、热开关放大器、多知识库管理、收件箱入库/回滚、自维护跟踪公司与财报日历的精确 JSON 字段均以 `GET /openapi.json` 及 `backend/tests/` 中对应回归用例为准。
 
 ## 5. 硬红线与常见避坑
 
