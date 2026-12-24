@@ -22,6 +22,30 @@ export function stripFrontmatter(md: string): string {
   return m ? clean.slice(m[0].length) : clean
 }
 
+/**
+ * Strip a leading `# H1` line when it duplicates the document title header already shown above.
+ */
+export function stripLeadingDuplicateH1(md: string, title: string): string {
+  const normalizedTitle = (title || '').replace(/[\s\u3000]+/g, ' ').trim().toLowerCase()
+  if (!normalizedTitle) return md || ''
+  const clean = (md || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+  const lines = clean.split('\n')
+  let firstIdx = 0
+  while (firstIdx < lines.length && !lines[firstIdx].trim()) {
+    firstIdx += 1
+  }
+  if (firstIdx >= lines.length) return clean
+  const m = lines[firstIdx].match(/^[ \t]*#[ \t]+(.+?)[ \t]*#*[ \t]*$/)
+  if (!m) return clean
+  const headingNorm = m[1].replace(/[\s\u3000]+/g, ' ').trim().toLowerCase()
+  if (headingNorm !== normalizedTitle) return clean
+  let nextIdx = firstIdx + 1
+  while (nextIdx < lines.length && !lines[nextIdx].trim()) {
+    nextIdx += 1
+  }
+  return lines.slice(nextIdx).join('\n')
+}
+
 export function linkifyAiWikilinks(md: string): string {
   const lines = (md || '').split('\n')
   let inFence = false
