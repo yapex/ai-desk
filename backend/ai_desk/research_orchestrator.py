@@ -172,6 +172,8 @@ class ResearchOrchestrator:
         eff_engine = engine_override if engine_override in ("hybrid", "geminidock", "pi") else rec_engine
         if not self._settings.gemini_dock_enabled and eff_engine in ("hybrid", "geminidock"):
             eff_engine = "pi"
+        if is_dry_run and eff_engine == "pi":
+            raise ValueError("Pi 引擎暂不支持 dry_run 模式，请指定 engine='geminidock' 或 'hybrid'（并启用 GeminiDock）。")
 
         # Pre-flight Google OAuth check when Pi runs (standalone pi, or hybrid prep/l2_blind)
         if eff_engine == "pi" or (eff_engine == "hybrid" and ("prep" in clean_steps or "l2_blind" in clean_steps)):
@@ -274,7 +276,9 @@ class ResearchOrchestrator:
             elif engine == "geminidock":
                 await self._execute_geminidock(run_id, symbol, company_name, period, user_prompt, steps, cancel_ev, opts)
             else:
-                await self._execute_pi_pipeline(run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev)
+                await self._execute_pi_pipeline(
+                    run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev, opts
+                )
         except asyncio.CancelledError:
             now = utc_now_iso()
             cur = self._store.get_research_run(run_id)
@@ -1019,6 +1023,7 @@ class ResearchOrchestrator:
         work_dir: Path,
         allow_fallback: bool,
         cancel_ev: asyncio.Event,
+        workup_options: dict[str, Any] | None = None,
     ) -> None:
         l0_results: dict[str, Any] = {}
         prior_reports: list[str] = []
@@ -1197,20 +1202,32 @@ class ResearchOrchestrator:
                 finished_at=utc_now_iso(),
             )
 
+        opts = dict(workup_options or {})
+        clean_as_of = str(opts.get("as_of") or "").strip()
+        isolated = bool(clean_as_of) or bool(opts.get("no_prior_context"))
+        is_dry_run = bool(opts.get("dry_run"))
         all_passed = bool(l0_results) and all(bool(v.get("passed")) for v in l0_results.values())
         fin_now = utc_now_iso()
-        self._auto_track_done_run(symbol, company_name, period, fin_now)
+        if not isolated and not is_dry_run:
+            self._auto_track_done_run(symbol, company_name, period, fin_now)
+        l0_sum: dict[str, Any] = {
+            "all_passed": all_passed,
+            "steps": l0_results,
+            "engine": "pi",
+            "skill_versions": read_current_skill_versions(self._settings),
+        }
+        if isolated:
+            l0_sum["isolated"] = True
+        if clean_as_of:
+            l0_sum["as_of"] = clean_as_of
+        if is_dry_run:
+            l0_sum["dry_run"] = True
         self._store.update_research_run(
             run_id,
             status="done",
             current_step="done",
             archive_dir=str(work_dir),
-            l0_summary={
-                "all_passed": all_passed,
-                "steps": l0_results,
-                "engine": "pi",
-                "skill_versions": read_current_skill_versions(self._settings),
-            },
+            l0_summary=l0_sum,
             finished_at=utc_now_iso(),
         )
 
