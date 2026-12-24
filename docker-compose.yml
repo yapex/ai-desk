@@ -1,0 +1,24 @@
+services:
+  ai-desk:
+    image: ${AI_DESK_IMAGE:-ai-desk:local}
+    container_name: ${AI_DESK_CONTAINER_NAME:-ai-desk}
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${AI_DESK_BIND_ADDR:-127.0.0.1}:${AI_DESK_HOST_PORT:-8785}:8785"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - "${AI_DESK_HOST_STATE_DIR:-./.docker-data/state}:/data/state"
+      - "${AI_DESK_HOST_WIKIS_DIR:-./.docker-data/wikis}:/data/wikis"
+      - "${AI_DESK_HOST_IR_DIR:-./.docker-data/ir-materials}:/data/ir-materials"
+      - "${AI_DESK_HOST_INVEST_DB_DIR:-./.docker-data/invest-db}:/data/invest-db"
+      - "${AI_DESK_HOST_PI_AUTH_DIR:-./.docker-data/pi-auth}:/data/pi-auth"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8785/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

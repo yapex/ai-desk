@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+.pytest_cache
+.ruff_cache
+**/__pycache__
+**/*.py[cod]
+frontend/node_modules
+frontend/dist
+frontend/.vite
+.env
+.env.*
+!.env.example
+docker-compose.override.yml
+.docker-data
+*.sqlite*
+.DS_Store

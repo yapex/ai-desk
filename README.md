@@ -43,6 +43,27 @@ cd ..
 
 > 跨仓提示：`gemini-dock` 的 `delivery/companion.py` 默认仍投递 `http://127.0.0.1:8785/api/docs`，端口与协议 100% 兼容，后续可按需同步其注释文案与 `com.yapex.ai-desk` 提示。
 
+## Docker 容器化与 Mac 一键部署
+
+将前后端、`uv`、Node 22、隔离 Pi CLI（`@earendil-works/pi-coding-agent`）、`invest-skills`（含 Linux `data-pipeline/.venv`）、`ob-wiki` 与 `git`/`ripgrep` 打入单个 `linux/arm64` 镜像；LLM 与宿主机桥接（GeminiDock / MinerU / Magpie / 夜间萃取）全部按需开关，最简只需配置 **1 个可运行的 LLM** 即可跑通全流程。
+
+```bash
+# 1. 一键交互式部署向导（生成 .env 与 docker-compose.override.yml，自动构建并启动）
+./scripts/deploy_mac.sh
+
+# 非交互 / 干跑预览配置（不启动容器）
+./scripts/deploy_mac.sh --non-interactive --dry-run --output-dir "$TMPDIR/ai-desk-preview"
+
+# 2. 单独构建镜像（可选导出离线 tar.gz 供另一台 Mac 导入）
+./scripts/build_docker_image.sh --tag ai-desk:local
+./scripts/build_docker_image.sh --tag ai-desk:local --export ~/ai-desk-arm64.tar.gz
+
+# 3. 另一台 Mac 离线导入并启动
+./scripts/deploy_mac.sh --import ~/ai-desk-arm64.tar.gz --skip-build
+```
+
+常用变量见 [.env.example](.env.example)。宿主机桥接通过 `host.docker.internal` 连通，容器启动时会自动将 `HTTP_PROXY`/`HTTPS_PROXY` 中的 `127.0.0.1`/`localhost` 改写为 `host.docker.internal`；若开发期需要热改本机 `invest-skills` 或 `ob-wiki`，可在向导中开启 live-mount 覆盖镜像快照。
+
 ## 关键环境变量（均支持 `AI_DESK_*` 优先、回退 `WIKI_DESK_*`）
 
 | 变量 | 默认值 | 说明 |
