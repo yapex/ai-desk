@@ -1180,7 +1180,10 @@ def create_app(
                 "gemini_model_options": GEMINI_MODEL_OPTIONS,
                 "t3_model_catalog": cfg.t3_model_catalog,
                 "pi_model_catalog": load_pi_model_catalog(cfg.pi_auth_file, include_magpie=cfg.magpie_enabled),
-                "pi_available_skills": list_available_invest_skills(cfg.invest_skills_dir),
+                "pi_available_skills": list_available_invest_skills(
+                    cfg.invest_skills_dir,
+                    extra_dirs=[cfg.builtin_skills_dir],
+                ),
                 "pi_thinking_options": list(PI_THINKING_OPTIONS),
                 "wiki_presets": [
                     {"id": k, "label": v["label"], "prompt": v["prompt"]}

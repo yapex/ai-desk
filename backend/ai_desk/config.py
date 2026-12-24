@@ -162,6 +162,7 @@ _INVEST_SKILL_LABELS: dict[str, str] = {
     "earnings-call-transcript": "财报电话会纪要",
     "retail-store-economics": "零售单店经济模型",
     "drawdown-triage": "历史回撤王子落难筛查",
+    "llm-wiki": "原生 LLM Wiki 引擎（llm-wiki）",
 }
 
 LLM_PROVIDER_TEMPLATES: list[dict[str, Any]] = [
@@ -561,11 +562,13 @@ def load_pi_model_catalog(
     return catalog
 
 
-def list_available_invest_skills(invest_skills_dir: Path) -> list[dict[str, str]]:
-    """Scan local invest-skills directory for mountable SKILL.md folders."""
+def list_available_invest_skills(
+    invest_skills_dir: Path,
+    extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+) -> list[dict[str, str]]:
+    """Scan local invest-skills and optional built-in skill directories for SKILL.md folders."""
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    root = Path(invest_skills_dir)
 
     for skill_name in DEFAULT_INVEST_SKILLS:
         seen.add(skill_name)
@@ -577,7 +580,10 @@ def list_available_invest_skills(invest_skills_dir: Path) -> list[dict[str, str]
             }
         )
 
-    if root.is_dir():
+    for base in (invest_skills_dir, *(extra_dirs or ())):
+        root = Path(base)
+        if not root.is_dir():
+            continue
         for child in sorted(root.iterdir()):
             if not child.is_dir() or child.name in seen or child.name.startswith("."):
                 continue
@@ -816,6 +822,13 @@ def _default_invest_skills_dir() -> Path:
     return Path.home() / "workspace" / "invest-skills" / "skills"
 
 
+def _default_builtin_skills_dir() -> Path:
+    env_dir = _env("AI_DESK_BUILTIN_SKILLS_DIR").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path(__file__).resolve().parents[2] / "skills"
+
+
 def _default_portfolio_tracking_path() -> Path:
     env_path = _env("AI_DESK_PORTFOLIO_TRACKING_PATH").strip()
     if env_path:
@@ -966,6 +979,7 @@ class Settings:
     invest_db_dir: Path = field(default_factory=_default_invest_db_dir)
     data_pipeline_dir: Path = field(default_factory=_default_data_pipeline_dir)
     invest_skills_dir: Path = field(default_factory=_default_invest_skills_dir)
+    builtin_skills_dir: Path = field(default_factory=_default_builtin_skills_dir)
     portfolio_tracking_path: Path = field(default_factory=_default_portfolio_tracking_path)
     vic_dig_dir: Path = field(default_factory=_default_vic_dig_dir)
     sec_tickers_cache_path: Path = field(default_factory=_default_sec_tickers_cache_path)
@@ -1005,6 +1019,7 @@ class Settings:
         self.invest_db_dir = Path(self.invest_db_dir).expanduser().resolve()
         self.data_pipeline_dir = Path(self.data_pipeline_dir).expanduser().resolve()
         self.invest_skills_dir = Path(self.invest_skills_dir).expanduser().resolve()
+        self.builtin_skills_dir = Path(self.builtin_skills_dir).expanduser().resolve()
         self.portfolio_tracking_path = Path(self.portfolio_tracking_path).expanduser()
         self.vic_dig_dir = Path(self.vic_dig_dir).expanduser()
         self.sec_tickers_cache_path = Path(self.sec_tickers_cache_path).expanduser()

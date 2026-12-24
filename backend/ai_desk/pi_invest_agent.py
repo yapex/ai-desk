@@ -231,6 +231,8 @@ def build_pi_command(
     ])
     for skill_name in skills:
         skill_dir = settings.invest_skills_dir / skill_name
+        if not skill_dir.is_dir():
+            skill_dir = settings.builtin_skills_dir / skill_name
         if skill_dir.is_dir():
             cmd.extend(["--skill", str(skill_dir)])
 
