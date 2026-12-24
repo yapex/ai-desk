@@ -159,6 +159,8 @@ def _handle_research(args: argparse.Namespace, *, http_client: Any | None = None
                     body[key] = val
             if args.no_prior_context:
                 body["no_prior_context"] = True
+            if args.dry_run:
+                body["dry_run"] = True
             if peers:
                 body["peers"] = peers
 
@@ -375,6 +377,7 @@ def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
             p_run.add_argument("--work-data-root", default="")
             p_run.add_argument("--archive-root", default="")
             p_run.add_argument("--export-audit-dir", default="")
+            p_run.add_argument("--dry-run", action="store_true", help="Compile briefs without running LLM generation")
             p_run.add_argument("--allow-fallback", action="store_true")
             p_run.add_argument("--wait", action="store_true")
             p_run.add_argument("--poll-interval", type=float, default=5.0)

@@ -86,12 +86,29 @@ def _normalize_step_key(raw: str) -> str:
     return k
 
 
+def _is_isolated_research_run(record: dict[str, Any], l0_summary: dict[str, Any], *, check_as_of: bool = True) -> bool:
+    """Return True for time-locked rehearsal runs or dry-runs that should stay off the homepage radar."""
+    if l0_summary.get("isolated") or l0_summary.get("dry_run"):
+        return True
+    if record.get("isolated") or record.get("dry_run"):
+        return True
+    if check_as_of and str(l0_summary.get("as_of") or "").strip():
+        return True
+    if str(l0_summary.get("audit_meta_path") or "").strip():
+        return True
+    arch = str(record.get("archive_dir") or "").replace("\\", "/").rstrip("/")
+    if arch.endswith("/rehearsal") or "/rehearsal/" in arch:
+        return True
+    return False
+
+
 def load_recent_research(
     settings: Settings,
     store: Any | None = None,
     *,
     limit: int = 24,
     include_failed: bool = False,
+    include_isolated: bool = False,
     dedupe: bool = True,
 ) -> list[dict[str, Any]]:
     """Merge local research_runs (if table exists) and GeminiDock runs_index.json (read-only)."""
@@ -106,8 +123,10 @@ def load_recent_research(
                     continue
                 if not include_failed and str(r.get("status") or "") in ("error", "cancelled"):
                     continue
-                seen_ids.add(rid)
                 l0_summary = r.get("l0_summary") if isinstance(r.get("l0_summary"), dict) else {}
+                if not include_isolated and _is_isolated_research_run(r, l0_summary):
+                    continue
+                seen_ids.add(rid)
                 raw_steps = r.get("steps") if isinstance(r.get("steps"), list) else []
                 done_steps = [
                     _normalize_step_key(str(s.get("step_key") or ""))
@@ -158,6 +177,12 @@ def load_recent_research(
                 if not rid or rid in seen_ids:
                     continue
                 if rid.startswith("VIC_SCREEN"):
+                    continue
+                if not include_isolated and _is_isolated_research_run(
+                    entry,
+                    entry.get("l0_summary") if isinstance(entry.get("l0_summary"), dict) else {},
+                    check_as_of=False,
+                ):
                     continue
                 seen_ids.add(rid)
                 raw_rings = entry.get("rings") if isinstance(entry.get("rings"), list) else ["3r", "risk-scan", "teardown"]

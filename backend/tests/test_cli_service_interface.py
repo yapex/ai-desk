@@ -249,3 +249,176 @@ def test_cli_client_data_locates_flat_and_nested_skills(
     out2 = json.loads(capfd.readouterr().out)
     assert out2["validated"] is True
     assert out2["argv"] == ["/tmp/fake_bundle.json", "--target", "teardown"]
+
+
+def test_isolated_and_legacy_rehearsal_runs_excluded_from_radar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai_desk.desk_radar import load_recent_research
+
+    container_root = tmp_path / "container_data"
+    export_dir = container_root / "rehearsal" / "runs" / "aapl_radar_s0"
+    (export_dir / "reports").mkdir(parents=True, exist_ok=True)
+    (export_dir / "reports" / "01_3r_AAPL.md").write_text("# 3R AAPL\n", encoding="utf-8")
+
+    def gd_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/jobs":
+            return httpx.Response(202, json={"ok": True, "job": {"job_id": "gd-rad-1", "status": "queued"}})
+        if req.method == "GET" and req.url.path == "/v1/jobs/gd-rad-1":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "job": {
+                        "job_id": "gd-rad-1",
+                        "status": "done",
+                        "result": {"archive_dir": str(export_dir), "l0_passed": True},
+                    },
+                },
+            )
+        return httpx.Response(404, json={"ok": False})
+
+    cfg, app = _make_mock_app(tmp_path, monkeypatch, gd_handler=gd_handler)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/research/runs",
+        json={
+            "symbol": "AAPL",
+            "company_name": "苹果",
+            "steps": ["3r"],
+            "engine": "geminidock",
+            "as_of": "2017-05-03",
+            "export_audit_dir": str(export_dir),
+        },
+    )
+    assert resp.status_code == 200
+    iso_run_id = resp.json()["run"]["id"]
+
+    final_run: dict[str, Any] = {}
+    for _ in range(50):
+        final_run = client.get(f"/api/research/runs/{iso_run_id}").json()["run"]
+        if final_run["status"] == "done":
+            break
+        asyncio.run(asyncio.sleep(0.02))
+
+    assert final_run["status"] == "done"
+    assert final_run["l0_summary"]["isolated"] is True
+    assert final_run["l0_summary"]["as_of"] == "2017-05-03"
+
+    # Legacy rehearsal run without l0_summary["isolated"] flag
+    store = DeskStore(cfg)
+    legacy_id = "run-legacy-rehearsal"
+    store.create_research_run(
+        run_id=legacy_id,
+        symbol="IBM",
+        canonical_code="usIBM",
+        company_name="IBM",
+        period="",
+        user_prompt="",
+        intent_kind="broad",
+        steps=["3r", "risk"],
+        engine="geminidock",
+        status="done",
+        work_dir=str(container_root / "state" / "research_runs" / legacy_id),
+    )
+    store.update_research_run(
+        legacy_id,
+        archive_dir="/data/rehearsal/runs/smoke_b2_s0/us_ibm_2015/audit_s0",
+        l0_summary={"all_passed": True},
+    )
+
+    # Normal production run must remain visible
+    prod_id = "run-prod-normal"
+    store.create_research_run(
+        run_id=prod_id,
+        symbol="MSFT",
+        canonical_code="usMSFT",
+        company_name="微软",
+        period="2026Q3",
+        user_prompt="",
+        intent_kind="broad",
+        steps=["3r"],
+        engine="geminidock",
+        status="done",
+        work_dir=str(container_root / "state" / "research_runs" / prod_id),
+    )
+    store.update_research_run(prod_id, l0_summary={"all_passed": True})
+
+    radar = client.get("/api/desk/radar").json()
+    radar_ids = {r["run_id"] for r in radar["recent_research"]}
+    assert prod_id in radar_ids
+    assert iso_run_id not in radar_ids
+    assert legacy_id not in radar_ids
+
+    default_ids = {r["run_id"] for r in load_recent_research(cfg, store)}
+    assert prod_id in default_ids
+    assert iso_run_id not in default_ids
+    assert legacy_id not in default_ids
+
+    all_ids = {r["run_id"] for r in load_recent_research(cfg, store, include_isolated=True)}
+    assert {prod_id, iso_run_id, legacy_id}.issubset(all_ids)
+
+    # Isolated run and reports remain directly readable
+    assert client.get(f"/api/research/runs/{iso_run_id}/reports").status_code == 200
+
+
+def test_dry_run_api_and_cli_passthrough(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ai_desk.cli_client import run_service_cli
+    from ai_desk.desk_radar import load_recent_research
+
+    submitted: list[dict[str, Any]] = []
+
+    def gd_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/jobs":
+            body = json.loads(req.content.decode("utf-8"))
+            submitted.append(body["payload"])
+            jid = f"gd-dry-{len(submitted)}"
+            return httpx.Response(202, json={"ok": True, "job": {"job_id": jid, "status": "queued"}})
+        if req.method == "GET" and req.url.path.startswith("/v1/jobs/gd-dry-"):
+            jid = req.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={"ok": True, "job": {"job_id": jid, "status": "done", "result": {"l0_passed": True}}},
+            )
+        return httpx.Response(404, json={"ok": False})
+
+    cfg, app = _make_mock_app(tmp_path, monkeypatch, gd_handler=gd_handler)
+    client = TestClient(app)
+
+    # 1) API dry_run=True forwards to geminidockd, tags l0_summary, skips tracking & radar
+    resp = client.post(
+        "/api/research/runs",
+        json={"symbol": "AAPL", "steps": ["3r"], "engine": "geminidock", "dry_run": True},
+    )
+    assert resp.status_code == 200
+    run_id = resp.json()["run"]["id"]
+    final_run: dict[str, Any] = {}
+    for _ in range(50):
+        final_run = client.get(f"/api/research/runs/{run_id}").json()["run"]
+        if final_run["status"] == "done":
+            break
+        asyncio.run(asyncio.sleep(0.02))
+
+    assert final_run["status"] == "done"
+    assert final_run["l0_summary"]["dry_run"] is True
+    assert submitted[0]["dry_run"] is True
+
+    store = DeskStore(cfg)
+    assert store.list_tracked_companies(include_disabled=True) == []
+    assert run_id not in {r["run_id"] for r in load_recent_research(cfg, store)}
+
+    # 2) CLI --dry-run sends dry_run=True
+    rc = run_service_cli(
+        ["research", "run", "AAPL", "--rings", "3r", "--engine", "geminidock", "--dry-run", "--wait", "--poll-interval", "0.02", "--json"],
+        http_client=client,
+    )
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["run"]["status"] == "done"
+    assert submitted[1]["dry_run"] is True
