@@ -45,7 +45,7 @@ cd ..
 
 ## Docker 容器化与 Mac 一键部署
 
-将前后端、`uv`、Node 22、隔离 Pi CLI（`@earendil-works/pi-coding-agent`）、`invest-skills`（含 Linux `data-pipeline/.venv`）、`ob-wiki` 与 `git`/`ripgrep` 打入单个 `linux/arm64` 镜像；LLM 与宿主机桥接（GeminiDock / MinerU / Magpie / 夜间萃取）全部按需开关，最简只需配置 **1 个可运行的 LLM** 即可跑通全流程。
+将前后端、Node 22、隔离 Pi CLI（`@earendil-works/pi-coding-agent`）、`invest-skills`（~4 MB 开箱快照）、`ob-wiki` 与 `git`/`ripgrep` 打入单个 `linux/arm64` 精简镜像（容器内统一使用 `pip --no-cache-dir` 单 Python 环境 + 轻量 `uv` 兼容转发脚本，不再携带 `uv` 或双 `.venv`）；个人知识库与数据全部从外围挂载，LLM 与宿主机桥接（GeminiDock / MinerU / Magpie / 夜间萃取）全部按需开关，最简只需配置 **1 个可运行的 LLM** 即可跑通全流程。
 
 ```bash
 # 1. 一键交互式部署向导（生成 .env 与 docker-compose.override.yml，自动构建并启动）

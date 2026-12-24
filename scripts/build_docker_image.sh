@@ -131,10 +131,27 @@ fi
 echo "[build] Staged vendor size: $(du -sh "$STAGE_DIR" | awk '{print $1}')"
 echo "[build] Building $IMAGE_TAG ($PLATFORM, pi=$PI_VERSION)..."
 
+# Auto-forward PIP_INDEX_URL from env or host pip.conf (e.g., Tsinghua mirror) for fast Linux builds
+PIP_INDEX_URL_VAL="${PIP_INDEX_URL:-}"
+if [[ -z "$PIP_INDEX_URL_VAL" ]]; then
+  for pconf in "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf"; do
+    if [[ -f "$pconf" ]]; then
+      PIP_INDEX_URL_VAL="$(grep -E '^[[:space:]]*index-url[[:space:]]*=' "$pconf" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+      [[ -n "$PIP_INDEX_URL_VAL" ]] && break
+    fi
+  done
+fi
+PIP_ARGS=()
+if [[ -n "$PIP_INDEX_URL_VAL" ]]; then
+  echo "[build] Using PIP_INDEX_URL=$PIP_INDEX_URL_VAL"
+  PIP_ARGS=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL_VAL")
+fi
+
 # Do not forward loopback HTTP_PROXY=127.0.0.1 into BuildKit containers.
 docker build \
   --platform "$PLATFORM" \
   --build-arg "PI_VERSION=$PI_VERSION" \
+  "${PIP_ARGS[@]}" \
   --build-context "vendor=$STAGE_DIR" \
   -t "$IMAGE_TAG" \
   "$ROOT_DIR"

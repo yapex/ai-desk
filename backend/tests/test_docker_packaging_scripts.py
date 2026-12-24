@@ -11,6 +11,8 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = REPO_ROOT / "docker" / "entrypoint.sh"
+UV_SHIM = REPO_ROOT / "docker" / "uv-shim.sh"
+DOCKERFILE = REPO_ROOT / "Dockerfile"
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "deploy_mac.sh"
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_docker_image.sh"
@@ -140,7 +142,69 @@ def test_docker_compose_manifest_and_script_syntax() -> None:
     targets = {v.rsplit(":", 1)[1] for v in svc["volumes"]}
     assert {"/data/state", "/data/wikis", "/data/ir-materials", "/data/invest-db", "/data/pi-auth"}.issubset(targets)
 
-    for script in (ENTRYPOINT, BUILD_SCRIPT, DEPLOY_SCRIPT):
+    for script in (ENTRYPOINT, UV_SHIM, BUILD_SCRIPT, DEPLOY_SCRIPT):
         assert script.is_file()
         assert os.access(script, os.X_OK)
         subprocess.run(["bash", "-n", str(script)], check=True)
+
+
+def test_uv_shim_dispatches_run_and_rejects_unsupported_subcommands() -> None:
+    ver = subprocess.run(
+        ["bash", str(UV_SHIM), "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "uv-shim" in ver.stdout
+
+    run1 = subprocess.run(
+        [
+            "bash",
+            str(UV_SHIM),
+            "run",
+            "--project",
+            "/nonexistent/fake-project",
+            "--frozen",
+            "--no-dev",
+            "python",
+            "-c",
+            "import sys; print('ok', sys.version_info[0])",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert run1.stdout.strip() == "ok 3"
+
+    run2 = subprocess.run(
+        [
+            "bash",
+            str(UV_SHIM),
+            "run",
+            "--project=/nonexistent/fake-project",
+            "--",
+            "python3",
+            "-c",
+            "print('dashdash')",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert run2.stdout.strip() == "dashdash"
+
+    unsupported = subprocess.run(
+        ["bash", str(UV_SHIM), "sync"],
+        capture_output=True,
+        text=True,
+    )
+    assert unsupported.returncode != 0
+    assert "unsupported subcommand" in unsupported.stderr
+
+
+def test_dockerfile_uses_single_python_pip_without_uv_binary() -> None:
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    assert "pip install --no-cache-dir uv" not in text
+    assert "uv sync" not in text
+    assert "pip install --no-cache-dir -e /app" in text
+    assert "COPY docker/uv-shim.sh /usr/local/bin/uv" in text

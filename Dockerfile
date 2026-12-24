@@ -28,8 +28,6 @@ RUN apt-get update \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir uv
-
 COPY --from=pi-builder /usr/local/bin/node /usr/local/bin/node
 COPY --from=pi-builder /opt/pi /opt/pi
 RUN ln -sf /opt/pi/bin/pi /usr/local/bin/pi \
@@ -37,20 +35,22 @@ RUN ln -sf /opt/pi/bin/pi /usr/local/bin/pi \
     && pi --version
 
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md ./
+ARG PIP_INDEX_URL=""
+COPY pyproject.toml README.md ./
 COPY backend ./backend
-RUN uv sync --frozen --no-dev
+RUN PIP_INDEX_URL="${PIP_INDEX_URL}" pip install --no-cache-dir -e /app
 
 COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
 
 COPY --from=vendor /invest-skills /opt/ai-desk/invest-skills
 COPY --from=vendor /ob-wiki /opt/ai-desk/ob-wiki
 RUN if [ -f /opt/ai-desk/invest-skills/data-pipeline/pyproject.toml ]; then \
-        uv sync --project /opt/ai-desk/invest-skills/data-pipeline --frozen --no-dev; \
+        PIP_INDEX_URL="${PIP_INDEX_URL}" python3 -c 'import subprocess, sys, tomllib; deps = tomllib.load(open("/opt/ai-desk/invest-skills/data-pipeline/pyproject.toml", "rb"))["project"]["dependencies"]; subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *deps])'; \
     fi
 
+COPY docker/uv-shim.sh /usr/local/bin/uv
 COPY docker/entrypoint.sh /usr/local/bin/ai-desk-entrypoint.sh
-RUN chmod +x /usr/local/bin/ai-desk-entrypoint.sh
+RUN chmod +x /usr/local/bin/uv /usr/local/bin/ai-desk-entrypoint.sh
 
 RUN mkdir -p \
     /data/state \
@@ -64,7 +64,7 @@ RUN mkdir -p \
 
 ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
-    PATH="/app/.venv/bin:/opt/pi/bin:/usr/local/bin:/usr/bin:/bin" \
+    PATH="/opt/pi/bin:/usr/local/bin:/usr/bin:/bin" \
     AI_DESK_HOST=0.0.0.0 \
     AI_DESK_PORT=8785 \
     AI_DESK_DATA_DIR=/data/state \
@@ -73,8 +73,6 @@ ENV TZ=Asia/Shanghai \
     AI_DESK_INVEST_DB_DIR=/data/invest-db \
     IR_MATERIALS=/data/ir-materials \
     INVEST_DB_ROOT=/data/invest-db \
-    UV_NO_DEV=1 \
-    UV_FROZEN=1 \
     AI_DESK_VIC_DIG_DIR=/data/vic-dig \
     AI_DESK_GEMINI_DOCK_ARCHIVE_DIR=/data/geminidock-archive \
     AI_DESK_PORTFOLIO_TRACKING_PATH=/data/config/tracking.json \

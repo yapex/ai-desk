@@ -129,7 +129,7 @@ if [[ "$CMD" != "serve" ]]; then
   exec "$@"
 fi
 
-AI_DESK_BIN="/app/.venv/bin/ai-desk"
+AI_DESK_BIN="${AI_DESK_BIN:-$(command -v ai-desk || echo /usr/local/bin/ai-desk)}"
 SERVER_HOST="${AI_DESK_HOST:-0.0.0.0}"
 SERVER_PORT="${AI_DESK_PORT:-8785}"
 
