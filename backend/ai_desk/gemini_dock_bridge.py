@@ -484,7 +484,7 @@ async def enqueue_invest_workup_job(
     label = f"{company_name or sym} {period or '最新'} {ring_label}".strip()[:80]
     clean_as_of = (as_of or "").strip()
     isolated = bool(clean_as_of) or bool(no_prior_context)
-    eff_submit_companion = False if isolated else bool(submit_companion)
+    eff_submit_companion = False if (isolated or dry_run) else bool(submit_companion)
     payload: dict[str, Any] = {
         "symbol": sym,
         "company_name": (company_name or "").strip(),
@@ -498,6 +498,8 @@ async def enqueue_invest_workup_job(
     }
     if isolated:
         payload["no_prior_context"] = True
+        payload["save_db"] = False
+    elif dry_run:
         payload["save_db"] = False
     elif save_db is not None:
         payload["save_db"] = bool(save_db)
