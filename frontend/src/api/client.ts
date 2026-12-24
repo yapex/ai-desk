@@ -348,6 +348,8 @@ export const api = {
     source_key?: string
     source_hint?: string
     ingest_meta?: Record<string, unknown>
+    auto_format?: boolean
+    profile_id?: string
   }) =>
     reqJson<InboxDoc>('/api/docs', {
       method: 'POST',

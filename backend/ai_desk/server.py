@@ -73,8 +73,10 @@ from .gemini_dock_bridge import (
     get_gemini_dock_job,
     get_gemini_dock_scheduler_snapshot,
 )
+from .inbox_format import polish_inbox_markdown
 from .inbox_ingest import execute_inbox_ingest, plan_inbox_ingest
 from .inbox_pdf import extract_pdf_bytes_to_markdown, is_pdf_bytes
+from .inbox_renderer import detect_format, is_placeholder_title
 from .inbox_url import fetch_and_extract_url
 from .inbox_store import (
     AccessDeniedError,
@@ -287,6 +289,13 @@ class SubmitDocRequest(BaseModel):
     companion_backend: str | None = None
     geminidock_meta: dict[str, Any] | None = None
     ingest_meta: dict[str, Any] | None = None
+    auto_format: bool = True
+    profile_id: str | None = None
+
+
+class FormatInboxDocRequest(BaseModel):
+    regenerate_title: bool = False
+    profile_id: str | None = None
 
 
 class SubmitUrlRequest(BaseModel):
@@ -2646,17 +2655,41 @@ def create_app(
 
     @app.post("/api/docs")
     async def submit_doc(req: SubmitDocRequest) -> dict[str, Any]:
+        content = req.content
+        title = req.title
+        merged_meta = dict(req.ingest_meta) if isinstance(req.ingest_meta, dict) else None
+        if req.auto_format and isinstance(content, str) and content.strip():
+            leading = content.lstrip("\ufeff").lstrip()
+            if not leading.startswith("%PDF-") and "\x00" not in content[:4096]:
+                if detect_format(content, req.format) == "markdown":
+                    polished = await polish_inbox_markdown(
+                        cfg,
+                        store,
+                        content=content,
+                        title=title,
+                        profile_id=req.profile_id,
+                        llm_transport=llm_transport,
+                        t3_ask_fn=t3_ask_fn,
+                        pi_ask_fn=pi_ask_fn,
+                        gemini_dock_ask_fn=gemini_dock_ask_fn,
+                    )
+                    content = polished["markdown"]
+                    title = polished["title"]
+                    if polished["meta"].get("mode") != "unchanged":
+                        if merged_meta is None:
+                            merged_meta = {}
+                        merged_meta["auto_format"] = polished["meta"]
         return inbox.submit_document(
-            content=req.content,
+            content=content,
             format=req.format,
-            title=req.title,
+            title=title,
             source_key=req.source_key,
             source_hint=req.source_hint,
             assets=req.assets,
             reset_thread=req.reset_thread,
             companion_backend=req.companion_backend,
             geminidock_meta=req.geminidock_meta,
-            ingest_meta=req.ingest_meta,
+            ingest_meta=merged_meta,
         )
 
     @app.post("/api/docs/url")
@@ -2690,6 +2723,7 @@ def create_app(
         source_hint: str = Form(default="网页端上传"),
         format: str = Form(default="auto"),
         parse_mode: str = Form(default="auto"),
+        auto_format: bool = Form(default=True),
     ) -> dict[str, Any]:
         raw = await file.read(cfg.inbox_max_content_bytes + 1)
         if not raw:
@@ -2735,16 +2769,35 @@ def create_app(
                     text_content = raw.decode("gb18030")
                 except UnicodeDecodeError as exc:
                     raise InvalidDocumentError("无法识别该文本文件的字符编码") from exc
-            resolved_title = title_override or Path(filename).stem.strip() or None
+            stem_clean = Path(filename).stem.strip()
+            generic_stems = {"clipboard", "untitled", "document", "新建文本文档", "upload"}
+            is_generic_stem = not stem_clean or stem_clean.lower() in generic_stems or is_placeholder_title(stem_clean)
+            resolved_title = title_override or (None if is_generic_stem else stem_clean)
             eff_fmt = format
             if eff_fmt == "auto":
                 eff_fmt = "html" if ext in {".html", ".htm"} else "markdown"
+            ingest_meta_out: dict[str, Any] = {"source_filename": filename}
+            if auto_format and detect_format(text_content, eff_fmt) == "markdown":
+                polished = await polish_inbox_markdown(
+                    cfg,
+                    store,
+                    content=text_content,
+                    title=resolved_title,
+                    llm_transport=llm_transport,
+                    t3_ask_fn=t3_ask_fn,
+                    pi_ask_fn=pi_ask_fn,
+                    gemini_dock_ask_fn=gemini_dock_ask_fn,
+                )
+                text_content = polished["markdown"]
+                resolved_title = polished["title"]
+                if polished["meta"].get("mode") != "unchanged":
+                    ingest_meta_out["auto_format"] = polished["meta"]
             return inbox.submit_document(
                 content=text_content,
                 format=eff_fmt,
                 title=resolved_title,
                 source_hint=base_hint,
-                ingest_meta={"source_filename": filename},
+                ingest_meta=ingest_meta_out,
             )
 
         raise InvalidDocumentError(
@@ -2895,6 +2948,41 @@ def create_app(
     async def delete_doc(doc_id: str) -> dict[str, Any]:
         inbox.delete_doc(doc_id)
         return {"ok": True, "deleted_id": doc_id}
+
+    @app.post("/api/docs/{doc_id}/format")
+    async def format_doc(doc_id: str, req: FormatInboxDocRequest | None = None) -> dict[str, Any]:
+        payload = req or FormatInboxDocRequest()
+        doc = inbox.get_doc(doc_id, touch=False)
+        if str(doc.get("format") or "").lower() != "markdown":
+            raise InvalidDocumentError("仅支持整理 Markdown 文本稿件，HTML 原稿不可直接改写")
+        raw_md = inbox.read_source_markdown(doc["doc_id"]) or inbox.read_context_text(doc["doc_id"])
+        if not raw_md.strip():
+            raise InvalidDocumentError("稿件正文为空，无法整理")
+
+        cur_title = str(doc.get("title") or "").strip()
+        should_regen_title = bool(payload.regenerate_title) or is_placeholder_title(cur_title)
+        polished = await polish_inbox_markdown(
+            cfg,
+            store,
+            content=raw_md,
+            title=None if should_regen_title else cur_title,
+            force_format=True,
+            force_title=should_regen_title,
+            profile_id=payload.profile_id,
+            llm_transport=llm_transport,
+            t3_ask_fn=t3_ask_fn,
+            pi_ask_fn=pi_ask_fn,
+            gemini_dock_ask_fn=gemini_dock_ask_fn,
+        )
+        updated = inbox.replace_markdown_content(
+            doc["doc_id"],
+            content=polished["markdown"],
+            title=polished["title"],
+            ingest_meta_patch={"auto_format": polished["meta"]},
+        )
+        updated["markdown_content"] = inbox.read_source_markdown(doc["doc_id"])
+        updated["context_text"] = inbox.read_context_text(doc["doc_id"])
+        return updated
 
     @app.post("/api/docs/{doc_id}/ingest/plan")
     async def plan_inbox_ingest_endpoint(doc_id: str, req: InboxIngestPlanRequest) -> dict[str, Any]:

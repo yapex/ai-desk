@@ -11,6 +11,7 @@ import {
   ListChecks,
   Loader2,
   PanelLeft,
+  Pencil,
   Pin,
   PinOff,
   Plus,
@@ -45,7 +46,7 @@ import {
   getDocSourceUrl,
   isStandaloneUrlText,
 } from '../utils/inboxUrl'
-import { stripFrontmatter } from '../utils/markdown'
+import { stripFrontmatter, stripLeadingDuplicateH1 } from '../utils/markdown'
 import {
   InboxBatchDeleteModal,
   InboxBatchIngestModal,
@@ -69,6 +70,7 @@ interface InboxViewProps {
   onChangeStatusFilter: (status: 'all' | InboxReviewStatus) => void
   onRefreshList: (q?: string, status?: 'all' | InboxReviewStatus) => Promise<void>
   onSelectDoc: (docId: string) => void
+  onActiveDocUpdated?: (doc: InboxDoc) => void
   onCloseDoc: () => void
   onToggleSidebar: () => void
   onToggleAi: () => void
@@ -125,6 +127,7 @@ export function InboxView({
   onChangeStatusFilter,
   onRefreshList,
   onSelectDoc,
+  onActiveDocUpdated,
   onCloseDoc,
   onToggleSidebar,
   onToggleAi,
@@ -148,6 +151,9 @@ export function InboxView({
   const [selectedPdfFile, setSelectedPdfFile] = useState<File | null>(null)
   const [pdfParseMode, setPdfParseMode] = useState<'auto' | 'pymupdf' | 'mineru'>('auto')
   const [submitting, setSubmitting] = useState(false)
+  const [editingTitle, setEditingTitle] = useState(false)
+  const [titleDraft, setTitleDraft] = useState('')
+  const [savingTitle, setSavingTitle] = useState(false)
   const [importErr, setImportErr] = useState<string | null>(null)
   const [actionErr, setActionErr] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -226,6 +232,8 @@ export function InboxView({
 
   useEffect(() => {
     setSelectionPopup(null)
+    setEditingTitle(false)
+    setTitleDraft(activeDoc?.title || '')
     onSelectionChangeCoarseRef.current('')
     iframeCleanupRef.current?.()
     iframeCleanupRef.current = null
@@ -413,6 +421,7 @@ export function InboxView({
               format: importFormat,
               content: importContent,
               source_hint: '网页端手动投稿',
+              auto_format: importFormat !== 'html',
             })
       setImportOpen(false)
       setImportTitle('')
@@ -447,6 +456,37 @@ export function InboxView({
       await onRefreshList(searchQ, statusFilter)
     } catch (err) {
       setActionErr(err instanceof Error ? `删除失败：${err.message}` : '删除操作失败')
+    }
+  }
+
+  const handleSaveActiveTitle = async () => {
+    if (!activeDoc || savingTitle) return
+    const nextTitle = titleDraft.trim()
+    if (!nextTitle) {
+      setActionErr('标题不能为空')
+      return
+    }
+    if (nextTitle === activeDoc.title) {
+      setEditingTitle(false)
+      return
+    }
+    setSavingTitle(true)
+    setActionErr(null)
+    try {
+      const updated = await api.updateInboxDoc(activeDoc.doc_id, { title: nextTitle })
+      onActiveDocUpdated?.({
+        ...activeDoc,
+        ...updated,
+        markdown_content: activeDoc.markdown_content,
+        context_text: activeDoc.context_text,
+      })
+      setEditingTitle(false)
+      await onRefreshList(searchQ, statusFilter)
+      onNotifyToast?.(`已更新标题为《${updated.title}》`)
+    } catch (err) {
+      setActionErr(err instanceof Error ? `修改标题失败：${err.message}` : '修改标题失败')
+    } finally {
+      setSavingTitle(false)
     }
   }
 
@@ -865,8 +905,66 @@ export function InboxView({
                 className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b pb-3"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
-                <div className="min-w-0">
-                  <h1 className="text-xl font-bold">{activeDoc.title}</h1>
+                <div className="min-w-0 flex-1">
+                  {editingTitle ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={titleDraft}
+                        onChange={(e) => setTitleDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void handleSaveActiveTitle()
+                          } else if (e.key === 'Escape') {
+                            setEditingTitle(false)
+                            setTitleDraft(activeDoc.title)
+                          }
+                        }}
+                        autoFocus
+                        className="min-w-[200px] flex-1 rounded-lg border px-2.5 py-1 text-sm font-semibold outline-none"
+                        style={{
+                          borderColor: 'var(--wd-accent)',
+                          backgroundColor: 'var(--wd-surface-soft)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={savingTitle}
+                        onClick={() => void handleSaveActiveTitle()}
+                        className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {savingTitle ? '保存中...' : '保存'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingTitle(false)
+                          setTitleDraft(activeDoc.title)
+                        }}
+                        className="rounded-lg border px-2 py-1 text-xs hover:bg-black/5"
+                        style={{ borderColor: 'var(--wd-border)' }}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <h1 className="text-xl font-bold">{activeDoc.title}</h1>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTitleDraft(activeDoc.title)
+                          setEditingTitle(true)
+                        }}
+                        className="shrink-0 rounded-md p-1 opacity-45 hover:bg-black/5 hover:opacity-100"
+                        title="编辑标题"
+                        aria-label="编辑标题"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
                   {(activeDoc.source_hint || activeSourceUrl) && (
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs opacity-65">
                       {activeDoc.source_hint && (
@@ -895,7 +993,12 @@ export function InboxView({
                   ✦ 结合 Wiki 提问本文
                 </button>
               </div>
-              <MarkdownArticle markdown={stripFrontmatter(activeDoc.markdown_content || '')} />
+              <MarkdownArticle
+                markdown={stripLeadingDuplicateH1(
+                  stripFrontmatter(activeDoc.markdown_content || ''),
+                  activeDoc.title
+                )}
+              />
             </article>
           </div>
         )
@@ -1544,7 +1647,7 @@ export function InboxView({
                 type="text"
                 value={importTitle}
                 onChange={(e) => setImportTitle(e.target.value)}
-                placeholder="可选标题（留空自动识别）"
+                placeholder="可选标题（留空将自动生成合适报告名）"
                 className={`${selectedPdfFile || willFetchUrl ? 'col-span-3' : 'col-span-2'} rounded-lg border px-3 py-1.5 text-xs outline-none`}
                 style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
               />
@@ -1710,7 +1813,9 @@ export function InboxView({
                     ? '正在智能抓取内容...'
                     : selectedPdfFile
                       ? '正在解析 PDF 并投稿...'
-                      : '提交中...'
+                      : importFormat !== 'html'
+                        ? '正在整理并投稿...'
+                        : '提交中...'
                   : willFetchUrl
                     ? '抓取并投稿'
                     : '投稿并打开审阅'}

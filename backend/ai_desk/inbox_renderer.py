@@ -80,10 +80,171 @@ html, body {
 
 _FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n?", re.S)
 _LEADING_H1_RE = re.compile(r"^[ \t]*#[ \t]+(.+?)[ \t]*#*[ \t]*(?:\n|$)")
+_ATX_H1_H3_RE = re.compile(r"^[ \t]*#{1,3}[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_HR_ONLY_RE = re.compile(r"^[ \t]*(?:[-_*—─━═][ \t]*){3,}$")
+_BARE_URL_ONLY_RE = re.compile(r"^[ \t]*<?https?://\S+>?[ \t]*$", re.I)
+_IMAGE_ONLY_RE = re.compile(r"^[ \t]*!\[[^\]]*\]\([^)]+\)[ \t]*$")
+_LEADING_TITLE_PREFIX_RE = re.compile(r"^(?:TITLE|title|标题|报告名称|报告标题)\s*[:：]\s*")
+_LEADING_MARKER_RE = re.compile(
+    r"^(?:>{1,3}\s*|[-*+•●▪▸▹►◆◇○◦‣⁃∙·⚬]\s+|\d+[.、)）]\s+)"
+)
+_READABLE_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?]")
+_CLAUSE_SPLIT_RE = re.compile(r"[，,；;：:]")
+PLACEHOLDER_TITLES = frozenset(
+    {
+        "未命名报告",
+        "未命名文档",
+        "无标题",
+        "未命名",
+        "untitled",
+        "untitled document",
+        "untitled report",
+    }
+)
 _HTML_SIGNATURES = re.compile(
     r"^\s*(?:<!DOCTYPE\s+html|<html\b|<head\b|<body\b|<article\b|<main\b|<section\b|<div\b|<table\b|<style\b|<script\b)",
     re.I,
 )
+
+
+def is_placeholder_title(title: str | None) -> bool:
+    cleaned = re.sub(r"\s+", " ", (title or "")).strip().lower()
+    return not cleaned or cleaned in PLACEHOLDER_TITLES
+
+
+def sanitize_generated_title(raw_title: str) -> str:
+    t = (raw_title or "").replace("\r", " ").replace("\n", " ").strip()
+    if not t:
+        return ""
+    t = _LEADING_TITLE_PREFIX_RE.sub("", t).strip()
+    # Strip surrounding paired markdown bold/quotes while preserving 《...》 entities
+    for _ in range(3):
+        if len(t) >= 4 and t.startswith("**") and t.endswith("**"):
+            t = t[2:-2].strip()
+        elif len(t) >= 2 and t[0] == t[-1] and t[0] in ("`", '"', "'", "“", "”"):
+            t = t[1:-1].strip()
+        elif len(t) >= 2 and t[0] == "“" and t[-1] == "”":
+            t = t[1:-1].strip()
+        elif len(t) >= 2 and t[0] == "‘" and t[-1] == "’":
+            t = t[1:-1].strip()
+        else:
+            break
+    t = t.replace("/", "·").replace("\\", "·")
+    t = re.sub(r"\s+", " ", t).strip()
+    t = t.rstrip("。；;，,、")
+    t = t.strip()
+    if len(t) > 80:
+        t = t[:79].rstrip("，,；;：:·- ") + "…"
+    if len(t) < 2 or is_placeholder_title(t) or not _READABLE_CHAR_RE.search(t):
+        return ""
+    return t
+
+
+def _strip_inline_md_for_title(line: str) -> str:
+    s = line.strip()
+    s = _LEADING_MARKER_RE.sub("", s)
+    s = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"__([^_]+)__", r"\1", s)
+    s = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _clip_heuristic_title(text: str) -> str:
+    cleaned = _strip_inline_md_for_title(text)
+    if not _READABLE_CHAR_RE.search(cleaned):
+        return ""
+    if len(cleaned) <= 48:
+        cand = cleaned.rstrip("。！？!?；;，,：:、")
+        return sanitize_generated_title(cand) if len(cand) >= 2 else ""
+
+    # Prefer a natural sentence boundary within 16..48 chars
+    sent_match = _SENTENCE_SPLIT_RE.search(cleaned)
+    if sent_match and 16 <= sent_match.start() <= 48:
+        cand = cleaned[: sent_match.start()].strip()
+        res = sanitize_generated_title(cand)
+        if res:
+            return res
+
+    # Otherwise try a clause boundary in 16..48 chars
+    best_clause = ""
+    for cm in _CLAUSE_SPLIT_RE.finditer(cleaned):
+        if cm.start() > 48:
+            break
+        if cm.start() >= 16:
+            best_clause = cleaned[: cm.start()].strip()
+    if best_clause:
+        res = sanitize_generated_title(best_clause)
+        if res:
+            return res
+
+    clipped = cleaned[:47].rstrip("，,；;：:·- ") + "…"
+    return sanitize_generated_title(clipped)
+
+
+def infer_title_heuristic(md_text: str) -> str:
+    normalized = (md_text or "").lstrip("\ufeff").replace("\r\n", "\n")
+    meta, body_md = _extract_frontmatter(normalized)
+    fm_title = sanitize_generated_title(meta.get("title", ""))
+    if fm_title:
+        return fm_title
+
+    stripped_body = body_md.lstrip("\n")
+    h1_match = _LEADING_H1_RE.match(stripped_body)
+    if h1_match:
+        h1_title = sanitize_generated_title(h1_match.group(1))
+        if h1_title:
+            return h1_title
+
+    lines = stripped_body.split("\n")
+    in_fence = False
+    fence_char = ""
+    non_empty_seen: list[str] = []
+    for raw_ln in lines:
+        s = raw_ln.strip()
+        if not s:
+            continue
+        fm = _FENCE_RE.match(raw_ln)
+        if fm:
+            marker = fm.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = marker
+            elif marker == fence_char:
+                in_fence = False
+                fence_char = ""
+            continue
+        if in_fence:
+            continue
+        if (
+            _HR_ONLY_RE.match(s)
+            or _BARE_URL_ONLY_RE.match(s)
+            or _IMAGE_ONLY_RE.match(s)
+            or s.startswith("<!--")
+        ):
+            continue
+        non_empty_seen.append(raw_ln)
+        if len(non_empty_seen) >= 12:
+            break
+
+    for ln in non_empty_seen:
+        hm = _ATX_H1_H3_RE.match(ln)
+        if hm:
+            cand = sanitize_generated_title(_strip_inline_md_for_title(hm.group(1)))
+            if cand:
+                return cand
+
+    for ln in non_empty_seen:
+        cand = _clip_heuristic_title(ln)
+        if cand:
+            return cand
+
+    return "未命名报告"
 
 
 def detect_format(content: str, requested_format: str = "auto") -> str:
@@ -231,6 +392,7 @@ def render_markdown_text(md_text: str, *, title: str | None = None) -> tuple[str
         (title or "").strip()
         or meta.get("title")
         or (h1_match.group(1).strip() if h1_match else "")
+        or infer_title_heuristic(body_md)
         or "未命名报告"
     )
     heading_text = (h1_match.group(1).strip() if h1_match else "") or resolved_title
