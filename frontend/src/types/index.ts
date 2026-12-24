@@ -128,6 +128,50 @@ export interface DeskCapabilities {
   mineru_enabled: boolean
 }
 
+export type ExtensionServiceKey = 'mineru' | 'gemini_dock' | 'magpie'
+
+export interface ExtensionEntry {
+  enabled: boolean
+  url: string
+}
+
+export interface ExtensionsConfig {
+  gemini_dock: ExtensionEntry
+  mineru: ExtensionEntry
+  magpie: ExtensionEntry
+}
+
+export interface ExtensionsResponse {
+  extensions: ExtensionsConfig
+  capabilities: DeskCapabilities
+}
+
+export interface ExtensionProbeResult {
+  ok: boolean
+  service: ExtensionServiceKey
+  url: string
+  status_code: number | null
+  latency_ms: number
+  detail: string
+}
+
+export interface TrackedCompany {
+  canonical_code: string
+  symbol: string
+  name: string
+  market: string
+  tier: string
+  tracking_enabled: boolean
+  next_report_date: string
+  next_period: string
+  last_analyzed_period: string
+  last_analyzed_at: string
+  source: string
+  notes: string
+  created_at: string
+  updated_at: string
+}
+
 export interface PiSkillOption {
   id: string
   label: string
@@ -148,6 +192,8 @@ export interface AppConfig {
   pi_thinking?: LLMReasoningEffort
   pi_agent_config?: PiAgentConfig
   capabilities?: DeskCapabilities
+  extensions?: ExtensionsConfig
+  needs_onboarding?: boolean
   llm_profiles: LLMProfilePublic[]
   default_profile_id: string
   task_routes: LLMTaskRoutes

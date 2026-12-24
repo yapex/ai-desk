@@ -21,6 +21,10 @@ interface DeskHomeViewProps {
   radar: DeskRadarResponse | null
   radarLoading: boolean
   submittingIntent: boolean
+  wikiNames?: string[]
+  needsOnboarding?: boolean
+  onOpenOnboarding?: () => void
+  onManageTracked?: () => void
   onSubmitNaturalLanguage: (text: string) => void
   onOpenRecentResearch: (item: RecentResearchItem) => void
   onOpenVicWorkbench: (initialIdeaId?: string) => void
@@ -32,6 +36,10 @@ export function DeskHomeView({
   radar,
   radarLoading,
   submittingIntent,
+  wikiNames,
+  needsOnboarding,
+  onOpenOnboarding,
+  onManageTracked,
   onSubmitNaturalLanguage,
   onOpenRecentResearch,
   onOpenVicWorkbench,
@@ -90,6 +98,23 @@ export function DeskHomeView({
           </p>
         </div>
 
+        {/* Setup banner when running in Playground mode without an LLM */}
+        {needsOnboarding && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/70 bg-amber-50/90 px-3.5 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+            <span>当前处于 Playground 体验模式，尚未配置大模型</span>
+            {onOpenOnboarding && (
+              <button
+                type="button"
+                onClick={onOpenOnboarding}
+                className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold text-white"
+                style={{ backgroundColor: 'var(--wd-accent)' }}
+              >
+                立即配置 1 个模型
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Central Natural Language Omnibox */}
         <div
           className="rounded-2xl border p-3 shadow-sm transition-colors focus-within:ring-2"
@@ -119,7 +144,9 @@ export function DeskHomeView({
             style={{ borderColor: 'var(--wd-border)' }}
           >
             <span className="truncate text-[11px] opacity-55">
-              自动联动：yapex_ob · 巴菲特 Wiki · 一手财报库
+              自动联动：
+              {wikiNames && wikiNames.length > 0 ? wikiNames.slice(0, 2).join(' · ') : '本地知识库'}
+              {' · 一手财报库'}
             </span>
             <button
               type="button"
@@ -396,52 +423,86 @@ export function DeskHomeView({
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {calendarItems.length === 0 ? (
-                <div
-                  className="col-span-full rounded-xl border px-4 py-6 text-center text-xs opacity-60"
-                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-                >
-                  未读取到 tracking.json 财报日历
-                </div>
-              ) : (
-                calendarItems.slice(0, 6).map((c) => (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="opacity-65">
+                  共 {(radar?.earnings.calendar_items || []).length} 条财报提醒 · 分析过的公司自动收录
+                </span>
+                {onManageTracked && (
                   <button
-                    key={`${c.ticker}-${c.period}`}
                     type="button"
-                    onClick={() => onLaunchEarningsUpdate(c)}
-                    className="rounded-xl border p-2.5 text-left transition-colors hover:border-[var(--wd-accent)] space-y-1"
-                    style={{
-                      backgroundColor: 'var(--wd-surface-soft)',
-                      borderColor: 'var(--wd-border)',
-                    }}
+                    onClick={onManageTracked}
+                    className="font-semibold hover:underline"
+                    style={{ color: 'var(--wd-accent)' }}
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-xs font-bold">{c.name}</span>
-                      <span
-                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                          c.status === 'due_pending'
-                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
-                            : c.status === 'done'
-                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
-                              : 'bg-black/5 opacity-70'
-                        }`}
-                      >
-                        {c.status === 'due_pending'
-                          ? '待拆'
-                          : c.status === 'done'
-                            ? '已拆'
-                            : c.status === 'upcoming'
-                              ? `${c.days_delta}天后`
-                              : c.next_report.slice(5)}
-                      </span>
-                    </div>
-                    <div className="truncate text-[11px] opacity-60">
-                      {c.tier} · {c.period} · {c.next_report}
-                    </div>
+                    管理跟踪公司
                   </button>
-                ))
-              )}
+                )}
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {calendarItems.length === 0 ? (
+                  <div
+                    className="col-span-full space-y-2 rounded-xl border px-4 py-6 text-center text-xs opacity-70"
+                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                  >
+                    <div>暂无跟踪公司。发起公司分析后会自动加入财报日历，或点击「管理跟踪公司」手动添加。</div>
+                    {onManageTracked && (
+                      <button
+                        type="button"
+                        onClick={onManageTracked}
+                        className="rounded-full px-3 py-1 text-[11px] font-semibold text-white"
+                        style={{ backgroundColor: 'var(--wd-accent)' }}
+                      >
+                        管理跟踪公司
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  calendarItems.slice(0, 6).map((c) => (
+                    <button
+                      key={`${c.ticker}-${c.period}`}
+                      type="button"
+                      onClick={() => onLaunchEarningsUpdate(c)}
+                      className="rounded-xl border p-2.5 text-left transition-colors hover:border-[var(--wd-accent)] space-y-1"
+                      style={{
+                        backgroundColor: 'var(--wd-surface-soft)',
+                        borderColor: 'var(--wd-border)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate text-xs font-bold">{c.name}</span>
+                        <span
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                            c.status === 'due_pending'
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
+                              : c.status === 'done'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                                : 'bg-black/5 opacity-70'
+                          }`}
+                        >
+                          {c.status === 'due_pending'
+                            ? '待拆'
+                            : c.status === 'done'
+                              ? '已拆'
+                              : c.status === 'upcoming'
+                                ? `${c.days_delta}天后`
+                                : c.next_report.slice(5)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 truncate text-[11px] opacity-60">
+                        <span className="truncate">
+                          {c.tier} · {c.period} · {c.next_report}
+                        </span>
+                        {c.source === 'auto_estimated' && (
+                          <span className="shrink-0 rounded bg-black/5 px-1 py-0 text-[9px]">
+                            估算
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
             </div>
           )}
         </section>

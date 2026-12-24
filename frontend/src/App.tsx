@@ -22,6 +22,7 @@ import {
   shouldAutoExecuteInboxIngest,
 } from './utils/inboxIngest'
 import { useEdgeSwipeBack } from './utils/useEdgeSwipeBack'
+import { shouldShowOnboarding } from './utils/onboarding'
 import {
   resolveAiDeskContext,
   resolveAiDeskPresentation,
@@ -36,6 +37,12 @@ const InboxIngestModal = lazy(() =>
 )
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+)
+const OnboardingModal = lazy(() =>
+  import('./components/OnboardingModal').then((m) => ({ default: m.OnboardingModal }))
+)
+const TrackedCompaniesModal = lazy(() =>
+  import('./components/TrackedCompaniesModal').then((m) => ({ default: m.TrackedCompaniesModal }))
 )
 const WritebackModal = lazy(() =>
   import('./components/WritebackModal').then((m) => ({ default: m.WritebackModal }))
@@ -202,7 +209,10 @@ export default function App() {
   const [searchInitialQ, setSearchInitialQ] = useState('')
   const [searchTriggerCounter, setSearchTriggerCounter] = useState(0)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<'backends' | 'routing' | 'filings' | 'wikis' | 'agent'>('backends')
+  const [settingsTab, setSettingsTab] = useState<'backends' | 'routing' | 'filings' | 'wikis' | 'agent' | 'extensions'>('backends')
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false)
+  const [onboardingForceOpen, setOnboardingForceOpen] = useState(false)
+  const [trackedModalOpen, setTrackedModalOpen] = useState(false)
   const [publishingRun, setPublishingRun] = useState(false)
   const [updateNotice, setUpdateNotice] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -1742,6 +1752,13 @@ export default function App() {
             radar={radar}
             radarLoading={radarLoading}
             submittingIntent={submittingIntent}
+            wikiNames={wikis.map((w) => w.name)}
+            needsOnboarding={Boolean(config?.needs_onboarding)}
+            onOpenOnboarding={() => {
+              setOnboardingDismissed(false)
+              setOnboardingForceOpen(true)
+            }}
+            onManageTracked={() => setTrackedModalOpen(true)}
             onSubmitNaturalLanguage={handleHomeSubmit}
             onOpenRecentResearch={(item) => void openRecentResearch(item)}
             onOpenVicWorkbench={(ideaId) => {
@@ -2103,10 +2120,41 @@ export default function App() {
             wikis={wikis}
             initialTab={settingsTab}
             onClose={() => setSettingsOpen(false)}
-            onUpdated={setConfig}
+            onUpdated={(nextCfg) => {
+              setConfig(nextCfg)
+              void loadRadar()
+            }}
             onWikisUpdated={reloadWikis}
           />
         )}
+
+        {config && (onboardingForceOpen || shouldShowOnboarding(config, onboardingDismissed)) && (
+          <OnboardingModal
+            config={config}
+            onCompleted={(updated) => {
+              setConfig(updated)
+              setOnboardingForceOpen(false)
+              void loadRadar()
+              notifyToast('大模型配置完成，开始探索 AI Desk')
+            }}
+            onDismiss={() => {
+              setOnboardingForceOpen(false)
+              setOnboardingDismissed(true)
+            }}
+            onOpenAdvanced={(tab) => {
+              setOnboardingForceOpen(false)
+              setOnboardingDismissed(true)
+              setSettingsTab(tab)
+              setSettingsOpen(true)
+            }}
+          />
+        )}
+
+        <TrackedCompaniesModal
+          open={trackedModalOpen}
+          onClose={() => setTrackedModalOpen(false)}
+          onChanged={() => void loadRadar()}
+        />
 
         {inboxIngestOpen && (
           <InboxIngestModal
