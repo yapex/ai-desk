@@ -2012,6 +2012,7 @@ export default function App() {
             onChangeStatusFilter={(st) => setInboxStatusFilter(st)}
             onRefreshList={loadInboxList}
             onSelectDoc={(id) => void openInboxDoc(id)}
+            onActiveDocUpdated={(doc) => setActiveInboxDoc(doc)}
             onCloseDoc={handleCloseInboxDoc}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
             onToggleAi={() =>

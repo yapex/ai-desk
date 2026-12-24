@@ -580,6 +580,95 @@ class InboxStore:
                 row = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
         return self._serialize(row)
 
+    def replace_markdown_content(
+        self,
+        doc_id: str,
+        *,
+        content: str,
+        title: str | None = None,
+        ingest_meta_patch: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_id = validate_doc_id(doc_id)
+        if not isinstance(content, str) or not content.strip():
+            raise InvalidDocumentError("Document content cannot be empty")
+        raw_bytes_len = len(content.encode("utf-8"))
+        if raw_bytes_len > self.settings.inbox_max_content_bytes:
+            raise PayloadTooLargeError("Document content exceeds max_content_bytes")
+        leading = content.lstrip("\ufeff").lstrip()
+        if leading.startswith("%PDF-") or "\x00" in content[:4096]:
+            raise InvalidDocumentError("检测到二进制内容，不能按 Markdown 文本保存")
+
+        with self._lock, self._connect() as con:
+            row = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise DocumentNotFoundError(f"Document not found: {clean_id}")
+            if str(row["format"] or "").lower() != "markdown":
+                raise InvalidDocumentError("仅支持整理 Markdown 文本稿件，HTML 原稿不可直接改写")
+
+            existing_title = str(row["title"] or "").strip()
+            title_arg = (title or "").strip() or existing_title or None
+            rendered_html, resolved_title = render_markdown_text(content, title=title_arg)
+            resolved_title = resolved_title[:160]
+            context_text = content.strip()
+            raw_md = content.lstrip("\ufeff")
+
+            # Preserve existing doc assets by copying them into staging before atomic swap
+            doc_dir = self.docs_dir / clean_id
+            staging_dir = self.docs_dir / f".staging-{clean_id}-{os.getpid()}-{threading.get_ident()}"
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                html_bytes = rendered_html.encode("utf-8")
+                ctx_bytes = context_text.encode("utf-8")
+                (staging_dir / "index.html").write_bytes(html_bytes)
+                (staging_dir / "context.txt").write_bytes(ctx_bytes)
+                (staging_dir / "source.md").write_text(raw_md, encoding="utf-8")
+
+                total_asset_bytes = 0
+                existing_assets = doc_dir / "assets"
+                if existing_assets.is_dir():
+                    dst_assets = staging_dir / "assets"
+                    shutil.copytree(existing_assets, dst_assets)
+                    for fp in dst_assets.rglob("*"):
+                        if fp.is_file():
+                            total_asset_bytes += fp.stat().st_size
+
+                if doc_dir.exists():
+                    backup_dir = self.docs_dir / f".backup-{clean_id}-{os.getpid()}"
+                    if backup_dir.exists():
+                        shutil.rmtree(backup_dir, ignore_errors=True)
+                    os.replace(doc_dir, backup_dir)
+                    try:
+                        os.replace(staging_dir, doc_dir)
+                    except Exception:
+                        os.replace(backup_dir, doc_dir)
+                        raise
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                else:
+                    os.replace(staging_dir, doc_dir)
+                byte_size = len(html_bytes) + total_asset_bytes
+            finally:
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+
+            merged_meta = self._parse_json_dict(row["ingest_meta_json"]) or {}
+            if isinstance(ingest_meta_patch, dict):
+                merged_meta.update(ingest_meta_patch)
+            next_meta_json = json.dumps(merged_meta, ensure_ascii=False) if merged_meta else row["ingest_meta_json"]
+            now = time.time()
+            con.execute(
+                """
+                UPDATE inbox_documents
+                SET title = ?, byte_size = ?, updated_at = ?, ingest_meta_json = ?
+                WHERE doc_id = ?
+                """,
+                (resolved_title, byte_size, now, next_meta_json, clean_id),
+            )
+            con.commit()
+            updated = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+        return self._serialize(updated)
+
     def delete_doc(self, doc_id: str) -> None:
         clean_id = validate_doc_id(doc_id)
         with self._lock, self._connect() as con:

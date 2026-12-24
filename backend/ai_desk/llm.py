@@ -798,6 +798,7 @@ async def complete_llm_prompt(
     model_override: str | None = None,
     temperature: float = 0.2,
     max_tokens: int = 4096,
+    timeout: float = 120.0,
     transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
@@ -838,6 +839,7 @@ async def complete_llm_prompt(
                 no_session=True,
                 include_invest_redlines=False,
                 allow_fallback=True,
+                heartbeat_timeout_sec=min(float(timeout), 90.0),
             )
         reply = str(res.get("reply") or "").strip()
         if not reply:
@@ -915,7 +917,7 @@ async def complete_llm_prompt(
         model_override=eff_model or None,
         temperature=temperature,
         max_tokens=max_tokens,
-        timeout=120.0,
+        timeout=timeout,
         transport=transport,
     ):
         parts.append(delta)
