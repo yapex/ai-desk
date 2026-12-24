@@ -5,8 +5,10 @@ description = "AI Desk（AI 案头）：多 LLM Wiki 精读、投研流水线（
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "beautifulsoup4>=4.12.0",
     "fastapi>=0.168.0",
     "httpx>=0.29.0",
+    "lxml>=5.3.0",
     "markdown>=3.11.4",
     "pymupdf>=2.2",
     "python-multipart>=0.0.34",

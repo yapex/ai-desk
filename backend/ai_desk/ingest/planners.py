@@ -197,7 +197,8 @@ def plan_single_doc_auto(
     company = _sanitize_filename(str(ov.get("company") or meta.get("company") or ""), fallback="")
 
     looks_like_mp = (
-        "mp.weixin.qq.com" in raw_body
+        meta.get("site_kind") == "wechat_mp"
+        or "mp.weixin.qq.com" in raw_body
         or "mp.weixin.qq.com" in source_hint
         or "公众号" in source_hint
         or title.startswith("公众号-")

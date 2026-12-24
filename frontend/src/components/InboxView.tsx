@@ -7,6 +7,7 @@ import {
   FileCode2,
   FileText,
   History,
+  Link2,
   ListChecks,
   Loader2,
   PanelLeft,
@@ -38,6 +39,11 @@ import {
   toggleDocSelection,
   toggleSelectAllVisible,
 } from '../utils/inboxBatch'
+import {
+  extractSubmissionUrl,
+  getDocSourceUrl,
+  isStandaloneUrlText,
+} from '../utils/inboxUrl'
 import { stripFrontmatter } from '../utils/markdown'
 import {
   InboxBatchDeleteModal,
@@ -128,6 +134,8 @@ export function InboxView({
 }: InboxViewProps) {
   const [searchQ, setSearchQ] = useState('')
   const [importOpen, setImportOpen] = useState(false)
+  const [importMode, setImportMode] = useState<'url' | 'manual'>('url')
+  const [importUrl, setImportUrl] = useState('')
   const [importTitle, setImportTitle] = useState('')
   const [importFormat, setImportFormat] = useState<'auto' | 'markdown' | 'html'>('auto')
   const [importContent, setImportContent] = useState('')
@@ -328,6 +336,7 @@ export function InboxView({
     const name = file.name || ''
     const isPdf = /\.pdf$/i.test(name) || file.type === 'application/pdf'
     if (isPdf) {
+      setImportMode('manual')
       setSelectedPdfFile(file)
       setImportContent('')
       setImportErr(null)
@@ -338,6 +347,7 @@ export function InboxView({
       return
     }
     if (/\.(md|markdown|html|htm|txt)$/i.test(name)) {
+      setImportMode('manual')
       setSelectedPdfFile(null)
       setImportErr(null)
       setActionErr(null)
@@ -356,7 +366,50 @@ export function InboxView({
     if (importOpen) setImportErr(msg)
   }
 
+  const extractedUrl = extractSubmissionUrl(importUrl)
+  const manualStandaloneUrl = !selectedPdfFile && isStandaloneUrlText(importContent)
+
+  const handleCloseImport = () => {
+    setImportOpen(false)
+    setSelectedPdfFile(null)
+    setImportErr(null)
+  }
+
+  const handleOpenImport = (mode: 'url' | 'manual') => {
+    setImportMode(mode)
+    setImportErr(null)
+    setImportOpen(true)
+  }
+
   const handleSubmitImport = async () => {
+    if (importMode === 'url') {
+      const targetUrl = extractSubmissionUrl(importUrl)
+      if (!targetUrl) {
+        setImportErr('请输入有效的 http:// 或 https:// 网址（也支持直接粘贴微信分享文案）')
+        return
+      }
+      setSubmitting(true)
+      setImportErr(null)
+      try {
+        const created = await api.submitInboxUrl({
+          url: targetUrl,
+          title: importTitle.trim() || undefined,
+          parse_mode: pdfParseMode,
+        })
+        setImportOpen(false)
+        setImportUrl('')
+        setImportTitle('')
+        setPdfParseMode('auto')
+        await onRefreshList(searchQ, statusFilter)
+        onSelectDoc(created.doc_id)
+      } catch (err) {
+        setImportErr(err instanceof Error ? err.message : '网址抓取失败')
+      } finally {
+        setSubmitting(false)
+      }
+      return
+    }
+
     if (!selectedPdfFile && !importContent.trim()) {
       setImportErr('请先选择 PDF 文件、粘贴内容，或选择本地 HTML / Markdown 文件')
       return
@@ -556,6 +609,7 @@ export function InboxView({
   const activeBadge = activeDoc
     ? STATUS_BADGES[activeDoc.review_status || 'pending'] || STATUS_BADGES.pending
     : null
+  const activeSourceUrl = getDocSourceUrl(activeDoc)
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col">
@@ -689,6 +743,20 @@ export function InboxView({
                 </>
               )}
 
+              {activeSourceUrl && (
+                <a
+                  href={activeSourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs hover:bg-black/5"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                  title={activeSourceUrl}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">原文链接</span>
+                </a>
+              )}
+
               {activeDoc.format === 'html' && (
                 <a
                   href={activeDoc.raw_url}
@@ -754,7 +822,19 @@ export function InboxView({
               </button>
               <button
                 type="button"
-                onClick={() => setImportOpen(true)}
+                onClick={() => handleOpenImport('url')}
+                className="flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium hover:bg-black/5"
+                style={{
+                  backgroundColor: 'var(--wd-surface)',
+                  borderColor: 'var(--wd-border)',
+                }}
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                网址投稿
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenImport('manual')}
                 className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
                 style={{ backgroundColor: 'var(--wd-accent)' }}
               >
@@ -796,8 +876,23 @@ export function InboxView({
               >
                 <div className="min-w-0">
                   <h1 className="text-xl font-bold">{activeDoc.title}</h1>
-                  {activeDoc.source_hint && (
-                    <div className="mt-1 text-xs opacity-55">来源：{activeDoc.source_hint}</div>
+                  {(activeDoc.source_hint || activeSourceUrl) && (
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs opacity-65">
+                      {activeDoc.source_hint && (
+                        <span className="truncate">来源：{activeDoc.source_hint}</span>
+                      )}
+                      {activeSourceUrl && (
+                        <a
+                          href={activeSourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex shrink-0 items-center gap-0.5 font-medium underline-offset-2 hover:underline"
+                          style={{ color: 'var(--wd-accent)' }}
+                        >
+                          原文 ↗
+                        </a>
+                      )}
+                    </div>
                   )}
                 </div>
                 <button
@@ -907,7 +1002,7 @@ export function InboxView({
                 ))}
               </div>
               <span className="text-[11px] opacity-55">
-                支持拖拽 `.pdf` / `.md` / `.html` 文件到此投稿，审核通过后一键合规入库
+                支持网址抓取（公众号 / 网页 / PDF）、拖拽 `.pdf` / `.md` / `.html` 投稿，审核后一键入库
               </span>
             </div>
 
@@ -1005,6 +1100,7 @@ export function InboxView({
                 {docs.map((doc) => {
                   const badge = STATUS_BADGES[doc.review_status || 'pending'] || STATUS_BADGES.pending
                   const isSelected = batchMode && selectedIds.includes(doc.doc_id)
+                  const docSourceUrl = getDocSourceUrl(doc)
                   return (
                     <div
                       key={doc.doc_id}
@@ -1068,6 +1164,18 @@ export function InboxView({
                                 <span>· {doc.format.toUpperCase()}</span>
                                 {doc.question_count > 0 && <span>· 已问 {doc.question_count} 题</span>}
                                 {doc.source_hint && <span className="truncate">· {doc.source_hint}</span>}
+                                {docSourceUrl && (
+                                  <a
+                                    href={docSourceUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="shrink-0 font-medium underline-offset-2 hover:underline"
+                                    style={{ color: 'var(--wd-accent)' }}
+                                  >
+                                    · 原文 ↗
+                                  </a>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -1101,6 +1209,18 @@ export function InboxView({
                               <span>· {doc.format.toUpperCase()}</span>
                               {doc.question_count > 0 && <span>· 已问 {doc.question_count} 题</span>}
                               {doc.source_hint && <span className="truncate">· {doc.source_hint}</span>}
+                              {docSourceUrl && (
+                                <a
+                                  href={docSourceUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="shrink-0 font-medium underline-offset-2 hover:underline"
+                                  style={{ color: 'var(--wd-accent)' }}
+                                >
+                                  · 原文 ↗
+                                </a>
+                              )}
                             </div>
                           </button>
                         )}
@@ -1397,7 +1517,7 @@ export function InboxView({
         <div
           data-wd-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
-          onClick={() => setImportOpen(false)}
+          onClick={handleCloseImport}
         >
           <div
             className="w-full max-w-xl rounded-2xl border p-5 shadow-2xl space-y-4"
@@ -1416,102 +1536,216 @@ export function InboxView({
               <h3 className="text-sm font-bold">投稿 / 导入报告到收件箱（审阅后入库）</h3>
               <button
                 type="button"
-                onClick={() => {
-                  setImportOpen(false)
-                  setSelectedPdfFile(null)
-                }}
+                onClick={handleCloseImport}
                 className="rounded-lg p-1 opacity-60 hover:bg-black/5"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
-              <input
-                type="text"
-                value={importTitle}
-                onChange={(e) => setImportTitle(e.target.value)}
-                placeholder="可选标题（留空自动识别）"
-                className={`${selectedPdfFile ? 'col-span-3' : 'col-span-2'} rounded-lg border px-3 py-1.5 text-xs outline-none`}
-                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-              />
-              {!selectedPdfFile && (
-                <select
-                  value={importFormat}
-                  onChange={(e) => setImportFormat(e.target.value as 'auto' | 'markdown' | 'html')}
-                  className="rounded-lg border px-2 py-1.5 text-xs outline-none"
-                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-                >
-                  <option value="auto">自动识别格式</option>
-                  <option value="markdown">Markdown</option>
-                  <option value="html">HTML</option>
-                </select>
-              )}
+            <div
+              className="grid grid-cols-2 gap-1 rounded-xl border p-1 text-xs"
+              style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setImportMode('url')
+                  setImportErr(null)
+                }}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors ${
+                  importMode === 'url' ? 'shadow-xs font-semibold' : 'opacity-65 hover:opacity-100'
+                }`}
+                style={
+                  importMode === 'url'
+                    ? { backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)' }
+                    : undefined
+                }
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                网址抓取 (URL)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setImportMode('manual')
+                  setImportErr(null)
+                }}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors ${
+                  importMode === 'manual' ? 'shadow-xs font-semibold' : 'opacity-65 hover:opacity-100'
+                }`}
+                style={
+                  importMode === 'manual'
+                    ? { backgroundColor: 'var(--wd-surface)', color: 'var(--wd-accent)' }
+                    : undefined
+                }
+              >
+                <Upload className="h-3.5 w-3.5" />
+                文件 / 粘贴
+              </button>
             </div>
 
-            <label
-              className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed py-3 text-xs opacity-75 hover:opacity-100"
-              style={{ borderColor: 'var(--wd-border)' }}
-            >
-              <Upload className="h-4 w-4" />
-              <span>选择本地 .pdf / .md / .html 文件，或在下方直接粘贴全文</span>
-              <input
-                type="file"
-                accept=".pdf,.md,.markdown,.html,.htm,.txt,application/pdf"
-                className="hidden"
-                onChange={(e) => {
-                  void handleFilePick(e.target.files?.[0])
-                  e.target.value = ''
-                }}
-              />
-            </label>
-
-            {selectedPdfFile ? (
-              <div
-                className="space-y-3 rounded-xl border p-3.5 text-xs"
-                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <FileText className="h-4 w-4 shrink-0 text-blue-600" />
-                    <span className="truncate font-semibold">{selectedPdfFile.name}</span>
-                    <span className="shrink-0 opacity-60">{formatFileSize(selectedPdfFile.size)}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedPdfFile(null)}
-                    className="shrink-0 rounded-md px-2 py-0.5 text-[11px] opacity-70 hover:bg-black/5 hover:opacity-100"
-                  >
-                    移除
-                  </button>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-[11px] opacity-70" htmlFor="inbox-pdf-parse-mode">
-                    PDF 解析方式
+            {importMode === 'url' ? (
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-medium opacity-70" htmlFor="inbox-url-input">
+                    文章网址或微信分享文案
                   </label>
-                  <select
-                    id="inbox-pdf-parse-mode"
-                    value={pdfParseMode}
-                    onChange={(e) =>
-                      setPdfParseMode(e.target.value as 'auto' | 'pymupdf' | 'mineru')
-                    }
-                    className="rounded-lg border px-2 py-1 text-xs outline-none"
-                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
-                  >
-                    <option value="auto">智能解析（极速提取，扫描件自动 MinerU）</option>
-                    <option value="mineru">强制 MinerU 深度排版/OCR</option>
-                  </select>
+                  <input
+                    id="inbox-url-input"
+                    type="text"
+                    autoFocus
+                    value={importUrl}
+                    onChange={(e) => {
+                      setImportUrl(e.target.value)
+                      if (importErr) setImportErr(null)
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !submitting) {
+                        e.preventDefault()
+                        void handleSubmitImport()
+                      }
+                    }}
+                    placeholder="https://mp.weixin.qq.com/s/... 或直接粘贴含链接的分享文案"
+                    className="w-full rounded-xl border px-3 py-2 text-xs outline-none"
+                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                  />
+                  {extractedUrl && importUrl.trim() !== extractedUrl && (
+                    <div className="truncate rounded-lg bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+                      已识别链接：{extractedUrl}
+                    </div>
+                  )}
                 </div>
+
+                <input
+                  type="text"
+                  value={importTitle}
+                  onChange={(e) => setImportTitle(e.target.value)}
+                  placeholder="可选自定义标题（留空则自动提取网页/公众号标题）"
+                  className="w-full rounded-lg border px-3 py-1.5 text-xs outline-none"
+                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                />
+
+                <p className="text-[11px] leading-relaxed opacity-60">
+                  支持微信公众号、博客/新闻正文、GitHub、远程 PDF 与 Markdown 链接。国内站点自动直连，保留来源链接与表格图片。
+                </p>
               </div>
             ) : (
-              <textarea
-                rows={8}
-                value={importContent}
-                onChange={(e) => setImportContent(e.target.value)}
-                placeholder="在此粘贴 Markdown 或完整 HTML..."
-                className="w-full rounded-xl border p-3 font-mono text-xs outline-none"
-                style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
-              />
+              <>
+                <div className="grid grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={importTitle}
+                    onChange={(e) => setImportTitle(e.target.value)}
+                    placeholder="可选标题（留空自动识别）"
+                    className={`${selectedPdfFile ? 'col-span-3' : 'col-span-2'} rounded-lg border px-3 py-1.5 text-xs outline-none`}
+                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                  />
+                  {!selectedPdfFile && (
+                    <select
+                      value={importFormat}
+                      onChange={(e) => setImportFormat(e.target.value as 'auto' | 'markdown' | 'html')}
+                      className="rounded-lg border px-2 py-1.5 text-xs outline-none"
+                      style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                    >
+                      <option value="auto">自动识别格式</option>
+                      <option value="markdown">Markdown</option>
+                      <option value="html">HTML</option>
+                    </select>
+                  )}
+                </div>
+
+                <label
+                  className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed py-3 text-xs opacity-75 hover:opacity-100"
+                  style={{ borderColor: 'var(--wd-border)' }}
+                >
+                  <Upload className="h-4 w-4" />
+                  <span>选择本地 .pdf / .md / .html 文件，或在下方直接粘贴全文</span>
+                  <input
+                    type="file"
+                    accept=".pdf,.md,.markdown,.html,.htm,.txt,application/pdf"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleFilePick(e.target.files?.[0])
+                      e.target.value = ''
+                    }}
+                  />
+                </label>
+
+                {selectedPdfFile ? (
+                  <div
+                    className="space-y-3 rounded-xl border p-3.5 text-xs"
+                    style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <FileText className="h-4 w-4 shrink-0 text-blue-600" />
+                        <span className="truncate font-semibold">{selectedPdfFile.name}</span>
+                        <span className="shrink-0 opacity-60">{formatFileSize(selectedPdfFile.size)}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPdfFile(null)}
+                        className="shrink-0 rounded-md px-2 py-0.5 text-[11px] opacity-70 hover:bg-black/5 hover:opacity-100"
+                      >
+                        移除
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-[11px] opacity-70" htmlFor="inbox-pdf-parse-mode">
+                        PDF 解析方式
+                      </label>
+                      <select
+                        id="inbox-pdf-parse-mode"
+                        value={pdfParseMode}
+                        onChange={(e) =>
+                          setPdfParseMode(e.target.value as 'auto' | 'pymupdf' | 'mineru')
+                        }
+                        className="rounded-lg border px-2 py-1 text-xs outline-none"
+                        style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface)' }}
+                      >
+                        <option value="auto">智能解析（极速提取，扫描件自动 MinerU）</option>
+                        <option value="mineru">强制 MinerU 深度排版/OCR</option>
+                      </select>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {manualStandaloneUrl && (
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-[11px]"
+                        style={{
+                          borderColor: 'var(--wd-accent)',
+                          backgroundColor: 'var(--wd-accent-soft)',
+                          color: 'var(--wd-accent)',
+                        }}
+                      >
+                        <span>检测到这是一条网址，建议切换为智能抓取自动提取正文</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setImportUrl(importContent.trim())
+                            setImportContent('')
+                            setImportMode('url')
+                            setImportErr(null)
+                          }}
+                          className="shrink-0 rounded-md px-2 py-0.5 font-semibold underline-offset-2 hover:underline"
+                        >
+                          切换为网址抓取 →
+                        </button>
+                      </div>
+                    )}
+                    <textarea
+                      rows={8}
+                      value={importContent}
+                      onChange={(e) => setImportContent(e.target.value)}
+                      placeholder="在此粘贴 Markdown 或完整 HTML..."
+                      className="w-full rounded-xl border p-3 font-mono text-xs outline-none"
+                      style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                    />
+                  </div>
+                )}
+              </>
             )}
 
             {importErr && <div className="text-xs text-red-500">{importErr}</div>}
@@ -1519,10 +1753,7 @@ export function InboxView({
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setImportOpen(false)
-                  setSelectedPdfFile(null)
-                }}
+                onClick={handleCloseImport}
                 className="rounded-lg border px-3 py-1.5 text-xs"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
@@ -1532,14 +1763,19 @@ export function InboxView({
                 type="button"
                 disabled={submitting}
                 onClick={() => void handleSubmitImport()}
-                className="rounded-lg px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                className="flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                 style={{ backgroundColor: 'var(--wd-accent)' }}
               >
+                {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 {submitting
-                  ? selectedPdfFile
-                    ? '正在解析 PDF 并投稿...'
-                    : '提交中...'
-                  : '投稿并打开审阅'}
+                  ? importMode === 'url'
+                    ? '正在智能抓取内容...'
+                    : selectedPdfFile
+                      ? '正在解析 PDF 并投稿...'
+                      : '提交中...'
+                  : importMode === 'url'
+                    ? '抓取并投稿'
+                    : '投稿并打开审阅'}
               </button>
             </div>
           </div>

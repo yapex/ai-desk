@@ -284,6 +284,7 @@ def render_markdown_text(md_text: str, *, title: str | None = None) -> tuple[str
         '<html lang="zh-CN">\n<head>\n'
         '  <meta charset="UTF-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
+        '  <meta name="referrer" content="no-referrer">\n'
         f"  <title>{html_lib.escape(resolved_title)}</title>\n"
         f"  <style>{EDITORIAL_CSS}</style>\n"
         "</head>\n<body>\n"

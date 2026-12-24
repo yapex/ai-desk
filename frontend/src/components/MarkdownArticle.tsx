@@ -117,6 +117,7 @@ export function MarkdownArticle({
         src={src || ''}
         alt={alt || ''}
         loading="lazy"
+        referrerPolicy="no-referrer"
         onClick={() => {
           if (src) setLightboxSrc({ src, alt: alt || '' })
         }}
@@ -346,6 +347,7 @@ export function MarkdownArticle({
           <img
             src={lightboxSrc.src}
             alt={lightboxSrc.alt}
+            referrerPolicy="no-referrer"
             className="max-h-[90vh] max-w-[94vw] rounded-lg object-contain shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           />

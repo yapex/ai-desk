@@ -394,7 +394,13 @@ async def execute_inbox_ingest(
                 body = (item.get("markdown") or "").strip()
                 if not body:
                     raise WritebackError("入库正文不能为空")
-                sources = _clean_sources([base_source])
+                raw_source_url = str((doc.get("ingest_meta") or {}).get("source_url") or "").strip()
+                src_list = (
+                    [raw_source_url, base_source]
+                    if raw_source_url.startswith(("http://", "https://"))
+                    else [base_source]
+                )
+                sources = _clean_sources(src_list)
                 touched = await write_item_via_adapter(
                     settings,
                     root,

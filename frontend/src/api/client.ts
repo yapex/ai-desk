@@ -367,6 +367,18 @@ export const api = {
     })
   },
 
+  submitInboxUrl: (payload: {
+    url: string
+    title?: string
+    source_hint?: string
+    parse_mode?: 'auto' | 'pymupdf' | 'mineru'
+  }) =>
+    reqJson<InboxDoc>('/api/docs/url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   updateInboxDoc: (
     docId: string,
     payload: { pinned?: boolean; title?: string; review_status?: InboxReviewStatus }

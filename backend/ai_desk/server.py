@@ -75,6 +75,7 @@ from .gemini_dock_bridge import (
 )
 from .inbox_ingest import execute_inbox_ingest, plan_inbox_ingest
 from .inbox_pdf import extract_pdf_bytes_to_markdown, is_pdf_bytes
+from .inbox_url import fetch_and_extract_url
 from .inbox_store import (
     AccessDeniedError,
     DocumentNotFoundError,
@@ -283,6 +284,16 @@ class SubmitDocRequest(BaseModel):
     reset_thread: bool = False
     companion_backend: str | None = None
     geminidock_meta: dict[str, Any] | None = None
+    ingest_meta: dict[str, Any] | None = None
+
+
+class SubmitUrlRequest(BaseModel):
+    url: str
+    title: str | None = None
+    source_hint: str | None = None
+    source_key: str | None = None
+    reset_thread: bool = False
+    parse_mode: str = "auto"
     ingest_meta: dict[str, Any] | None = None
 
 
@@ -509,6 +520,7 @@ def create_app(
     qa_deep_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     vic_screen_llm_fn: VicScreenLlmFn | None = None,
     mineru_transport: httpx.BaseTransport | None = None,
+    url_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     eff_gd_transport = gemini_dock_transport if gemini_dock_transport is not None else llm_transport
@@ -2420,6 +2432,30 @@ def create_app(
             companion_backend=req.companion_backend,
             geminidock_meta=req.geminidock_meta,
             ingest_meta=req.ingest_meta,
+        )
+
+    @app.post("/api/docs/url")
+    async def submit_doc_url(req: SubmitUrlRequest) -> dict[str, Any]:
+        extracted = await fetch_and_extract_url(
+            req.url,
+            settings=cfg,
+            title_override=req.title or "",
+            source_hint_override=req.source_hint or "",
+            parse_mode=req.parse_mode,
+            transport=url_transport,
+            mineru_transport=mineru_transport,
+        )
+        merged_meta = dict(extracted["ingest_meta"])
+        if isinstance(req.ingest_meta, dict):
+            merged_meta.update(req.ingest_meta)
+        return inbox.submit_document(
+            content=extracted["markdown"],
+            format="markdown",
+            title=extracted["title"],
+            source_key=(req.source_key or "").strip() or f"url:{extracted['canonical_url']}",
+            source_hint=extracted["source_hint"],
+            reset_thread=req.reset_thread,
+            ingest_meta=merged_meta,
         )
 
     @app.post("/api/docs/upload")
