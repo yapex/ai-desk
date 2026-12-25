@@ -212,6 +212,15 @@ def test_dockerfile_uses_single_python_pip_without_uv_binary() -> None:
     assert "COPY docker/uv-shim.sh /usr/local/bin/uv" in text
 
 
+def test_dockerfile_preinstalls_westock_cli() -> None:
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    assert "ARG WESTOCK_VERSION=1.0.5" in text
+    assert "westock-data-skillhub@${WESTOCK_VERSION}" in text
+    assert "COPY --from=pi-builder /opt/westock /opt/westock" in text
+    assert "ln -sf /opt/westock/bin/westock-data-skillhub /usr/local/bin/westock-data-skillhub" in text
+    assert "WESTOCK_CMD=/usr/local/bin/westock-data-skillhub" in text
+
+
 def test_dockerfile_defaults_to_self_contained_domestic_mirrors() -> None:
     df = DOCKERFILE.read_text(encoding="utf-8")
     assert "ARG BASE_IMAGE_REGISTRY=" in df

@@ -24,6 +24,9 @@ ARG PI_VERSION=1.11.0
 ARG NPM_REGISTRY
 RUN npm install --global --prefix /opt/pi --registry="${NPM_REGISTRY}" "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && /opt/pi/bin/pi --version
+ARG WESTOCK_VERSION=1.0.5
+RUN npm install --global --prefix /opt/westock --registry="${NPM_REGISTRY}" "westock-data-skillhub@${WESTOCK_VERSION}" \
+    && /opt/westock/bin/westock-data-skillhub --help >/dev/null
 
 FROM ${BASE_IMAGE_REGISTRY}python:3.12-slim-bookworm AS vendor
 ARG APT_MIRROR
@@ -84,9 +87,12 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
 
 COPY --from=pi-builder /usr/local/bin/node /usr/local/bin/node
 COPY --from=pi-builder /opt/pi /opt/pi
+COPY --from=pi-builder /opt/westock /opt/westock
 RUN ln -sf /opt/pi/bin/pi /usr/local/bin/pi \
+    && ln -sf /opt/westock/bin/westock-data-skillhub /usr/local/bin/westock-data-skillhub \
     && node --version \
-    && pi --version
+    && pi --version \
+    && westock-data-skillhub --help >/dev/null
 
 WORKDIR /app
 COPY pyproject.toml README.md ./
@@ -138,6 +144,7 @@ ENV TZ=Asia/Shanghai \
     AI_DESK_OB_WIKI_SCRIPTS_DIR=/opt/ai-desk/ob-wiki/scripts \
     AI_DESK_PI_BIN=/usr/local/bin/pi \
     AI_DESK_UV_BIN=/usr/local/bin/uv \
+    WESTOCK_CMD=/usr/local/bin/westock-data-skillhub \
     AI_DESK_AUTO_INIT_PLAYGROUND=1 \
     AI_DESK_LEGACY_OB_WIKI=0 \
     AI_DESK_ENABLE_GEMINIDOCK=0 \
