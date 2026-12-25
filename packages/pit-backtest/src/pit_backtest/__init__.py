@@ -1,0 +1,53 @@
+"""Standalone high-speed Point-in-Time (PIT) multi-cohort backtest framework."""
+
+from pit_backtest.cohorts import CohortEntry, CohortSamplingSpec, generate_cohort_entries
+from pit_backtest.errors import HoldoutLockedError, PitBacktestError, PitLeakError
+from pit_backtest.kernel import (
+    ExecutionConfig,
+    run_backtest,
+    run_cohort_matrix,
+    run_multi_seed_check,
+    simulate_stock_fast,
+)
+from pit_backtest.ledger import TrialLedger
+from pit_backtest.panel import (
+    DEFAULT_COMPILER_VERSION,
+    DEFAULT_FEE_BPS_BY_MARKET,
+    PanelDataset,
+    compile_panel,
+    load_or_compile_panel,
+    load_panel_npz,
+    save_panel_npz,
+    validate_cn_whitelist_join,
+)
+from pit_backtest.signals import SignalTable, build_signal_table
+from pit_backtest.xbrl_index import CompanyFactsIndex, extract_us_pit_checkpoints
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "CohortEntry",
+    "CohortSamplingSpec",
+    "CompanyFactsIndex",
+    "DEFAULT_COMPILER_VERSION",
+    "DEFAULT_FEE_BPS_BY_MARKET",
+    "ExecutionConfig",
+    "HoldoutLockedError",
+    "PanelDataset",
+    "PitBacktestError",
+    "PitLeakError",
+    "SignalTable",
+    "TrialLedger",
+    "build_signal_table",
+    "compile_panel",
+    "extract_us_pit_checkpoints",
+    "generate_cohort_entries",
+    "load_or_compile_panel",
+    "load_panel_npz",
+    "run_backtest",
+    "run_cohort_matrix",
+    "run_multi_seed_check",
+    "save_panel_npz",
+    "simulate_stock_fast",
+    "validate_cn_whitelist_join",
+]
