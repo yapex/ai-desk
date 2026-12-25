@@ -3,6 +3,9 @@
 from pit_backtest.cohorts import CohortEntry, CohortSamplingSpec, generate_cohort_entries
 from pit_backtest.errors import HoldoutLockedError, PitBacktestError, PitLeakError
 from pit_backtest.kernel import (
+    S3_HEAVY_SWING_CONFIG,
+    S5_FRAGILE_EXIT_CONFIG,
+    S5_S3_COMBO_CONFIG,
     ExecutionConfig,
     run_backtest,
     run_cohort_matrix,
@@ -21,7 +24,12 @@ from pit_backtest.panel import (
     validate_cn_whitelist_join,
 )
 from pit_backtest.signals import SignalTable, build_signal_table
-from pit_backtest.xbrl_index import CompanyFactsIndex, extract_us_pit_checkpoints
+from pit_backtest.xbrl_index import (
+    CompanyFactsIndex,
+    extract_us_pit_checkpoints,
+    inject_multiclass_shares_into_payload,
+    parse_edgar_instance_multiclass_shares,
+)
 
 __version__ = "0.1.0"
 
@@ -36,14 +44,19 @@ __all__ = [
     "PanelDataset",
     "PitBacktestError",
     "PitLeakError",
+    "S3_HEAVY_SWING_CONFIG",
+    "S5_FRAGILE_EXIT_CONFIG",
+    "S5_S3_COMBO_CONFIG",
     "SignalTable",
     "TrialLedger",
     "build_signal_table",
     "compile_panel",
     "extract_us_pit_checkpoints",
     "generate_cohort_entries",
+    "inject_multiclass_shares_into_payload",
     "load_or_compile_panel",
     "load_panel_npz",
+    "parse_edgar_instance_multiclass_shares",
     "run_backtest",
     "run_cohort_matrix",
     "run_multi_seed_check",

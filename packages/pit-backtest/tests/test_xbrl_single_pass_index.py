@@ -89,3 +89,165 @@ def test_single_pass_xbrl_index_pre2012_ytd_pit_and_total_debt():
     assert c1["financials"]["ttm_revenue"] == pytest.approx(1040.0)
     assert c1["financials"]["ttm_net_income"] == pytest.approx(110.0)
     assert c1["financials"]["total_shares"] == pytest.approx(9.5)
+
+
+def test_parse_edgar_instance_multiclass_shares_asc260_and_nonconverting():
+    from pit_backtest.xbrl_index import (
+        inject_multiclass_shares_into_payload,
+        parse_edgar_instance_multiclass_shares,
+    )
+
+    xml_asc260 = """<?xml version="1.0" encoding="utf-8"?>
+    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+                xmlns:xbrldi="http://xbrl.org/2006/xbrldi"
+                xmlns:us-gaap="http://fasb.org/us-gaap/2024"
+                xmlns:v="http://example.com/v">
+      <xbrli:context id="c_cons">
+        <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001403161</xbrli:identifier></xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-10-01</xbrli:startDate><xbrli:endDate>2025-09-30</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="c_clsA">
+        <xbrli:entity>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0001403161</xbrli:identifier>
+          <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassAMember</xbrldi:explicitMember></xbrli:segment>
+        </xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-10-01</xbrli:startDate><xbrli:endDate>2025-09-30</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="c_clsB">
+        <xbrli:entity>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0001403161</xbrli:identifier>
+          <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">v:CommonClassB1Member</xbrldi:explicitMember></xbrli:segment>
+        </xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-10-01</xbrli:startDate><xbrli:endDate>2025-09-30</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <us-gaap:NetIncomeLoss contextRef="c_cons">20053200000</us-gaap:NetIncomeLoss>
+      <us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding contextRef="c_clsA">1966000000</us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding>
+      <us-gaap:EarningsPerShareDiluted contextRef="c_clsA">10.20</us-gaap:EarningsPerShareDiluted>
+      <us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding contextRef="c_clsB">120000000</us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding>
+    </xbrli:xbrl>
+    """
+    items_a = parse_edgar_instance_multiclass_shares(xml_asc260, filed_date="2025-11-06", form="10-K")
+    assert len(items_a) == 1
+    assert items_a[0]["val"] == pytest.approx(1_966_000_000.0)
+    assert items_a[0]["filed"] == "2025-11-06"
+
+    xml_nonconv = """<?xml version="1.0" encoding="utf-8"?>
+    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+                xmlns:xbrldi="http://xbrl.org/2006/xbrldi"
+                xmlns:us-gaap="http://fasb.org/us-gaap/2024">
+      <xbrli:context id="c_cons">
+        <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0009999999</xbrli:identifier></xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-01-01</xbrli:startDate><xbrli:endDate>2024-12-31</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="c_clsA">
+        <xbrli:entity>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0009999999</xbrli:identifier>
+          <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassAMember</xbrldi:explicitMember></xbrli:segment>
+        </xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-01-01</xbrli:startDate><xbrli:endDate>2024-12-31</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="c_clsB">
+        <xbrli:entity>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0009999999</xbrli:identifier>
+          <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassBMember</xbrldi:explicitMember></xbrli:segment>
+        </xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-01-01</xbrli:startDate><xbrli:endDate>2024-12-31</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <us-gaap:NetIncomeLoss contextRef="c_cons">5000000000</us-gaap:NetIncomeLoss>
+      <us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding contextRef="c_clsA">600000000</us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding>
+      <us-gaap:EarningsPerShareDiluted contextRef="c_clsA">5.00</us-gaap:EarningsPerShareDiluted>
+      <us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding contextRef="c_clsB">400000000</us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding>
+      <us-gaap:EarningsPerShareDiluted contextRef="c_clsB">5.00</us-gaap:EarningsPerShareDiluted>
+    </xbrli:xbrl>
+    """
+    items_b = parse_edgar_instance_multiclass_shares(xml_nonconv, filed_date="2025-02-20", form="10-K")
+    assert len(items_b) == 1
+    assert items_b[0]["val"] == pytest.approx(1_000_000_000.0)
+
+    # Inject strictly PIT & verify no future leak
+    base_payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-10-01", "end": "2024-09-30", "filed": "2024-11-13", "fp": "FY", "val": 350e8},
+                    {"form": "10-K", "start": "2024-10-01", "end": "2025-09-30", "filed": "2025-11-06", "fp": "FY", "val": 400e8},
+                ]}},
+                "NetIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-10-01", "end": "2024-09-30", "filed": "2024-11-13", "fp": "FY", "val": 180e8},
+                    {"form": "10-K", "start": "2024-10-01", "end": "2025-09-30", "filed": "2025-11-06", "fp": "FY", "val": 200.532e8},
+                ]}},
+            }
+        }
+    }
+    injected = inject_multiclass_shares_into_payload(base_payload, items_a)
+    cps = extract_us_pit_checkpoints(
+        CompanyFactsIndex.from_payload(injected),
+        us10y_pts=[("2024-01-01", 0.04)],
+        start_date="2024-01-01",
+        end_date="2025-12-31",
+    )
+    assert len(cps) == 2
+    assert cps[0]["financials"]["total_shares"] == pytest.approx(0.0)
+    assert cps[1]["financials"]["total_shares"] == pytest.approx(19.66)
+    assert cps[1]["max_filed"] <= cps[1]["filed_date"]
+
+    # Tier-4 fallback: NI / EarningsPerShareDiluted when share count tags are absent
+    eps_payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {"USD": [
+                    {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-20", "fp": "FY", "val": 100e8},
+                ]}},
+                "NetIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-20", "fp": "FY", "val": 20e8},
+                ]}},
+                "EarningsPerShareDiluted": {"units": {"USD/shares": [
+                    {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-20", "fp": "FY", "val": 2.0},
+                ]}},
+            }
+        }
+    }
+    eps_cps = extract_us_pit_checkpoints(
+        CompanyFactsIndex.from_payload(eps_payload),
+        us10y_pts=[("2024-01-01", 0.04)],
+        start_date="2025-01-01",
+        end_date="2025-12-31",
+    )
+    assert eps_cps[0]["financials"]["total_shares"] == pytest.approx(10.0)
+    assert eps_cps[0]["shares_source"].startswith("NI_div_EPSDiluted@")
+
+
+def test_consolidated_revenue_disambiguation_and_op_reported_flag():
+    payload = {
+        "facts": {
+            "us-gaap": {
+                # Sub-item footnote in higher-priority Revenues tag vs full consolidated SalesRevenueNet
+                "Revenues": {"units": {"USD": [
+                    {"form": "10-K", "start": "2013-07-01", "end": "2014-06-30", "filed": "2014-08-08", "fp": "FY", "val": 28.4e9},
+                ]}},
+                "SalesRevenueNet": {"units": {"USD": [
+                    {"form": "10-K", "start": "2013-07-01", "end": "2014-06-30", "filed": "2014-08-08", "fp": "FY", "val": 82.0e9},
+                    {"form": "10-K", "start": "2014-07-01", "end": "2015-06-30", "filed": "2015-08-07", "fp": "FY", "val": 76.0e9},
+                ]}},
+                "OperatingIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2013-07-01", "end": "2014-06-30", "filed": "2014-08-08", "fp": "FY", "val": 21.0e9},
+                    # Intentionally omitted for FY2015
+                ]}},
+                "NetIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2013-07-01", "end": "2014-06-30", "filed": "2014-08-08", "fp": "FY", "val": 15.0e9},
+                    {"form": "10-K", "start": "2014-07-01", "end": "2015-06-30", "filed": "2015-08-07", "fp": "FY", "val": 16.5e9},
+                ]}},
+            }
+        }
+    }
+    cps = extract_us_pit_checkpoints(
+        CompanyFactsIndex.from_payload(payload),
+        us10y_pts=[("2014-01-01", 0.025)],
+        start_date="2014-01-01",
+        end_date="2015-12-31",
+    )
+    assert cps[0]["financials"]["ttm_revenue"] == pytest.approx(820.0)
+    assert cps[0]["fy_history"][0]["revenue"] == pytest.approx(820.0)
+    assert cps[0]["fy_history"][0]["op_reported"] is True
+    assert cps[1]["fy_history"][1]["operating_profit"] == pytest.approx(0.0)
+    assert cps[1]["fy_history"][1]["op_reported"] is False

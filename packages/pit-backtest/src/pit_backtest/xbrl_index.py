@@ -4,6 +4,7 @@ from __future__ import annotations
 import bisect
 from dataclasses import dataclass
 from typing import Any, Optional
+import xml.etree.ElementTree as ET
 
 from pit_backtest.dates import iso_to_i32, iso_to_ord
 
@@ -65,6 +66,14 @@ INCOME_SPECS: tuple[FieldSpec, ...] = (
     ("WeightedAverageSharesDiluted", "shares", (
         ("us-gaap", "WeightedAverageNumberOfDilutedSharesOutstanding"),
         ("ifrs-full", "AdjustedWeightedAverageShares"),
+    )),
+    ("EarningsPerShareBasic", "per_share", (
+        ("us-gaap", "EarningsPerShareBasic"),
+        ("ifrs-full", "BasicEarningsLossPerShare"),
+    )),
+    ("EarningsPerShareDiluted", "per_share", (
+        ("us-gaap", "EarningsPerShareDiluted"),
+        ("ifrs-full", "DilutedEarningsLossPerShare"),
     )),
 )
 
@@ -179,7 +188,15 @@ def _select_unit_items(units: dict[str, Any], unit_kind: str) -> list[dict[str, 
             if isinstance(units.get(k), list):
                 return units[k]
         for k, v in units.items():
-            if "share" in k.lower() and isinstance(v, list):
+            if "share" in k.lower() and "/" not in k and isinstance(v, list):
+                return v
+        return []
+    if unit_kind == "per_share":
+        for k in ("USD/shares", "USD / shares"):
+            if isinstance(units.get(k), list):
+                return units[k]
+        for k, v in units.items():
+            if "/" in k and "share" in k.lower() and isinstance(v, list):
                 return v
         return []
     for k in ("USD", "CNY", "HKD", "EUR", "GBP", "JPY"):
@@ -385,11 +402,17 @@ class CompanyFactsIndex:
         rows_by_key: dict[tuple[int, str], dict[str, Any]] = {}
         best_meta: dict[tuple[int, str, str], tuple[int, int, int]] = {}
         win_tag: dict[tuple[int, str, str], str] = {}
+        rev_cands: dict[tuple[int, str], dict[int, tuple[int, int, float]]] = {}
 
         for fn, prio_idx, tag, r in eligible:
             rk = (r.end_i32, r.period_type)
             if (not is_instant) and r.days < longest.get(rk, 0):
                 continue
+            if (not is_instant) and fn == "Revenue" and prio_idx <= 4 and r.val > 0.0:
+                rc_map = rev_cands.setdefault(rk, {})
+                prev_rc = rc_map.get(prio_idx)
+                if prev_rc is None or (r.filed_i32, r.amend_rank) > (prev_rc[0], prev_rc[1]):
+                    rc_map[prio_idx] = (r.filed_i32, r.amend_rank, r.val)
             ck = (r.end_i32, r.period_type, fn)
             prev = best_meta.get(ck)
             if prev is not None:
@@ -414,6 +437,19 @@ class CompanyFactsIndex:
                 row["filed"] = r.filed_str
                 row["_filed_i32"] = r.filed_i32
             row[fn] = r.val
+
+        if not is_instant:
+            # Disambiguate sub-item footnote tags mapped to Revenues vs full consolidated SalesRevenueNet
+            for rk, rc_map in rev_cands.items():
+                row = rows_by_key.get(rk)
+                if row is None:
+                    continue
+                top_v = float(row.get("Revenue") or 0.0)
+                if top_v <= 0.0 or len(rc_map) < 2:
+                    continue
+                max_v = max(v for _fl, _ar, v in rc_map.values())
+                if max_v > 1.25 * top_v:
+                    row["Revenue"] = max_v
 
         if is_instant:
             # If both FY and Q exist on exact same end date with substantive fields, drop Q
@@ -493,7 +529,189 @@ def _select_fresh_shares(bal_rows: list[dict[str, Any]], inc_rows: list[dict[str
         v = r.get("WeightedAverageSharesDiluted")
         if isinstance(v, (int, float)) and v > 0 and 0 <= (cutoff_ord - r["_end_ord"]) <= max_days:
             return float(v), r["filed"], f"WeightedAverageSharesDiluted@{r['_date']}"
+    for r in inc_rows:
+        v = r.get("WeightedAverageSharesBasic")
+        if isinstance(v, (int, float)) and v > 0 and 0 <= (cutoff_ord - r["_end_ord"]) <= max_days:
+            return float(v), r["filed"], f"WeightedAverageSharesBasic@{r['_date']}"
+    for r in inc_rows:
+        ni = r.get("NetIncome")
+        eps = r.get("EarningsPerShareDiluted")
+        if (
+            isinstance(ni, (int, float))
+            and isinstance(eps, (int, float))
+            and ni > 0.0
+            and eps > 0.01
+            and 0 <= (cutoff_ord - r["_end_ord"]) <= max_days
+        ):
+            return float(ni) / float(eps), r["filed"], f"NI_div_EPSDiluted@{r['_date']}"
     return 0.0, "", "missing"
+
+
+def parse_edgar_instance_multiclass_shares(
+    xml_text: str,
+    *,
+    filed_date: str,
+    form: str = "10-K",
+) -> list[dict[str, Any]]:
+    """Extract PIT equivalent diluted common shares from SEC XBRL instance XML for multi-class filers.
+
+    Handles both ASC 260 as-converted convertible classes (e.g. Class A diluted shares already
+    reflecting Class B/C conversion, validated via WAD_primary * EPS_primary ≈ NetIncome) and
+    non-converting multi-class stocks (derived via consolidated NetIncome / EPS_primary).
+    """
+    root = ET.fromstring(xml_text)
+    contexts: dict[str, dict[str, Any]] = {}
+    for el in root.iter():
+        if el.tag.split("}")[-1] != "context":
+            continue
+        cid = el.attrib.get("id")
+        if not cid:
+            continue
+        start_s = ""
+        end_s = ""
+        class_member: Optional[str] = None
+        other_dim = False
+        for ch in el.iter():
+            ln = ch.tag.split("}")[-1]
+            if ln == "startDate" and ch.text:
+                start_s = ch.text.strip()[:10]
+            elif ln == "endDate" and ch.text:
+                end_s = ch.text.strip()[:10]
+            elif ln in ("explicitMember", "typedMember"):
+                dim = str(ch.attrib.get("dimension") or "")
+                if dim.split(":")[-1] == "StatementClassOfStockAxis" and ch.text:
+                    class_member = ch.text.strip()
+                else:
+                    other_dim = True
+        if not start_s or not end_s or len(start_s) != 10 or len(end_s) != 10 or other_dim:
+            continue
+        days = iso_to_ord(end_s) - iso_to_ord(start_s)
+        if not (60 <= days <= 400):
+            continue
+        contexts[cid] = {
+            "start": start_s,
+            "end": end_s,
+            "days": days,
+            "class_member": class_member,
+        }
+
+    ni_tags = ("NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic")
+    wad_tags = ("WeightedAverageNumberOfDilutedSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic")
+    eps_tags = ("EarningsPerShareDiluted", "EarningsPerShareBasic")
+
+    cons_ni: dict[tuple[str, str], tuple[int, float]] = {}
+    cls_wad: dict[tuple[str, str, str], tuple[int, float]] = {}
+    cls_eps: dict[tuple[str, str, str], tuple[int, float]] = {}
+
+    for el in root.iter():
+        cid = el.attrib.get("contextRef")
+        if not cid or cid not in contexts:
+            continue
+        txt = (el.text or "").strip()
+        if not txt:
+            continue
+        try:
+            val = float(txt)
+        except ValueError:
+            continue
+        ln = el.tag.split("}")[-1]
+        ctx = contexts[cid]
+        se = (ctx["start"], ctx["end"])
+        cm = ctx["class_member"]
+        if cm is None:
+            if ln in ni_tags:
+                prio = ni_tags.index(ln)
+                prev = cons_ni.get(se)
+                if prev is None or prio < prev[0]:
+                    cons_ni[se] = (prio, val)
+        else:
+            key = (se[0], se[1], cm)
+            if ln in wad_tags and val > 0.0:
+                prio = wad_tags.index(ln)
+                prev = cls_wad.get(key)
+                if prev is None or prio < prev[0]:
+                    cls_wad[key] = (prio, val)
+            elif ln in eps_tags and val > 0.0:
+                prio = eps_tags.index(ln)
+                prev = cls_eps.get(key)
+                if prev is None or prio < prev[0]:
+                    cls_eps[key] = (prio, val)
+
+    by_se: dict[tuple[str, str], list[str]] = {}
+    for s_d, e_d, cm in cls_wad:
+        by_se.setdefault((s_d, e_d), []).append(cm)
+
+    def _pick_primary(members: list[str], se: tuple[str, str]) -> str:
+        for m in members:
+            if "CommonClassAMember" in m:
+                return m
+        return max(members, key=lambda m: cls_wad[(se[0], se[1], m)][1])
+
+    out: list[dict[str, Any]] = []
+    form_u = form.upper()
+    fl_clean = str(filed_date)[:10]
+    for se, members in sorted(by_se.items()):
+        if se[1] > fl_clean:
+            continue
+        days = iso_to_ord(se[1]) - iso_to_ord(se[0])
+        prim = _pick_primary(members, se)
+        wad_p = cls_wad[(se[0], se[1], prim)][1]
+        ni_rec = cons_ni.get(se)
+        eps_rec = cls_eps.get((se[0], se[1], prim))
+        chosen = wad_p
+        if ni_rec is not None and ni_rec[1] > 0.0 and eps_rec is not None and eps_rec[1] > 0.01:
+            ni_v = ni_rec[1]
+            eps_v = eps_rec[1]
+            implied_ni = wad_p * eps_v
+            if abs(implied_ni - ni_v) / ni_v <= 0.15:
+                chosen = wad_p
+            elif implied_ni < 0.85 * ni_v:
+                sh_eq = ni_v / eps_v
+                sum_all = sum(cls_wad[(se[0], se[1], m)][1] for m in members)
+                if len(members) <= 1 or (0.50 * sum_all <= sh_eq <= 1.50 * sum_all):
+                    chosen = sh_eq
+        fp = "FY" if (form_u in _ANNUAL_FORMS and 300 <= days <= 400) else "Q"
+        out.append({
+            "form": form_u,
+            "start": se[0],
+            "end": se[1],
+            "filed": fl_clean,
+            "fp": fp,
+            "val": round(chosen, 2),
+        })
+    return out
+
+
+def inject_multiclass_shares_into_payload(
+    payload: dict[str, Any],
+    share_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Return a shallow-cloned companyfacts payload with multi-class WADil items injected cleanly."""
+    if not share_items:
+        return payload
+    new_payload = dict(payload)
+    facts = dict(payload.get("facts") or {})
+    ug = dict(facts.get("us-gaap") or {})
+    tag = "WeightedAverageNumberOfDilutedSharesOutstanding"
+    tag_obj = dict(ug.get(tag) or {})
+    units = dict(tag_obj.get("units") or {})
+    existing = list(units.get("shares") or [])
+    seen = {
+        (str(it.get("start") or "")[:10], str(it.get("end") or "")[:10], str(it.get("filed") or "")[:10], str(it.get("form") or "").upper())
+        for it in existing
+        if isinstance(it, dict)
+    }
+    for it in share_items:
+        key = (str(it.get("start") or "")[:10], str(it.get("end") or "")[:10], str(it.get("filed") or "")[:10], str(it.get("form") or "").upper())
+        if key not in seen:
+            existing.append(dict(it))
+            seen.add(key)
+    units["shares"] = existing
+    tag_obj["units"] = units
+    ug[tag] = tag_obj
+    facts["us-gaap"] = ug
+    new_payload["facts"] = facts
+    return new_payload
 
 
 def extract_us_pit_checkpoints(
@@ -582,6 +800,7 @@ def extract_us_pit_checkpoints(
                 "filed": r["filed"],
                 "revenue": round(float(rev) / YI, 4),
                 "operating_profit": round(op_v / YI, 4),
+                "op_reported": isinstance(r.get("OperatingIncome"), (int, float)),
                 "net_income": round(float(ni) / YI, 4),
             }
             if isinstance(ocf_v, (int, float)):

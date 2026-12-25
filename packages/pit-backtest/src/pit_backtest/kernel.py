@@ -52,6 +52,42 @@ class ExecutionConfig:
     min_inter_trade_days: int = 0
     quarter_max_bullets: float = 0.0
 
+    @classmethod
+    def s5_fragile_exit(cls) -> "ExecutionConfig":
+        """Next-round validation candidate: exit on fragile debt red flag while retaining the [1.00, 1.15, 1.30, 1.45] sell ladder."""
+        return cls(
+            fragile_debt_exit_frac=1.0,
+            disable_price_sell=False,
+        )
+
+    @classmethod
+    def s3_heavy_swing(cls) -> "ExecutionConfig":
+        """Next-round validation candidate: STANDARD waits for heavy zone, deep discount deploys 3 bullets, retaining the [1.00, 1.15, 1.30, 1.45] sell ladder."""
+        return cls(
+            standard_fair_cap_bullets=0.0,
+            deep_heavy_ratio=0.85,
+            window_deep_cap_bullets=3.0,
+            min_inter_trade_days=5,
+            disable_price_sell=False,
+        )
+
+    @classmethod
+    def s5_s3_combo(cls) -> "ExecutionConfig":
+        """Next-round validation candidate: combine S5 fragile-debt exit and S3 heavy-swing sizing while retaining the [1.00, 1.15, 1.30, 1.45] sell ladder."""
+        return cls(
+            fragile_debt_exit_frac=1.0,
+            standard_fair_cap_bullets=0.0,
+            deep_heavy_ratio=0.85,
+            window_deep_cap_bullets=3.0,
+            min_inter_trade_days=5,
+            disable_price_sell=False,
+        )
+
+
+S5_FRAGILE_EXIT_CONFIG = ExecutionConfig.s5_fragile_exit()
+S3_HEAVY_SWING_CONFIG = ExecutionConfig.s3_heavy_swing()
+S5_S3_COMBO_CONFIG = ExecutionConfig.s5_s3_combo()
+
 
 def _compute_mdd_and_ulcer(nav_arr: np.ndarray) -> tuple[float, float]:
     if nav_arr.size == 0:

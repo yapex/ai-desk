@@ -201,3 +201,40 @@ def test_s6_weekly_min_inter_trade_days_and_quarter_max_bullets():
     assert res["mode_b"]["max_deployed_pct"] == pytest.approx(75.0, abs=1e-3)
     buy_ords = [date.fromisoformat(t["date"]).toordinal() for t in buys]
     assert all((buy_ords[i] - buy_ords[i - 1]) >= 5 for i in range(1, len(buy_ords)))
+
+
+def test_candidate_presets_s5_and_s3_retain_price_sell_ladder():
+    import pit_backtest as pb
+
+    base = pb.ExecutionConfig()
+    assert base.disable_price_sell is False
+    assert base.sell_ladder_mults == (1.00, 1.15, 1.30, 1.45)
+    assert base.fragile_debt_exit_frac == 0.0
+    assert base.standard_fair_cap_bullets is None
+    assert base.deep_heavy_ratio == 0.0
+    assert base.min_inter_trade_days == 0
+
+    s5 = pb.S5_FRAGILE_EXIT_CONFIG
+    assert s5 == pb.ExecutionConfig.s5_fragile_exit()
+    assert s5.disable_price_sell is False
+    assert s5.sell_ladder_mults == (1.00, 1.15, 1.30, 1.45)
+    assert s5.fragile_debt_exit_frac == pytest.approx(1.0)
+
+    s3 = pb.S3_HEAVY_SWING_CONFIG
+    assert s3 == pb.ExecutionConfig.s3_heavy_swing()
+    assert s3.disable_price_sell is False
+    assert s3.sell_ladder_mults == (1.00, 1.15, 1.30, 1.45)
+    assert s3.standard_fair_cap_bullets == 0.0
+    assert s3.deep_heavy_ratio == pytest.approx(0.85)
+    assert s3.window_deep_cap_bullets == pytest.approx(3.0)
+    assert s3.min_inter_trade_days == 5
+
+    combo = pb.S5_S3_COMBO_CONFIG
+    assert combo == pb.ExecutionConfig.s5_s3_combo()
+    assert combo.disable_price_sell is False
+    assert combo.sell_ladder_mults == (1.00, 1.15, 1.30, 1.45)
+    assert combo.fragile_debt_exit_frac == pytest.approx(1.0)
+    assert combo.standard_fair_cap_bullets == 0.0
+    assert combo.deep_heavy_ratio == pytest.approx(0.85)
+    assert combo.window_deep_cap_bullets == pytest.approx(3.0)
+    assert combo.min_inter_trade_days == 5
