@@ -43,6 +43,7 @@ class PortfolioSignals:
     net_debt_to_fcf: np.ndarray       # float64 [total_cps]
     win_years: np.ndarray             # int16   [total_cps]
     forward_certainty: np.ndarray | None = None  # float64 [total_cps]
+    hard_red_trap: np.ndarray | None = None      # bool    [total_cps]
 
 
 def compute_checkpoint_forward_certainty(cp: Mapping[str, Any]) -> float:
@@ -164,6 +165,10 @@ class PortfolioConfig:
     workup_as_of_by_symbol: tuple[tuple[str, str], ...] = ()
     workup_moat_bonus: float = 0.0
     unverified_max_single_weight: float = 0.0
+    # Phase-4: Hard-trap exit parity & Tier-2 broad-index parking for idle base capital
+    hard_trap_exit: bool = False
+    idle_tier2_weight: float = 0.0
+    tier2_etf_fee_bps: float = 5.0
 
     def __post_init__(self) -> None:
         if not (1 <= int(self.max_positions) <= 10):
@@ -191,6 +196,10 @@ class PortfolioConfig:
             if not sym or len(str(d_str)[:10]) != 10:
                 raise ValueError(f"Invalid workup_as_of entry: {(sym, d_str)!r}")
             iso_to_i32(str(d_str)[:10])
+        if not (0.0 <= float(self.idle_tier2_weight) <= 1.0 + 1e-12):
+            raise ValueError(f"idle_tier2_weight must be in [0.0, 1.0], got {self.idle_tier2_weight}")
+        if float(self.tier2_etf_fee_bps) < 0.0:
+            raise ValueError(f"tier2_etf_fee_bps must be >= 0.0, got {self.tier2_etf_fee_bps}")
 
 
 def build_portfolio_signals(
@@ -220,6 +229,7 @@ def build_portfolio_signals(
     net_debt_to_fcf = np.full(total_cps, 99.0, dtype=np.float64)
     win_years = np.zeros(total_cps, dtype=np.int16)
     forward_certainty = np.ones(total_cps, dtype=np.float64)
+    hard_red_trap = np.zeros(total_cps, dtype=np.bool_)
 
     cursor = 0
     for s in range(n_stocks):
@@ -284,6 +294,11 @@ def build_portfolio_signals(
             neg_fcf_years[slot] = int(m.get("neg_fcf_years") or 0)
             nd_f = m.get("net_debt_to_fcf")
             net_debt_to_fcf[slot] = float(nd_f) if nd_f is not None else 99.0
+            hard_red_trap[slot] = (
+                ("RED_CASH_DEBT_MISMATCH" in rflags)
+                or ("RED_WORKING_CAPITAL_TRAP" in rflags)
+                or (("RED_GOODWILL_BLOAT" in rflags) and float(net_debt_to_fcf[slot]) > 1.5)
+            )
             wy = m.get("win_years")
             if wy is None:
                 wy = min(8, int(m["fy_count"])) if m.get("fy_count") is not None else min(8, len(cp.get("fy_history") or ()))
@@ -312,6 +327,7 @@ def build_portfolio_signals(
         net_debt_to_fcf=net_debt_to_fcf,
         win_years=win_years,
         forward_certainty=forward_certainty,
+        hard_red_trap=hard_red_trap,
     )
 
 
@@ -324,6 +340,7 @@ def align_portfolio_panel(
     fee_bps_override: float | None = None,
     ignore_fx: bool = True,
     cash_market: str = "us",
+    bench_mode: str = "50_50",
 ) -> PortfolioAlignedMatrix:
     """Align selected stocks onto the union trading calendar with holiday-safe return steps."""
     idxs = list(range(panel.n_stocks)) if stock_indices is None else [int(i) for i in stock_indices]
@@ -373,29 +390,52 @@ def align_portfolio_panel(
     if cn_rep is not None:
         _fill_rep_mult(cn_rep, cn_t2_mult)
 
-    # Idle cash yield source: prefer caller-specified cash_market ('us' -> US 3M T-bill)
-    want_cm = str(cash_market or "us").lower()
-    cash_src = next((s for s in idxs if panel.markets[s] == want_cm), None)
-    if cash_src is None:
-        cash_src = next((s for s in range(panel.n_stocks) if panel.markets[s] == want_cm), None)
-    if cash_src is None:
-        cash_src = us_rep if us_rep is not None else cn_rep
-    if cash_src is not None:
-        b0 = int(panel.bar_offsets[cash_src])
-        b1 = int(panel.bar_offsets[cash_src + 1])
-        c_dates = panel.date_i32[b0:b1]
-        c_vals = panel.cash_rf[b0:b1]
+    # Market weights for market_matched benchmark and cash rates
+    n_us_sel = sum(1 for s in idxs if panel.markets[s] == "us")
+    n_cnhk_sel = sum(1 for s in idxs if panel.markets[s] in ("cn", "hk"))
+    w_us = (n_us_sel / float(n_us_sel + n_cnhk_sel)) if (n_us_sel + n_cnhk_sel) > 0 else 0.5
+    w_cnhk = 1.0 - w_us
+
+    def _cash_series_for(src_s: int) -> np.ndarray:
+        b0_c = int(panel.bar_offsets[src_s])
+        b1_c = int(panel.bar_offsets[src_s + 1])
+        c_dates = panel.date_i32[b0_c:b1_c]
+        c_vals = panel.cash_rf[b0_c:b1_c]
         c_idx = np.searchsorted(c_dates, dates_i32, side="right") - 1
         c_idx = np.clip(c_idx, 0, len(c_vals) - 1)
-        cash_rf_daily = np.maximum(0.0, c_vals[c_idx].astype(np.float64))
+        return np.maximum(0.0, c_vals[c_idx].astype(np.float64))
+
+    # Idle cash yield source: 'us' | 'cn' | 'hk' | 'market_matched' | 'auto'
+    want_cm = str(cash_market or "us").lower()
+    if want_cm in ("market_matched", "auto"):
+        us_c_src = us_rep if us_rep is not None else next((s for s in range(panel.n_stocks) if panel.markets[s] == "us"), None)
+        cn_c_src = cn_rep if cn_rep is not None else next((s for s in range(panel.n_stocks) if panel.markets[s] in ("cn", "hk")), None)
+        if us_c_src is not None and cn_c_src is not None:
+            cash_rf_daily = w_us * _cash_series_for(us_c_src) + w_cnhk * _cash_series_for(cn_c_src)
+        elif us_c_src is not None:
+            cash_rf_daily = _cash_series_for(us_c_src)
+        elif cn_c_src is not None:
+            cash_rf_daily = _cash_series_for(cn_c_src)
+    else:
+        cash_src = next((s for s in idxs if panel.markets[s] == want_cm), None)
+        if cash_src is None:
+            cash_src = next((s for s in range(panel.n_stocks) if panel.markets[s] == want_cm), None)
+        if cash_src is None:
+            cash_src = us_rep if us_rep is not None else cn_rep
+        if cash_src is not None:
+            cash_rf_daily = _cash_series_for(cash_src)
 
     cash_ret_mult = np.ones(t_len, dtype=np.float64)
     for ti in range(1, t_len):
         cal_days = max(0, int(dates_ord[ti]) - int(dates_ord[ti - 1]))
         cash_ret_mult[ti] = (1.0 + cash_rf_daily[ti - 1]) ** (cal_days / 365.25)
 
+    want_bm = str(bench_mode or "50_50").lower()
     if us_rep is not None and cn_rep is not None:
-        bench_ret_mult = 0.5 * us_t2_mult + 0.5 * cn_t2_mult
+        if want_bm == "market_matched":
+            bench_ret_mult = w_us * us_t2_mult + w_cnhk * cn_t2_mult
+        else:
+            bench_ret_mult = 0.5 * us_t2_mult + 0.5 * cn_t2_mult
     elif us_rep is not None:
         bench_ret_mult = us_t2_mult
     else:
@@ -555,6 +595,7 @@ def simulate_portfolio_fast(
     anc_intact = [False] * n_sel
     anc_broken = [False] * n_sel
     anc_fragile = [False] * n_sel
+    anc_hard_trap = [False] * n_sel
     anc_tier = [0] * n_sel
     anc_heavy = [math.nan] * n_sel
     anc_fair = [math.nan] * n_sel
@@ -573,7 +614,10 @@ def simulate_portfolio_fast(
 
     pos_val = np.zeros(n_sel, dtype=np.float64)
     pos_cost_val = np.zeros(n_sel, dtype=np.float64)  # tracks remaining held slice vs original cost basis for core floor
-    cash = 1.0
+    idle_t2_w = float(cfg.idle_tier2_weight)
+    etf_fee = float(cfg.tier2_etf_fee_bps) / 10000.0
+    tier2_val = idle_t2_w
+    cash = 1.0 - idle_t2_w
     lad = cfg.sell_ladder_mults
     n_steps = len(lad)
     stride = max(0, int(cfg.buy_check_stride_days))
@@ -610,6 +654,7 @@ def simulate_portfolio_fast(
             anc_intact[col] = m_int
             anc_broken[col] = bool(sig.moat_broken[lat_slot])
             anc_fragile[col] = bool(sig.fragile_debt[lat_slot])
+            anc_hard_trap[col] = bool(sig.hard_red_trap[lat_slot]) if sig.hard_red_trap is not None else False
             anc_tier[col] = q_tr
             anc_heavy[col] = float(sig.heavy_px[lat_slot]) / sp_adj if math.isfinite(float(sig.heavy_px[lat_slot])) else math.nan
             anc_fair[col] = float(sig.fair_px[lat_slot]) / sp_adj if math.isfinite(float(sig.fair_px[lat_slot])) else math.nan
@@ -624,6 +669,7 @@ def simulate_portfolio_fast(
     nav_curve = np.empty(sim_len, dtype=np.float64)
     bench_curve = np.empty(sim_len, dtype=np.float64)
     cash_w_curve = np.empty(sim_len, dtype=np.float64)
+    tier2_w_curve = np.empty(sim_len, dtype=np.float64)
     bench_val = 1.0
     max_holdings = 0
     max_sw_obs = 0.0
@@ -632,8 +678,8 @@ def simulate_portfolio_fast(
     swap_count = 0
     daily_snapshots: list[dict[str, Any]] = []
 
-    def _sell_slice(col: int, ti: int, frac: float, side: str, nav_now: float) -> float:
-        nonlocal cash, trades_count
+    def _sell_slice(col: int, ti: int, frac: float, side: str, nav_now: float, *, park_in_tier2: bool = False) -> float:
+        nonlocal cash, tier2_val, trades_count
         val = float(pos_val[col])
         if val <= 1e-12 or frac <= 1e-12:
             return 0.0
@@ -642,7 +688,12 @@ def simulate_portfolio_fast(
         net = gross * (1.0 - aligned.fee_rates[col])
         pos_val[col] = val - gross
         pos_cost_val[col] *= (1.0 - eff)
-        cash += net
+        if park_in_tier2 and idle_t2_w > 0.0:
+            to_t2 = net * idle_t2_w
+            tier2_val += to_t2 * (1.0 - etf_fee)
+            cash += net - to_t2
+        else:
+            cash += net
         if pos_val[col] <= 1e-9:
             pos_val[col] = 0.0
             pos_cost_val[col] = 0.0
@@ -664,6 +715,8 @@ def simulate_portfolio_fast(
     for ti in range(s_t, e_t + 1):
         if ti > s_t:
             cash *= float(aligned.cash_ret_mult[ti])
+            if idle_t2_w > 0.0:
+                tier2_val *= float(aligned.bench_ret_mult[ti])
             pos_val *= aligned.stock_ret_mult[ti]
             bench_val *= float(aligned.bench_ret_mult[ti])
             if aligned.split_ratio is not None:
@@ -692,6 +745,7 @@ def simulate_portfolio_fast(
             anc_intact[col] = m_int
             anc_broken[col] = m_brk
             anc_fragile[col] = is_frg
+            anc_hard_trap[col] = bool(sig.hard_red_trap[slot]) if sig.hard_red_trap is not None else False
             anc_tier[col] = q_tr
             anc_heavy[col] = float(sig.heavy_px[slot])
             anc_fair[col] = float(sig.fair_px[slot])
@@ -705,7 +759,7 @@ def simulate_portfolio_fast(
                 fort_streak[col] = 0
             anc_moat[col] = _compute_moat_score(sig, slot, fort_streak[col], cfg, is_fam[col]) if (q_ok and not m_brk) else 0.0
 
-        nav_now = cash + float(pos_val.sum())
+        nav_now = cash + tier2_val + float(pos_val.sum())
 
         # 1) Red-light & delisting exits on held stocks
         held_idxs = np.flatnonzero(pos_val > 1e-12)
@@ -738,17 +792,19 @@ def simulate_portfolio_fast(
                         })
                 else:
                     pos_val[col] *= resid
-                    _sell_slice(col, ti, 1.0, "SELL_DELISTED", nav_now)
+                    _sell_slice(col, ti, 1.0, "SELL_DELISTED", nav_now, park_in_tier2=True)
                 continue
             if not aligned.tradable[ti, col]:
                 continue
             if anc_broken[col] and col in filing_today:
-                _sell_slice(col, ti, 1.0, "SELL_MOAT_BROKEN", nav_now)
+                _sell_slice(col, ti, 1.0, "SELL_MOAT_BROKEN", nav_now, park_in_tier2=True)
             elif cfg.fragile_debt_exit and anc_fragile[col] and col in filing_today:
-                _sell_slice(col, ti, 1.0, "SELL_FRAGILE_DEBT", nav_now)
+                _sell_slice(col, ti, 1.0, "SELL_FRAGILE_DEBT", nav_now, park_in_tier2=True)
+            elif cfg.hard_trap_exit and anc_hard_trap[col] and col in filing_today:
+                _sell_slice(col, ti, 1.0, "SELL_HARD_RED_TRAP", nav_now, park_in_tier2=True)
 
         # 2) 4-step valuation sell ladder (exact parity with kernel.py: multi-step gap jump + FORTRESS core_frac floor)
-        nav_now = cash + float(pos_val.sum())
+        nav_now = cash + tier2_val + float(pos_val.sum())
         held_idxs = np.flatnonzero(pos_val > 1e-12)
         for col in held_idxs:
             if not aligned.tradable[ti, col]:
@@ -775,7 +831,7 @@ def simulate_portfolio_fast(
 
         # 2.5) Passive single-stock drift ceiling (optional; 0.0 disables mechanical trimming)
         if cfg.drift_trim_threshold > 0.0:
-            nav_now = cash + float(pos_val.sum())
+            nav_now = cash + tier2_val + float(pos_val.sum())
             held_idxs = np.flatnonzero(pos_val > 1e-12)
             thresh_w = float(cfg.drift_trim_threshold)
             target_w = float(cfg.drift_trim_target)
@@ -792,7 +848,7 @@ def simulate_portfolio_fast(
                     trim_frac = min(1.0, max(0.0, gross / max(float(pos_val[col]), 1e-12)))
                     if trim_frac > 1e-4:
                         _sell_slice(col, ti, trim_frac, "SELL_DRIFT_TRIM", nav_now)
-                        nav_now = cash + float(pos_val.sum())
+                        nav_now = cash + tier2_val + float(pos_val.sum())
 
         # 3) Candidate discovery & moat-depth ranking (plus familiarity tie-break & causal workup_as_of gate)
         cur_d_i32 = int(aligned.dates_i32[ti])
@@ -853,7 +909,7 @@ def simulate_portfolio_fast(
         if candidates:
             candidates.sort(key=lambda x: (x[0], x[1], -x[2]), reverse=True)
             for util_c, _m_c, col, side, step_w, eff_cap_w in candidates:
-                nav_now = cash + float(pos_val.sum())
+                nav_now = cash + tier2_val + float(pos_val.sum())
                 held_mask = pos_val > 1e-12
                 n_held = int(held_mask.sum())
                 already_held = bool(held_mask[col])
@@ -863,15 +919,16 @@ def simulate_portfolio_fast(
                     continue
                 target_add_val = target_add_w * nav_now
 
-                # Need swap if slot full (and new ticker) OR insufficient cash
+                # Draw needed buy funding from parked Tier-2 ETF bucket before considering stock swaps
+                avail_liquid = cash + tier2_val * (1.0 - etf_fee)
                 need_slot = (not already_held) and (n_held >= max_pos)
-                need_cash = cash < target_add_val * (1.0 + aligned.fee_rates[col]) - 1e-9
+                need_cash = avail_liquid < target_add_val * (1.0 + aligned.fee_rates[col]) - 1e-9
                 if need_slot or need_cash:
                     swap_in_ok = (
                         (not cfg.swap_in_require_intact or anc_intact[col])
                         and (cfg.swap_in_min_certainty <= 0.0 or anc_cert[col] >= float(cfg.swap_in_min_certainty))
                     )
-                    if swap_in_ok and cfg.enable_opportunity_swap and ((not cfg.swap_only_when_full) or need_slot or cash < 0.02 * nav_now):
+                    if swap_in_ok and cfg.enable_opportunity_swap and ((not cfg.swap_only_when_full) or need_slot or avail_liquid < 0.02 * nav_now):
                         # Evaluate weakest current holding by forward certainty-adjusted utility U_{h,t}
                         weakest_col = -1
                         weakest_u = math.inf
@@ -902,20 +959,21 @@ def simulate_portfolio_fast(
                                 _sell_slice(weakest_col, ti, 1.0, "SWAP_OUT", nav_now)
                                 swap_count += 1
                             else:
-                                deficit = target_add_val * (1.0 + aligned.fee_rates[col]) - cash
+                                deficit = target_add_val * (1.0 + aligned.fee_rates[col]) - avail_liquid
                                 w_val = float(pos_val[weakest_col])
                                 sell_frac = min(1.0, (deficit / max(w_val * (1.0 - aligned.fee_rates[weakest_col]), 1e-12)))
                                 if sell_frac >= 0.90:
                                     sell_frac = 1.0
                                 _sell_slice(weakest_col, ti, sell_frac, "SWAP_OUT", nav_now)
                                 swap_count += 1
-                            nav_now = cash + float(pos_val.sum())
+                            nav_now = cash + tier2_val + float(pos_val.sum())
                             n_held = int((pos_val > 1e-12).sum())
 
-                # Re-check hard slot & cash bounds
+                # Re-check hard slot & cash/tier2 liquid bounds
                 if (not (pos_val[col] > 1e-12)) and n_held >= max_pos:
                     continue
-                max_spend_by_cash = cash / (1.0 + aligned.fee_rates[col])
+                avail_liquid = cash + tier2_val * (1.0 - etf_fee)
+                max_spend_by_cash = avail_liquid / (1.0 + aligned.fee_rates[col])
                 spend = min(target_add_w * nav_now, max_spend_by_cash)
                 # Enforce exact post-buy <= eff_cap_w accounting for fees reducing post-trade nav
                 max_spend_by_cap = max(
@@ -926,7 +984,14 @@ def simulate_portfolio_fast(
                 if spend < 0.01 * nav_now:
                     continue
                 fee_amt = spend * aligned.fee_rates[col]
-                cash -= (spend + fee_amt)
+                req_cash = spend + fee_amt
+                if cash >= req_cash:
+                    cash -= req_cash
+                else:
+                    shortfall = req_cash - cash
+                    cash = 0.0
+                    draw_gross = min(tier2_val, shortfall / max(1e-9, 1.0 - etf_fee))
+                    tier2_val = max(0.0, tier2_val - draw_gross)
                 if cash < 0.0 and cash > -1e-12:
                     cash = 0.0
                 was_empty = pos_val[col] <= 1e-12
@@ -940,7 +1005,7 @@ def simulate_portfolio_fast(
                 if was_empty or spend >= 0.05 * nav_now:
                     ladder_done[col] = 0
                 trades_count += 1
-                nav_post = cash + float(pos_val.sum())
+                nav_post = cash + tier2_val + float(pos_val.sum())
                 if record_trades:
                     trades_out.append({
                         "date": i32_to_iso(int(aligned.dates_i32[ti])),
@@ -951,11 +1016,12 @@ def simulate_portfolio_fast(
                         "post_weight": round(float(pos_val[col]) / max(nav_post, 1e-12), 4),
                     })
 
-        nav_end = cash + float(pos_val.sum())
+        nav_end = cash + tier2_val + float(pos_val.sum())
         idx_rel = ti - s_t
         nav_curve[idx_rel] = nav_end
         bench_curve[idx_rel] = bench_val
         cash_w_curve[idx_rel] = cash / max(nav_end, 1e-12)
+        tier2_w_curve[idx_rel] = tier2_val / max(nav_end, 1e-12)
         h_cnt = int((pos_val > 1e-12).sum())
         if h_cnt > max_holdings:
             max_holdings = h_cnt
@@ -1000,6 +1066,7 @@ def simulate_portfolio_fast(
         "max_drawdown": round(mdd, 6),
         "ulcer_index": round(ulcer, 6),
         "mean_cash_weight": round(float(cash_w_curve.mean()), 6),
+        "mean_tier2_weight": round(float(tier2_w_curve.mean()), 6),
         "max_holdings_count": max_holdings,
         "max_single_weight_observed": round(max_sw_obs, 6),
         "trades_count": trades_count,
@@ -1045,6 +1112,7 @@ def run_portfolio_cohorts(
     mdds = np.array([r["max_drawdown"] for r in runs], dtype=np.float64)
     ulcers = np.array([r["ulcer_index"] for r in runs], dtype=np.float64)
     cash_ws = np.array([r["mean_cash_weight"] for r in runs], dtype=np.float64)
+    t2_ws = np.array([r.get("mean_tier2_weight", 0.0) for r in runs], dtype=np.float64)
     tpy = np.array([r["trades_per_yr"] for r in runs], dtype=np.float64)
     swaps = np.array([r["swap_count"] for r in runs], dtype=np.float64)
 
@@ -1058,6 +1126,7 @@ def run_portfolio_cohorts(
         "median_mdd": round(float(np.median(mdds)), 6),
         "median_ulcer": round(float(np.median(ulcers)), 6),
         "mean_cash_weight": round(float(np.mean(cash_ws)), 6),
+        "mean_tier2_weight": round(float(np.mean(t2_ws)), 6),
         "median_trades_per_yr": round(float(np.median(tpy)), 4),
         "mean_swap_count": round(float(np.mean(swaps)), 2),
         "max_holdings_seen": max(r["max_holdings_count"] for r in runs),
@@ -1090,4 +1159,11 @@ CONC6_MOAT_NOSWAP_CONFIG = PortfolioConfig(
     swap_min_hold_days=126,
     swap_only_when_full=True,
     min_buy_cooldown_days=0,
+)
+
+TIER2_PARKED_NOSWAP_CONFIG = replace(
+    CONC6_MOAT_NOSWAP_CONFIG,
+    hard_trap_exit=True,
+    idle_tier2_weight=0.85,
+    tier2_etf_fee_bps=5.0,
 )

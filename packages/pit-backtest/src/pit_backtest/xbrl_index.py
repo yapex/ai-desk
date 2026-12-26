@@ -69,6 +69,10 @@ INCOME_SPECS: tuple[FieldSpec, ...] = (
         ("us-gaap", "InterestExpenseOther"),
         ("ifrs-full", "FinanceCosts"),
     )),
+    ("_IncomeSBC", "currency", (
+        ("us-gaap", "AllocatedShareBasedCompensationExpense"),
+        ("us-gaap", "ShareBasedCompensation"),
+    )),
     ("WeightedAverageSharesBasic", "shares", (
         ("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic"),
         ("ifrs-full", "WeightedAverageShares"),
@@ -186,6 +190,12 @@ CASHFLOW_SPECS: tuple[FieldSpec, ...] = (
         ("us-gaap", "PaymentsForRepurchaseOfCommonStock"),
         ("us-gaap", "PaymentsForRepurchaseOfEquity"),
         ("ifrs-full", "PurchaseOfTreasuryShares"),
+    )),
+    ("ShareBasedCompensation", "currency", (
+        ("us-gaap", "ShareBasedCompensation"),
+        ("us-gaap", "AllocatedShareBasedCompensationExpense"),
+        ("ifrs-full", "AdjustmentsForSharebasedPayments"),
+        ("ifrs-full", "ExpenseFromSharebasedPaymentTransactions"),
     )),
 )
 
@@ -859,6 +869,10 @@ def extract_us_pit_checkpoints(
                 entry["ocf"] = round(float(ocf_v) / YI, 4)
                 entry["capex"] = round(cap_abs / YI, 4)
                 entry["fcf"] = round((float(ocf_v) - cap_abs) / YI, 4)
+            sbc_y = cf_y.get("ShareBasedCompensation")
+            if not isinstance(sbc_y, (int, float)):
+                sbc_y = r.get("_IncomeSBC")
+            entry["sbc"] = round(float(sbc_y) / YI, 4) if isinstance(sbc_y, (int, float)) else None
             if b_y:
                 entry["equity"] = round(float(eq_y or 0.0) / YI, 4)
                 entry["total_debt"] = round(debt_y / YI, 4)
@@ -908,6 +922,14 @@ def extract_us_pit_checkpoints(
         ttm_fcf = (float(ttm_ocf) - ttm_cap_abs) if ttm_ocf is not None else None
         ttm_div, div_fl = _extract_ttm_flow(cf_rows, "DividendsPaid", cutoff_ord)
         ttm_bb, bb_fl = _extract_ttm_flow(cf_rows, "ShareRepurchase", cutoff_ord)
+        ttm_sbc, sbc_fl = _extract_ttm_flow(cf_rows, "ShareBasedCompensation", cutoff_ord)
+        if ttm_sbc is None:
+            ttm_sbc, sbc_fl = _extract_ttm_flow(inc_rows, "_IncomeSBC", cutoff_ord)
+        if ttm_sbc is None and cf_fy_map:
+            lat_cf = cf_fy_map[max(cf_fy_map.keys())]
+            if isinstance(lat_cf.get("ShareBasedCompensation"), (int, float)) and 0 <= (cutoff_ord - int(lat_cf["_end_ord"])) <= 420:
+                ttm_sbc = float(lat_cf["ShareBasedCompensation"])
+                sbc_fl = lat_cf["filed"]
 
         bs_row = next((r for r in bal_rows if r.get("TotalAssets") is not None or r.get("TotalCurrentAssets") is not None), bal_rows[0] if bal_rows else {})
         bs_end = str(bs_row.get("_date") or "")
@@ -922,7 +944,7 @@ def extract_us_pit_checkpoints(
         cash_incl_st = cash_tag == "CashCashEquivalentsAndShortTermInvestments"
 
         sh_raw, sh_fl, sh_src = _select_fresh_shares(bal_rows, inc_rows, cutoff_ord)
-        fl_dates = [d for d in (ni_fl, rev_fl, op_fl, gp_fl, int_fl, ocf_fl, cap_fl, div_fl, bb_fl, bs_fl, sh_fl) if d and len(d) >= 10]
+        fl_dates = [d for d in (ni_fl, rev_fl, op_fl, gp_fl, int_fl, ocf_fl, cap_fl, div_fl, bb_fl, sbc_fl, bs_fl, sh_fl) if d and len(d) >= 10]
         max_filed = max(d[:10] for d in fl_dates) if fl_dates else filed_date
 
         st_debt = float(bs_row.get("ShortTermDebt") or 0.0)
@@ -951,6 +973,7 @@ def extract_us_pit_checkpoints(
                 "ttm_ocf": round(float(ttm_ocf) / YI, 4) if ttm_ocf is not None else None,
                 "ttm_capex": round(ttm_cap_abs / YI, 4) if ttm_ocf is not None else None,
                 "ttm_fcf": round(ttm_fcf / YI, 4) if ttm_fcf is not None else None,
+                "ttm_sbc": round(float(ttm_sbc) / YI, 4) if isinstance(ttm_sbc, (int, float)) else None,
                 "ttm_dividends": round(abs(ttm_div or 0.0) / YI, 4),
                 "ttm_buybacks": round(abs(ttm_bb or 0.0) / YI, 4),
                 "total_shares": round(sh_raw / YI, 6),

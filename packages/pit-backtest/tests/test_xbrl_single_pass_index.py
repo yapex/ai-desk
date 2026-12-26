@@ -428,3 +428,59 @@ def test_risk_scan_fields_extract_and_leave_missing_as_none():
     assert fy0["accounts_receivable"] == pytest.approx(120.0)
     assert fy0["inventories"] == pytest.approx(80.0)
     assert fy0["fixed_assets"] == pytest.approx(300.0)
+
+
+def test_xbrl_extracts_sbc_and_leaves_missing_as_none():
+    payload_with_sbc = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 100e8},
+                ]}},
+                "NetIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 20e8},
+                ]}},
+                "NetCashProvidedByUsedInOperatingActivities": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 30e8},
+                ]}},
+                "PaymentsToAcquirePropertyPlantAndEquipment": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 5e8},
+                ]}},
+                "ShareBasedCompensation": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 10e8},
+                ]}},
+            }
+        }
+    }
+    cps = extract_us_pit_checkpoints(
+        CompanyFactsIndex.from_payload(payload_with_sbc),
+        us10y_pts=[("2023-01-01", 0.04)],
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+    )
+    assert len(cps) == 1
+    assert cps[0]["financials"]["ttm_fcf"] == pytest.approx(25.0)
+    assert cps[0]["financials"]["ttm_sbc"] == pytest.approx(10.0)
+    assert cps[0]["fy_history"][0]["fcf"] == pytest.approx(25.0)
+    assert cps[0]["fy_history"][0]["sbc"] == pytest.approx(10.0)
+
+    payload_no_sbc = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 100e8},
+                ]}},
+                "NetIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 20e8},
+                ]}},
+            }
+        }
+    }
+    cps_none = extract_us_pit_checkpoints(
+        CompanyFactsIndex.from_payload(payload_no_sbc),
+        us10y_pts=[("2023-01-01", 0.04)],
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+    )
+    assert cps_none[0]["financials"]["ttm_sbc"] is None
+    assert cps_none[0]["fy_history"][0]["sbc"] is None

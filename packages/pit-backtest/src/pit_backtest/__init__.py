@@ -25,6 +25,7 @@ from pit_backtest.panel import (
 )
 from pit_backtest.portfolio import (
     CONC6_MOAT_NOSWAP_CONFIG,
+    TIER2_PARKED_NOSWAP_CONFIG,
     PortfolioAlignedMatrix,
     PortfolioConfig,
     PortfolioSignals,
@@ -62,6 +63,7 @@ __all__ = [
     "S5_FRAGILE_EXIT_CONFIG",
     "S5_S3_COMBO_CONFIG",
     "SignalTable",
+    "TIER2_PARKED_NOSWAP_CONFIG",
     "TrialLedger",
     "align_portfolio_panel",
     "build_portfolio_signals",

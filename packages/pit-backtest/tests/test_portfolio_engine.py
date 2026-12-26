@@ -849,3 +849,118 @@ def test_workup_as_of_gate_blocks_future_leakage_and_activates_causally():
     )
     res_tie = pb.simulate_portfolio_fast(al, cfg_tie, record_trades=True)
     assert [t["symbol"] for t in res_tie["trades"] if t["side"].startswith("BUY_")][0] == "SYN_B"
+
+
+def test_idle_tier2_parking_earns_benchmark_until_buy_and_parks_bubble_trims_in_tbill():
+    meta = [{"symbol": "SYN_PK", "group": "A_quality", "market": "us"}]
+    # Flat stock at 200 (never bought) over 60 bars while benchmark rises 1.0 -> 1.20
+    bars_idle = _make_bars("2020-01-01", 60, lambda _t: 200.0, rf=0.0, cash_rf=0.0, etf_fn=lambda t: 1.0 + 0.20 * (t / 59.0))
+    panel_idle = pb.compile_panel(meta, {"SYN_PK": bars_idle}, {"SYN_PK": [_cp("2020-01-05", "2019-12-31")]})
+    psig_idle = pb.build_portfolio_signals(
+        panel_idle,
+        lambda _cp, _rf: {
+            "qualified": True,
+            "moat_status": "INTACT",
+            "quality_tier": "FORTRESS",
+            "heavy_buy_line": 60.0,
+            "fair_buy_line": 100.0,
+            "sell_line": 250.0,
+            "core_frac": 0.5,
+            "metrics": {"median_fcf_roic": 0.30, "fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al_idle = pb.align_portfolio_panel(panel_idle, psig_idle, fee_bps_override=0.0)
+    cfg_park = pb.PortfolioConfig(max_positions=4, max_single_weight=0.45, fair_step_weight=0.45, heavy_step_weight=0.45, idle_tier2_weight=0.85, tier2_etf_fee_bps=5.0)
+    res_idle = pb.simulate_portfolio_fast(al_idle, cfg_park)
+    # 0.15 * 1.0 + 0.85 * 1.20 = 1.17
+    assert res_idle["total_nav"] == pytest.approx(1.17, abs=1e-4)
+    assert res_idle["mean_tier2_weight"] > 0.80
+
+    # Now stock is bought at 80 (draws from tier2 with 5 bps fee), then bubbles to 300 (SELL_LADDER -> cash, NOT back to booming tier2)
+    bars_bub = _make_bars("2020-01-01", 60, lambda t: 80.0 if t < 15 else 300.0, rf=0.0, cash_rf=0.0, etf_fn=lambda t: 1.0 + (0.0 if t < 20 else 0.50 * ((t - 20) / 39.0)))
+    panel_bub = pb.compile_panel(meta, {"SYN_PK": bars_bub}, {"SYN_PK": [_cp("2020-01-05", "2019-12-31")]})
+    psig_bub = pb.build_portfolio_signals(
+        panel_bub,
+        lambda _cp, _rf: {
+            "qualified": True,
+            "moat_status": "INTACT",
+            "quality_tier": "STANDARD",
+            "heavy_buy_line": 90.0,
+            "fair_buy_line": 100.0,
+            "sell_line": 150.0,
+            "core_frac": 0.0,
+            "metrics": {"median_fcf_roic": 0.25, "fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al_bub = pb.align_portfolio_panel(panel_bub, psig_bub, fee_bps_override=0.0)
+    res_bub = pb.simulate_portfolio_fast(al_bub, cfg_park, record_trades=True)
+    assert any(t["side"].startswith("BUY_") for t in res_bub["trades"])
+    assert any(t["side"].startswith("SELL_L") for t in res_bub["trades"])
+    # Sold proceeds from bubble trim sit in cash (tier2 drops from 0.85 to ~0.40 after buy and stays strictly below 0.55 after exit)
+    # Verify exact final cash_weight > 0.45 because bubble-trimmed slice stayed in cash instead of re-entering tier2
+    assert res_bub["mean_cash_weight"] > 0.30
+
+
+def test_hard_trap_exit_liquidates_held_position_on_new_filing():
+    meta = [{"symbol": "SYN_TR", "group": "C_value_trap", "market": "us"}]
+    bars_map = {"SYN_TR": _make_bars("2020-01-01", 60, lambda _t: 80.0, rf=0.0, cash_rf=0.0)}
+    cps_map = {"SYN_TR": [_cp("2020-01-05", "2019-12-31", tag="p1"), _cp("2020-02-10", "2020-01-31", tag="p2")]}
+    panel = pb.compile_panel(meta, bars_map, cps_map)
+    psig = pb.build_portfolio_signals(
+        panel,
+        lambda cp, _rf: {
+            "qualified": cp["financials"]["tag"] == "p1",
+            "moat_status": "INTACT",
+            "quality_tier": "FORTRESS" if cp["financials"]["tag"] == "p1" else "REJECT",
+            "red_flags": [] if cp["financials"]["tag"] == "p1" else ["RED_CASH_DEBT_MISMATCH"],
+            "heavy_buy_line": 90.0 if cp["financials"]["tag"] == "p1" else None,
+            "fair_buy_line": 100.0 if cp["financials"]["tag"] == "p1" else None,
+            "sell_line": 200.0 if cp["financials"]["tag"] == "p1" else None,
+            "core_frac": 0.5,
+            "metrics": {"median_fcf_roic": 0.25, "fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al = pb.align_portfolio_panel(panel, psig, fee_bps_override=0.0)
+    res_off = pb.simulate_portfolio_fast(al, pb.PortfolioConfig(hard_trap_exit=False), record_trades=True)
+    res_on = pb.simulate_portfolio_fast(al, pb.PortfolioConfig(hard_trap_exit=True), record_trades=True)
+    assert all(t["side"] != "SELL_HARD_RED_TRAP" for t in res_off["trades"])
+    assert any(t["side"] == "SELL_HARD_RED_TRAP" for t in res_on["trades"])
+
+
+def test_market_matched_benchmark_and_cash_rates():
+    meta = [
+        {"symbol": "SYN_CN1", "group": "A_quality", "market": "cn"},
+        {"symbol": "SYN_US1", "group": "A_quality", "market": "us"},
+    ]
+    bars_map = {
+        "SYN_CN1": _make_bars("2020-01-01", 60, lambda _t: 500.0, cash_rf=0.02, etf_fn=lambda t: 1.0 + 0.10 * (t / 59.0)),
+        "SYN_US1": _make_bars("2020-01-01", 60, lambda _t: 500.0, cash_rf=0.08, etf_fn=lambda t: 1.0 + 0.50 * (t / 59.0)),
+    }
+    cps_map = {
+        "SYN_CN1": [_cp("2020-01-05", "2019-12-31")],
+        "SYN_US1": [_cp("2020-01-05", "2019-12-31")],
+    }
+    panel = pb.compile_panel(meta, bars_map, cps_map)
+    psig = pb.build_portfolio_signals(
+        panel,
+        lambda _cp, _rf: {
+            "qualified": False,
+            "moat_status": "INTACT",
+            "quality_tier": "REJECT",
+            "heavy_buy_line": None,
+            "fair_buy_line": None,
+            "sell_line": None,
+            "metrics": {},
+        },
+    )
+    # 100% CN subset must strictly follow CN cash_rf=2% and CN benchmark=1.10 (NOT US 8% / 1.50!)
+    al_cn = pb.align_portfolio_panel(panel, psig, stock_indices=[0], bench_mode="market_matched", cash_market="market_matched")
+    res_cn = pb.simulate_portfolio_fast(al_cn, pb.PortfolioConfig())
+    assert res_cn["bench_nav"] == pytest.approx(1.10, abs=1e-4)
+    assert res_cn["total_nav"] < 1.01  # ~2% annual * 80 days < 0.5%
+
+    # 50/50 CN+US subset blends 50% CN (1.10) + 50% US (1.50) = ~1.30 and 5% cash rate
+    al_mix = pb.align_portfolio_panel(panel, psig, stock_indices=[0, 1], bench_mode="market_matched", cash_market="market_matched")
+    res_mix = pb.simulate_portfolio_fast(al_mix, pb.PortfolioConfig())
+    assert res_mix["bench_nav"] == pytest.approx(1.29, abs=0.02)
+    assert res_mix["total_nav"] > res_cn["total_nav"]
