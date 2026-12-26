@@ -30,7 +30,7 @@ STEP_SKILL_MAP: dict[str, tuple[str, ...]] = {
     "risk": ("invest-shared", "risk-scan"),
     "teardown": ("invest-shared", "earnings-teardown"),
     "l2_blind": ("invest-shared", "3r-framework", "risk-scan", "earnings-teardown"),
-    "qa": DEFAULT_INVEST_SKILLS,
+    "qa": (*DEFAULT_INVEST_SKILLS, "portfolio-tracker", "llm-wiki"),
 }
 
 STEP_REPORT_FILENAME: dict[str, str] = {

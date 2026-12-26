@@ -104,6 +104,7 @@ COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
 COPY --from=vendor /invest-skills /opt/ai-desk/invest-skills
 COPY --from=vendor /ob-wiki /opt/ai-desk/ob-wiki
 COPY skills/llm-wiki /opt/ai-desk/builtin-skills/llm-wiki
+COPY skills/portfolio-tracker /opt/ai-desk/builtin-skills/portfolio-tracker
 RUN if [ -f /opt/ai-desk/invest-skills/data-pipeline/pyproject.toml ]; then \
         PIP_INDEX_URL="${PIP_INDEX_URL}" python3 -c 'import subprocess, sys, tomllib; deps = tomllib.load(open("/opt/ai-desk/invest-skills/data-pipeline/pyproject.toml", "rb"))["project"]["dependencies"]; subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *deps])'; \
     fi

@@ -63,6 +63,24 @@ from .desk_radar import (
     read_archive_reports,
     read_vic_digest,
 )
+from .portfolio_tracker import (
+    add_tracking_item,
+    build_tracking_radar_summary,
+    delete_assumption,
+    delete_price_lines,
+    export_tracking_json,
+    import_tracking_json,
+    list_assumptions,
+    list_price_lines,
+    list_tracking_items,
+    patch_assumption,
+    resolve_tracked_company,
+    resolve_tracking_item,
+    run_earnings_sentinel,
+    run_price_watch,
+    upsert_assumption,
+    upsert_price_lines,
+)
 from .gemini_dock_bridge import (
     DEFAULT_GEMINI_DOCK_MODEL,
     GeminiDockCancelConflictError,
@@ -357,6 +375,7 @@ class UpsertTrackedCompanyRequest(BaseModel):
     symbol: str
     name: str = ""
     market: str = ""
+    currency: str = ""
     tier: str = "观察"
     tracking_enabled: bool = True
     next_report_date: str = ""
@@ -366,11 +385,75 @@ class UpsertTrackedCompanyRequest(BaseModel):
 
 class PatchTrackedCompanyRequest(BaseModel):
     name: str | None = None
+    currency: str | None = None
     tier: str | None = None
     tracking_enabled: bool | None = None
     next_report_date: str | None = None
     next_period: str | None = None
     notes: str | None = None
+
+
+class CreateTrackingItemRequest(BaseModel):
+    company: str
+    content: str
+    trigger_type: str
+    source: str = ""
+    due: str | None = None
+    falsifier: str | None = None
+    id: str | None = None
+
+
+class ResolveTrackingItemRequest(BaseModel):
+    status: str = "done"
+    note: str = ""
+
+
+class UpsertAssumptionRequest(BaseModel):
+    company: str
+    id: str | None = None
+    hypothesis: str
+    verify: str = ""
+    falsifier: str = ""
+    type: str = "事件型"
+    status: str = "healthy"
+    next_check: str = ""
+    note: str = ""
+
+
+class PatchAssumptionRequest(BaseModel):
+    hypothesis: str | None = None
+    verify: str | None = None
+    falsifier: str | None = None
+    type: str | None = None
+    status: str | None = None
+    next_check: str | None = None
+    note: str | None = None
+
+
+class UpsertPriceLinesRequest(BaseModel):
+    company: str
+    source_report: str = ""
+    enabled: bool = True
+    ticker: str = ""
+    lines: list[dict[str, Any]] = Field(default_factory=list)
+    preserve_existing_status: bool = False
+
+
+class RunPriceWatchRequest(BaseModel):
+    company: str | None = None
+    dry_run: bool = False
+    today: str | None = None
+    price_map: dict[str, float] | None = None
+
+
+class TrackingImportRequest(BaseModel):
+    path: str = ""
+    payload: dict[str, Any] | None = None
+    overwrite: bool = False
+
+
+class EarningsSentinelRequest(BaseModel):
+    company: str | None = None
 
 
 class InboxIngestPlanRequest(BaseModel):
@@ -838,6 +921,7 @@ def create_app(
         return {
             "recent_research": recent,
             "earnings": earnings,
+            "tracking": build_tracking_radar_summary(store),
             "vic": vic,
             "auth_status": auth_status,
             "geminidock_health": gd_health,
@@ -1170,6 +1254,7 @@ def create_app(
             symbol=cli_sym,
             name=(req.name or cli_sym).strip(),
             market=(req.market or mkt).strip().upper(),
+            currency=req.currency,
             tier=req.tier,
             tracking_enabled=req.tracking_enabled,
             next_report_date=req.next_report_date,
@@ -1181,10 +1266,7 @@ def create_app(
 
     @app.patch("/api/desk/tracked/{code}")
     async def patch_tracked(code: str, req: PatchTrackedCompanyRequest) -> dict[str, Any]:
-        existing = store.get_tracked_company(code)
-        if existing is None:
-            norm = normalize_symbol_to_canonical(code)
-            existing = store.get_tracked_company(norm[0]) if norm else None
+        existing = resolve_tracked_company(store, code)
         if existing is None:
             raise HTTPException(status_code=404, detail=f"未找到跟踪标的：{code}")
         item = store.upsert_tracked_company(
@@ -1192,6 +1274,7 @@ def create_app(
             symbol=existing["symbol"],
             name=req.name if req.name is not None else existing["name"],
             market=existing["market"],
+            currency=req.currency,
             tier=req.tier,
             tracking_enabled=req.tracking_enabled,
             next_report_date=req.next_report_date,
@@ -1211,6 +1294,181 @@ def create_app(
         if not ok:
             raise HTTPException(status_code=404, detail=f"未找到跟踪标的：{code}")
         return {"ok": True, "deleted": code}
+
+    @app.get("/api/desk/tracking/summary")
+    async def get_tracking_summary() -> dict[str, Any]:
+        return build_tracking_radar_summary(store)
+
+    @app.get("/api/desk/tracking/items")
+    async def api_list_tracking_items(
+        company: str = "",
+        status: str = "open",
+        due_within: str = "",
+        include_frozen: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            items = list_tracking_items(
+                store,
+                company=company or None,
+                status=status or "open",
+                due_within=due_within or None,
+                include_frozen=include_frozen,
+            )
+            return {"items": items}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/desk/tracking/items")
+    async def api_create_tracking_item(req: CreateTrackingItemRequest) -> dict[str, Any]:
+        try:
+            item = add_tracking_item(
+                store,
+                company=req.company,
+                content=req.content,
+                trigger_type=req.trigger_type,
+                source=req.source,
+                due=req.due,
+                falsifier=req.falsifier,
+                item_id=req.id,
+            )
+            return {"item": item}
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/desk/tracking/items/{item_id}/resolve")
+    async def api_resolve_tracking_item(item_id: str, req: ResolveTrackingItemRequest) -> dict[str, Any]:
+        try:
+            item = resolve_tracking_item(store, item_id, status=req.status, note=req.note)
+            return {"item": item}
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/desk/tracking/assumptions")
+    async def api_list_assumptions(company: str = "", status: str = "all") -> dict[str, Any]:
+        try:
+            return {"items": list_assumptions(store, company=company or None, status=status or "all")}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/desk/tracking/assumptions")
+    async def api_upsert_assumption(req: UpsertAssumptionRequest) -> dict[str, Any]:
+        try:
+            item = upsert_assumption(
+                store,
+                company=req.company,
+                assumption_id=req.id,
+                hypothesis=req.hypothesis,
+                verify=req.verify,
+                falsifier=req.falsifier,
+                assumption_type=req.type,
+                status=req.status,
+                next_check=req.next_check,
+                note=req.note,
+            )
+            return {"item": item}
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/desk/tracking/assumptions/{assumption_id}")
+    async def api_patch_assumption(assumption_id: str, req: PatchAssumptionRequest) -> dict[str, Any]:
+        try:
+            item = patch_assumption(
+                store,
+                assumption_id,
+                hypothesis=req.hypothesis,
+                verify=req.verify,
+                falsifier=req.falsifier,
+                assumption_type=req.type,
+                status=req.status,
+                next_check=req.next_check,
+                note=req.note,
+            )
+            return {"item": item}
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/desk/tracking/assumptions/{assumption_id}")
+    async def api_delete_assumption(assumption_id: str) -> dict[str, Any]:
+        if not delete_assumption(store, assumption_id):
+            raise HTTPException(status_code=404, detail=f"未找到投资假设：{assumption_id}")
+        return {"ok": True, "deleted": assumption_id}
+
+    @app.get("/api/desk/tracking/price-lines")
+    async def api_list_price_lines(company: str = "", enabled_only: bool = False) -> dict[str, Any]:
+        return {"items": list_price_lines(store, company=company or None, enabled_only=enabled_only)}
+
+    @app.post("/api/desk/tracking/price-lines")
+    async def api_upsert_price_lines(req: UpsertPriceLinesRequest) -> dict[str, Any]:
+        try:
+            item = upsert_price_lines(
+                store,
+                company=req.company,
+                source_report=req.source_report,
+                enabled=req.enabled,
+                ticker=req.ticker,
+                lines=req.lines,
+                preserve_existing_status=req.preserve_existing_status,
+            )
+            return {"item": item}
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/desk/tracking/price-lines/{code}")
+    async def api_delete_price_lines(code: str) -> dict[str, Any]:
+        if not delete_price_lines(store, code):
+            raise HTTPException(status_code=404, detail=f"未找到价格线配置：{code}")
+        return {"ok": True, "deleted": code}
+
+    @app.post("/api/desk/tracking/price-watch")
+    async def api_run_price_watch(req: RunPriceWatchRequest) -> dict[str, Any]:
+        try:
+            fetcher = (lambda t: req.price_map.get(t)) if req.price_map is not None else None
+            return run_price_watch(
+                cfg,
+                store,
+                company=req.company,
+                dry_run=req.dry_run,
+                today=req.today,
+                price_fetcher=fetcher,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/desk/tracking/earnings-sentinel")
+    async def api_run_earnings_sentinel(req: EarningsSentinelRequest) -> dict[str, Any]:
+        return {"hits": run_earnings_sentinel(cfg, store, company=req.company)}
+
+    @app.post("/api/desk/tracking/import")
+    async def api_import_tracking(req: TrackingImportRequest) -> dict[str, Any]:
+        try:
+            source: dict[str, Any] | str
+            if req.payload is not None:
+                source = req.payload
+            elif req.path.strip():
+                source = req.path.strip()
+            else:
+                source = str(cfg.portfolio_tracking_path)
+            return import_tracking_json(store, source, overwrite=req.overwrite)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/desk/tracking/export")
+    async def api_export_tracking() -> dict[str, Any]:
+        return export_tracking_json(store)
 
     @app.get("/api/config")
     @app.get("/api/settings")
@@ -3750,7 +4008,7 @@ def main() -> None:
     if len(_sys.argv) >= 2 and _sys.argv[1] == "wiki":
         raise SystemExit(run_wiki_cli(_sys.argv[2:]))
 
-    if len(_sys.argv) >= 2 and _sys.argv[1] in ("research", "inbox", "data"):
+    if len(_sys.argv) >= 2 and _sys.argv[1] in ("research", "inbox", "data", "track"):
         from .cli_client import run_service_cli
 
         raise SystemExit(run_service_cli(_sys.argv[1:]))

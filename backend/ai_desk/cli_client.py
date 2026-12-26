@@ -344,15 +344,20 @@ def _handle_data(args: argparse.Namespace, extra: list[str]) -> int:
 
 
 def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
-    """Entry point for `ai-desk {research,inbox,data} ...`."""
+    """Entry point for `ai-desk {research,inbox,data,track} ...`."""
     if not argv:
-        print("Usage: ai-desk {research|inbox|data|wiki|curate-sessions} ...", file=sys.stderr)
+        print("Usage: ai-desk {research|inbox|data|track|wiki|curate-sessions} ...", file=sys.stderr)
         return 2
 
     domain = argv[0]
     rest = argv[1:]
 
     try:
+        if domain == "track":
+            from .portfolio_tracker import run_track_cli
+
+            return run_track_cli(rest, http_client=http_client)
+
         if domain == "research":
             p = argparse.ArgumentParser(prog="ai-desk research", description="AI Desk unified research service CLI")
             sub = p.add_subparsers(dest="subcmd", required=True)

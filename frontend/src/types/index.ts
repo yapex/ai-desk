@@ -160,8 +160,11 @@ export interface TrackedCompany {
   symbol: string
   name: string
   market: string
+  currency?: string
   tier: string
   tracking_enabled: boolean
+  added_at?: string
+  frozen_since?: string
   next_report_date: string
   next_period: string
   last_analyzed_period: string
@@ -170,6 +173,97 @@ export interface TrackedCompany {
   notes: string
   created_at: string
   updated_at: string
+}
+
+export interface TrackingItem {
+  id: string
+  canonical_code: string
+  company: string
+  source: string
+  content: string
+  trigger_type: '到期' | '条件' | '事件' | string
+  due: string | null
+  falsifier: string | null
+  status: 'open' | 'done' | 'expired' | 'escalated' | string
+  resolved_note: string | null
+  resolved_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface TrackingAssumption {
+  id: string
+  canonical_code: string
+  company: string
+  hypothesis: string
+  verify: string
+  falsifier: string
+  type: string
+  status: 'healthy' | 'leading' | 'triggered' | 'invalid' | 'confirmed' | string
+  next_check: string
+  note: string
+  updated_at: string
+}
+
+export interface PriceLineRule {
+  action: string
+  threshold: number
+  status: 'healthy' | 'leading' | 'triggered' | string
+  triggered_at: string | null
+  note: string
+}
+
+export interface PriceLineEntry {
+  canonical_code: string
+  company: string
+  ticker: string
+  source_report: string
+  enabled: boolean
+  lines: PriceLineRule[]
+  last_checked: string
+  last_price: number | null
+  updated_at: string
+}
+
+export interface TrackingSummary {
+  companies_count: number
+  open_items_count: number
+  overdue_items_count: number
+  due_within_14d_count: number
+  assumptions_count: number
+  triggered_assumptions: TrackingAssumption[]
+  leading_assumptions: TrackingAssumption[]
+  price_lines_count: number
+  triggered_price_lines: Array<{
+    canonical_code: string
+    company: string
+    ticker: string
+    action: string
+    threshold: number
+    status: string
+    triggered_at: string | null
+    last_price: number | null
+  }>
+  leading_price_lines: Array<{
+    canonical_code: string
+    company: string
+    ticker: string
+    action: string
+    threshold: number
+    status: string
+    triggered_at: string | null
+    last_price: number | null
+  }>
+}
+
+export interface PriceWatchResult {
+  today: string
+  dry_run: boolean
+  checked_count: number
+  failed: Array<{ canonical_code: string; company: string; ticker: string }>
+  all_failed: boolean
+  alert_count: number
+  alert_text: string
 }
 
 export interface PiSkillOption {

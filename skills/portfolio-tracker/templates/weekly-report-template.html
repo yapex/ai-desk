@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>持仓每周跟踪 · {{YYYY-Wxx}}（{{START}} ~ {{END}}）</title>
+<style>
+  /* 持仓每周跟踪 v1.0.0 周报模板 —— 替换 {{占位符}} 后交付；CSS/布局保持不变
+     配色默认 A 股惯例（涨=红 --up，跌=绿 --down）；config.json 设 color_convention:intl 时对调 */
+  :root{
+    --bg:#fffaf3; --card:#ffffff; --ink:#2b2620; --muted:#7a7066;
+    --line:#ece3d6; --accent:#e0731f;
+    --up:#c0392b; --down:#1e8449; --warn:#b8860b; --trig:#c0392b; --ok:#1e8449;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,"PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,sans-serif;line-height:1.75;font-size:17px}
+  .wrap{max-width:1100px;margin:0 auto;padding:18px 14px 50px}
+  header{border-bottom:3px solid var(--accent);padding-bottom:14px;margin-bottom:8px}
+  h1{font-size:25px;margin:0 0 4px;color:var(--accent)}
+  h2{font-size:20px;margin:28px 0 10px;padding-left:10px;border-left:5px solid var(--accent)}
+  h3{font-size:17px;margin:16px 0 6px;color:#5a4f44}
+  .sub{color:var(--muted);font-size:13.5px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 15px;margin:12px 0;box-shadow:0 1px 3px rgba(180,140,90,.06)}
+  .topbox{background:linear-gradient(135deg,#fff3e6,#ffeede);border:1px solid #f3d4ad}
+  .trig{background:#fdecea;border:1px solid #f1b0a6;color:var(--trig);font-weight:700;border-radius:8px;padding:11px 13px;margin:8px 0}
+  .lead{background:#fff7e8;border:1px solid #f0d9a8;border-left:5px solid var(--warn);border-radius:8px;padding:11px 13px;margin:8px 0}
+  .ok{color:var(--ok);font-weight:600}
+  .warn{color:var(--warn);font-weight:600}
+  .trigc{color:var(--trig);font-weight:700}
+  .twrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  table{width:100%;border-collapse:collapse;margin:10px 0;font-size:15.5px}
+  th,td{border:1px solid var(--line);padding:9px 11px;text-align:center}
+  th{background:#fbeedd;color:#6b5a47;font-weight:600;white-space:nowrap}
+  td.l,th.l{text-align:left}
+  .up{color:var(--up);font-weight:600}
+  .down{color:var(--down);font-weight:600}
+  .muted{color:var(--muted)}
+  .b{font-weight:700}
+  .tag{display:inline-block;background:#f0a04b;color:#fff;border-radius:4px;padding:2px 8px;font-size:12.5px;margin-right:4px}
+  .tagw{background:#b8860b}.tagt{background:#c0392b}.tago{background:#1e8449}
+  .co{margin:14px 0;padding:14px 15px;border:1px solid var(--line);border-radius:9px;background:#fff}
+  .co h3{margin-top:0}
+  .pos{color:var(--up)}.neg{color:var(--down)}
+  .legend{font-size:13px;color:var(--muted);margin:4px 0 0}
+  footer{margin-top:36px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;text-align:center}
+  @media (min-width:760px){
+    body{font-size:15px}
+    .wrap{padding:28px 22px 60px}
+    h1{font-size:25px}
+    h2{font-size:19px}
+    table{font-size:13.5px}
+    th,td{padding:7px 9px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>持仓每周跟踪周报 · {{YYYY-Wxx}}</h1>
+  <div class="sub">覆盖区间：{{START}} ~ {{END}}（{{GENERATED_AT}} 生成）｜持仓口径：{{PORTFOLIO_DESC}}（{{HOLDINGS_COUNT}} 只，见 AI Desk 跟踪台账（ai_desk.sqlite））｜假设账本 {{ASSUMPTIONS_COUNT}} 条</div>
+  <div class="sub">数据源：{{DATA_SOURCE_DESC}}。严禁社交媒体/论坛 UGC 作数据源。</div>
+  <div class="legend">配色说明（A股惯例）：<span class="up">红＝涨</span>　<span class="down">绿＝跌</span></div>
+</header>
+
+<!-- 一、核心结论（结论先行，4-6 条） -->
+<h2>一、核心结论（结论先行）</h2>
+<div class="card topbox">
+  <p><b>1. {{CONCLUSION_1}}</b>{{DETAIL_1}}</p>
+  <p><b>2. {{CONCLUSION_2}}</b>{{DETAIL_2}}</p>
+  <p><b>3. {{CONCLUSION_3}}</b>{{DETAIL_3}}</p>
+  <p><b>4. 行情：{{MARKET_SUMMARY}}</b>{{MARKET_DETAIL}}</p>
+</div>
+
+<!-- 二、跟踪项核销台账 -->
+<h2>二、跟踪项核销台账（open {{OPEN_ITEMS_COUNT}} 条 / 本周核销 {{RESOLVED_THIS_WEEK}} 条）</h2>
+<div class="trig">⏰ 到期未核销（{{OVERDUE_COUNT}} 条，置顶督办）：{{OVERDUE_LIST}}</div>
+<div class="card">
+  <h3>本周核销 / 召唤</h3>
+  <table>
+    <tr><th class="l">ID</th><th>公司</th><th class="l">跟踪项</th><th>结果</th><th class="l">证据（观测值+来源）</th></tr>
+    {{TRACKING_LEDGER}}
+  </table>
+</div>
+<div class="card">
+  <h3>条件项本周观测（未击穿则保持 open）</h3>
+  <table>
+    <tr><th class="l">ID</th><th>公司</th><th class="l">阈值</th><th class="l">本周观测值</th><th>判定</th></tr>
+    {{CONDITION_OBSERVATIONS}}
+  </table>
+  <p class="legend">未来 2-4 周到期：{{UPCOMING_DUE_LIST}}</p>
+</div>
+
+<!-- 三、假设扫描总览 -->
+<h2>三、假设扫描总览（{{ASSUMPTIONS_COUNT}} 条，仅持仓）</h2>
+<div class="trig">⚠️ 触发（{{TRIGGERED_COUNT}} 条）：{{TRIGGERED_LIST}}</div>
+<div class="lead">🔍 领先预警（{{LEADING_COUNT}} 条，未达反证阈值）：{{LEADING_LIST}}</div>
+<div class="card">
+  <h3>阈值体检（本周）</h3>
+  <p>{{THRESHOLD_HEALTH_DESC}}</p>
+</div>
+
+<!-- 三、行情快照 -->
+<h2>三、行情快照（{{QUOTE_DATE}} 收盘）</h2>
+<div class="card">
+  <h3>{{MARKET_GROUP_NAME}}</h3>
+  <table>
+    <tr><th class="l">标的</th><th>代码</th><th>现价</th><th>当日%</th><th>PE(TTM)</th><th>股息率%</th><th>YTD%</th><th>近5日%</th></tr>
+    {{QUOTE_ROWS}}
+  </table>
+  <p class="legend">{{FX_NOTE}}</p>
+</div>
+
+<!-- 四、逐家经营动态 -->
+<h2>四、逐家经营动态（结论先行 + 多空 + 数据来源）</h2>
+{{COMPANY_CARDS}}
+<!-- 卡片模板（每家一张）：
+<div class="co">
+  <h3><span class="tag">中性</span>{{公司名}}（{{代码}}）· {{假设状态摘要}}</h3>
+  <p><b>本周核心：</b>{{3-5句，关键数字加粗}}</p>
+  <p><b>假设状态：</b>{{逐条 🟢/⚠️/✅}}</p>
+  <p><span class="pos">多：</span>{{2-4点}}<span class="neg">空：</span>{{2-4点}}</p>
+  <p class="muted">来源：{{公告/媒体/数据源，标注双源核验情况}}</p>
+</div>
+-->
+
+<!-- 五、行业层扫描（有行业级事件时） -->
+<h2>五、行业层扫描（近7天）</h2>
+<div class="card">
+  <p>{{INDUSTRY_EVENTS}}</p>
+</div>
+
+<!-- 六、多空排序（单表总览） -->
+<h2>六、多空排序（{{HOLDINGS_COUNT}} 只）</h2>
+<div class="card">
+  <table>
+    <tr><th class="l">梯队</th><th class="l">标的</th><th class="l">判定</th></tr>
+    {{RANKING_ROWS}}
+    <!-- 行模板：
+    <tr><td class="l"><span class="tag tago">强确认</span></td><td class="l">{{标的}}</td><td class="l">{{一句话判定}}</td></tr>
+    <tr><td class="l"><span class="tag">稳健🟢</span></td><td class="l">…</td><td class="l">…</td></tr>
+    <tr><td class="l"><span class="tag tagw">领先预警</span></td><td class="l">…</td><td class="l">…</td></tr>
+    <tr><td class="l"><span class="tag tagt">⚠触发</span></td><td class="l">…</td><td class="l">…</td></tr>
+    -->
+  </table>
+</div>
+
+<!-- 七、观察公司精简行（tier=观察，enabled） -->
+<h2>七、观察清单（精简行：跟踪项状态 + 重大异动）</h2>
+<div class="card">
+  <table>
+    <tr><th class="l">公司</th><th class="l">跟踪项状态</th><th class="l">本周重大异动</th><th>下次财报</th></tr>
+    {{WATCHLIST_ROWS}}
+  </table>
+</div>
+
+<!-- 八、经营判断校准账（可选） -->
+<h2>八、经营判断校准账（本周新增 + 待校准总览）</h2>
+<div class="card">
+  <h3>本周新增预登记（{{NEW_CALIBRATIONS_COUNT}} 条）</h3>
+  <table>
+    <tr><th class="l">ID</th><th class="l">判断陈述（冻结证据）</th><th class="l">校准判定规则</th><th class="l">预计校准时点</th></tr>
+    {{CALIBRATION_ROWS}}
+  </table>
+  <p class="muted">待校准累计 {{TOTAL_CALIBRATIONS_COUNT}} 条（本周新增判断见周报第八节，跨周校准以历史周报为准）。</p>
+</div>
+
+<!-- 九、关键节点日历 -->
+<h2>九、未来关键节点（待跟踪）</h2>
+<div class="card">
+  <table>
+    <tr><th class="l">日期</th><th class="l">事件</th></tr>
+    {{CALENDAR_ROWS}}
+  </table>
+</div>
+
+<!-- 十、时点完整性声明 -->
+<h2>十、时点完整性声明（已知缺口，不掩盖）</h2>
+<div class="card">
+  <ul>
+    {{INTEGRITY_GAPS}}
+    <!-- 条目模板：
+    <li><b>{{缺口名称}}：</b>{{缺口描述}}。处置：{{降级路径/待补查/结构性盲区提示}}。</li>
+    -->
+  </ul>
+</div>
+
+<footer>
+  免责声明：本周报仅为持仓信息跟踪与假设体检，不构成任何投资建议；假设触发不等于处置指令，决策权在用户。<br>
+  数据标注：关键数字已双源核验（无第二源的已标注「单源」）；「待补查」= 本周数据源未覆盖，不作自填。｜生成时间：{{TIMESTAMP}}
+</footer>
+
+</div>
+</body>
+</html>

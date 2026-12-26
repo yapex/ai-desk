@@ -275,8 +275,11 @@ CREATE TABLE IF NOT EXISTS tracked_companies (
     symbol TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
     market TEXT NOT NULL DEFAULT '',
+    currency TEXT NOT NULL DEFAULT '',
     tier TEXT NOT NULL DEFAULT '观察',
     tracking_enabled INTEGER NOT NULL DEFAULT 1,
+    added_at TEXT NOT NULL DEFAULT '',
+    frozen_since TEXT NOT NULL DEFAULT '',
     next_report_date TEXT NOT NULL DEFAULT '',
     next_period TEXT NOT NULL DEFAULT '',
     last_analyzed_period TEXT NOT NULL DEFAULT '',
@@ -289,6 +292,54 @@ CREATE TABLE IF NOT EXISTS tracked_companies (
 
 CREATE INDEX IF NOT EXISTS idx_tracked_companies_tier
 ON tracked_companies(tracking_enabled, tier, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS tracking_items (
+    id TEXT PRIMARY KEY,
+    canonical_code TEXT NOT NULL,
+    company TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    due TEXT,
+    falsifier TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    resolved_note TEXT,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracking_items_status_code
+ON tracking_items(status, canonical_code, due);
+
+CREATE TABLE IF NOT EXISTS tracking_assumptions (
+    id TEXT PRIMARY KEY,
+    canonical_code TEXT NOT NULL,
+    company TEXT NOT NULL,
+    hypothesis TEXT NOT NULL,
+    verify TEXT NOT NULL DEFAULT '',
+    falsifier TEXT NOT NULL DEFAULT '',
+    type TEXT NOT NULL DEFAULT '事件型',
+    status TEXT NOT NULL DEFAULT 'healthy',
+    next_check TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracking_assumptions_code
+ON tracking_assumptions(canonical_code, status);
+
+CREATE TABLE IF NOT EXISTS tracking_price_lines (
+    canonical_code TEXT PRIMARY KEY,
+    company TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    source_report TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    lines_json TEXT NOT NULL DEFAULT '[]',
+    last_checked TEXT NOT NULL DEFAULT '',
+    last_price REAL,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS vic_item_states (
     idea_id TEXT PRIMARY KEY,
@@ -2670,8 +2721,11 @@ class DeskStore:
             "symbol": str(r.get("symbol") or ""),
             "name": str(r.get("name") or ""),
             "market": str(r.get("market") or ""),
+            "currency": str(r.get("currency") or ""),
             "tier": str(r.get("tier") or "观察"),
             "tracking_enabled": bool(r.get("tracking_enabled", 1)),
+            "added_at": str(r.get("added_at") or ""),
+            "frozen_since": str(r.get("frozen_since") or ""),
             "next_report_date": str(r.get("next_report_date") or ""),
             "next_period": str(r.get("next_period") or ""),
             "last_analyzed_period": str(r.get("last_analyzed_period") or ""),
@@ -2712,8 +2766,11 @@ class DeskStore:
         symbol: str,
         name: str = "",
         market: str = "",
+        currency: str | None = None,
         tier: str | None = None,
         tracking_enabled: bool | None = None,
+        added_at: str | None = None,
+        frozen_since: str | None = None,
         next_report_date: str | None = None,
         next_period: str | None = None,
         last_analyzed_period: str | None = None,
@@ -2725,6 +2782,7 @@ class DeskStore:
         if not code:
             raise ValueError("canonical_code 不能为空")
         now = utc_now_iso()
+        today_str = now[:10]
         is_auto = source == "auto_research"
         with self._lock, self._conn() as conn:
             existing = conn.execute(
@@ -2736,8 +2794,24 @@ class DeskStore:
                 eff_symbol = (symbol or ex.get("symbol") or code).strip()
                 eff_name = (name or ex.get("name") or eff_symbol).strip()
                 eff_market = (market or ex.get("market") or "").strip().upper()
+                eff_currency = (
+                    str(ex.get("currency") or "")
+                    if (is_auto or currency is None)
+                    else currency.strip().upper()
+                )
                 eff_tier = ex.get("tier") if (is_auto or tier is None) else (tier.strip() or "观察")
                 eff_enabled = int(ex.get("tracking_enabled", 1)) if (is_auto or tracking_enabled is None) else int(bool(tracking_enabled))
+                eff_added_at = (
+                    added_at.strip()[:10]
+                    if (added_at is not None and added_at.strip())
+                    else (str(ex.get("added_at") or "") or str(ex.get("created_at") or today_str)[:10])
+                )
+                if frozen_since is not None and not is_auto:
+                    eff_frozen_since = frozen_since.strip()[:10]
+                elif eff_enabled == 0:
+                    eff_frozen_since = str(ex.get("frozen_since") or "") or today_str
+                else:
+                    eff_frozen_since = ""
                 eff_next_date = ex.get("next_report_date") if (is_auto or next_report_date is None) else next_report_date.strip()[:10]
                 eff_next_period = ex.get("next_period") if (is_auto or next_period is None) else next_period.strip()
                 eff_last_period = (
@@ -2755,7 +2829,8 @@ class DeskStore:
                 conn.execute(
                     """
                     UPDATE tracked_companies
-                    SET symbol = ?, name = ?, market = ?, tier = ?, tracking_enabled = ?,
+                    SET symbol = ?, name = ?, market = ?, currency = ?, tier = ?, tracking_enabled = ?,
+                        added_at = ?, frozen_since = ?,
                         next_report_date = ?, next_period = ?, last_analyzed_period = ?,
                         last_analyzed_at = ?, source = ?, notes = ?, updated_at = ?
                     WHERE canonical_code = ?
@@ -2764,8 +2839,11 @@ class DeskStore:
                         eff_symbol,
                         eff_name,
                         eff_market,
+                        eff_currency,
                         eff_tier,
                         eff_enabled,
+                        eff_added_at,
+                        eff_frozen_since,
                         eff_next_date,
                         eff_next_period,
                         eff_last_period,
@@ -2780,23 +2858,34 @@ class DeskStore:
                 eff_symbol = (symbol or code).strip()
                 eff_name = (name or eff_symbol).strip()
                 eff_market = (market or "").strip().upper()
+                eff_currency = (currency or "").strip().upper()
                 eff_tier = (tier or "观察").strip() or "观察"
                 eff_enabled = 1 if tracking_enabled is None else int(bool(tracking_enabled))
+                eff_added_at = (added_at or "").strip()[:10] or today_str
+                eff_frozen_since = (
+                    (frozen_since or "").strip()[:10]
+                    if frozen_since is not None
+                    else (today_str if eff_enabled == 0 else "")
+                )
                 conn.execute(
                     """
                     INSERT INTO tracked_companies (
-                        canonical_code, symbol, name, market, tier, tracking_enabled,
+                        canonical_code, symbol, name, market, currency, tier, tracking_enabled,
+                        added_at, frozen_since,
                         next_report_date, next_period, last_analyzed_period, last_analyzed_at,
                         source, notes, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         code,
                         eff_symbol,
                         eff_name,
                         eff_market,
+                        eff_currency,
                         eff_tier,
                         eff_enabled,
+                        eff_added_at,
+                        eff_frozen_since,
                         (next_report_date or "").strip()[:10],
                         (next_period or "").strip(),
                         (last_analyzed_period or "").strip(),
@@ -2820,6 +2909,331 @@ class DeskStore:
         with self._lock, self._conn() as conn:
             cur = conn.execute(
                 "DELETE FROM tracked_companies WHERE canonical_code = ?",
+                (code,),
+            )
+            return cur.rowcount > 0
+
+    # ---------- Internalized Portfolio-Tracker Ledger (Items / Assumptions / Price Lines) ----------
+
+    @staticmethod
+    def _serialize_tracking_item(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        return {
+            "id": str(r.get("id") or ""),
+            "canonical_code": str(r.get("canonical_code") or ""),
+            "company": str(r.get("company") or ""),
+            "source": str(r.get("source") or ""),
+            "content": str(r.get("content") or ""),
+            "trigger_type": str(r.get("trigger_type") or "事件"),
+            "due": r.get("due") if r.get("due") else None,
+            "falsifier": r.get("falsifier") if r.get("falsifier") else None,
+            "status": str(r.get("status") or "open"),
+            "resolved_note": r.get("resolved_note") if r.get("resolved_note") is not None else None,
+            "resolved_at": r.get("resolved_at") if r.get("resolved_at") else None,
+            "created_at": str(r.get("created_at") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+
+    def list_tracking_items(
+        self,
+        *,
+        canonical_code: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if canonical_code:
+            clauses.append("canonical_code = ?")
+            params.append(canonical_code.strip())
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM tracking_items {where} ORDER BY created_at DESC, id ASC"
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._serialize_tracking_item(r) for r in rows]
+
+    def get_tracking_item(self, item_id: str) -> dict[str, Any] | None:
+        key = (item_id or "").strip()
+        if not key:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM tracking_items WHERE id = ?", (key,)).fetchone()
+        return self._serialize_tracking_item(row) if row is not None else None
+
+    def upsert_tracking_item(
+        self,
+        *,
+        item_id: str,
+        canonical_code: str,
+        company: str,
+        source: str,
+        content: str,
+        trigger_type: str,
+        due: str | None = None,
+        falsifier: str | None = None,
+        status: str = "open",
+        resolved_note: str | None = None,
+        resolved_at: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        eff_created = (created_at or "").strip()[:10] or now[:10]
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO tracking_items (
+                    id, canonical_code, company, source, content, trigger_type,
+                    due, falsifier, status, resolved_note, resolved_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    canonical_code = excluded.canonical_code,
+                    company = excluded.company,
+                    source = excluded.source,
+                    content = excluded.content,
+                    trigger_type = excluded.trigger_type,
+                    due = excluded.due,
+                    falsifier = excluded.falsifier,
+                    status = excluded.status,
+                    resolved_note = excluded.resolved_note,
+                    resolved_at = excluded.resolved_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    item_id.strip(),
+                    canonical_code.strip(),
+                    company.strip(),
+                    source.strip(),
+                    content.strip(),
+                    trigger_type.strip(),
+                    due.strip() if isinstance(due, str) and due.strip() else None,
+                    falsifier.strip() if isinstance(falsifier, str) and falsifier.strip() else None,
+                    status.strip(),
+                    resolved_note,
+                    resolved_at.strip()[:10] if isinstance(resolved_at, str) and resolved_at.strip() else None,
+                    eff_created,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tracking_items WHERE id = ?", (item_id.strip(),)).fetchone()
+        return self._serialize_tracking_item(row)
+
+    @staticmethod
+    def _serialize_tracking_assumption(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        return {
+            "id": str(r.get("id") or ""),
+            "canonical_code": str(r.get("canonical_code") or ""),
+            "company": str(r.get("company") or ""),
+            "hypothesis": str(r.get("hypothesis") or ""),
+            "verify": str(r.get("verify") or ""),
+            "falsifier": str(r.get("falsifier") or ""),
+            "type": str(r.get("type") or "事件型"),
+            "status": str(r.get("status") or "healthy"),
+            "next_check": str(r.get("next_check") or ""),
+            "note": str(r.get("note") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+
+    def list_tracking_assumptions(
+        self,
+        *,
+        canonical_code: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if canonical_code:
+            clauses.append("canonical_code = ?")
+            params.append(canonical_code.strip())
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM tracking_assumptions {where} ORDER BY canonical_code ASC, id ASC"
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._serialize_tracking_assumption(r) for r in rows]
+
+    def get_tracking_assumption(self, assumption_id: str) -> dict[str, Any] | None:
+        key = (assumption_id or "").strip()
+        if not key:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM tracking_assumptions WHERE id = ?", (key,)).fetchone()
+        return self._serialize_tracking_assumption(row) if row is not None else None
+
+    def upsert_tracking_assumption(
+        self,
+        *,
+        assumption_id: str,
+        canonical_code: str,
+        company: str,
+        hypothesis: str,
+        verify: str = "",
+        falsifier: str = "",
+        assumption_type: str = "事件型",
+        status: str = "healthy",
+        next_check: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO tracking_assumptions (
+                    id, canonical_code, company, hypothesis, verify, falsifier,
+                    type, status, next_check, note, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    canonical_code = excluded.canonical_code,
+                    company = excluded.company,
+                    hypothesis = excluded.hypothesis,
+                    verify = excluded.verify,
+                    falsifier = excluded.falsifier,
+                    type = excluded.type,
+                    status = excluded.status,
+                    next_check = excluded.next_check,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    assumption_id.strip(),
+                    canonical_code.strip(),
+                    company.strip(),
+                    hypothesis.strip(),
+                    verify.strip(),
+                    falsifier.strip(),
+                    assumption_type.strip(),
+                    status.strip(),
+                    next_check.strip(),
+                    note.strip(),
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM tracking_assumptions WHERE id = ?",
+                (assumption_id.strip(),),
+            ).fetchone()
+        return self._serialize_tracking_assumption(row)
+
+    def delete_tracking_assumption(self, assumption_id: str) -> bool:
+        key = (assumption_id or "").strip()
+        if not key:
+            return False
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("DELETE FROM tracking_assumptions WHERE id = ?", (key,))
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _serialize_tracking_price_line(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        try:
+            lines = json.loads(str(r.get("lines_json") or "[]"))
+            if not isinstance(lines, list):
+                lines = []
+        except json.JSONDecodeError:
+            lines = []
+        last_price_raw = r.get("last_price")
+        return {
+            "canonical_code": str(r.get("canonical_code") or ""),
+            "company": str(r.get("company") or ""),
+            "ticker": str(r.get("ticker") or ""),
+            "source_report": str(r.get("source_report") or ""),
+            "enabled": bool(r.get("enabled", 1)),
+            "lines": lines,
+            "last_checked": str(r.get("last_checked") or ""),
+            "last_price": float(last_price_raw) if isinstance(last_price_raw, (int, float)) else None,
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+
+    def list_tracking_price_lines(
+        self,
+        *,
+        canonical_code: str | None = None,
+        enabled_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if canonical_code:
+            clauses.append("canonical_code = ?")
+            params.append(canonical_code.strip())
+        if enabled_only:
+            clauses.append("enabled = 1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM tracking_price_lines {where} ORDER BY canonical_code ASC"
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._serialize_tracking_price_line(r) for r in rows]
+
+    def get_tracking_price_line(self, canonical_code: str) -> dict[str, Any] | None:
+        code = (canonical_code or "").strip()
+        if not code:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM tracking_price_lines WHERE canonical_code = ?",
+                (code,),
+            ).fetchone()
+        return self._serialize_tracking_price_line(row) if row is not None else None
+
+    def upsert_tracking_price_line(
+        self,
+        *,
+        canonical_code: str,
+        company: str,
+        ticker: str,
+        source_report: str = "",
+        enabled: bool = True,
+        lines: list[dict[str, Any]] | None = None,
+        last_checked: str = "",
+        last_price: float | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        lines_json = json.dumps(lines if isinstance(lines, list) else [], ensure_ascii=False)
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO tracking_price_lines (
+                    canonical_code, company, ticker, source_report, enabled,
+                    lines_json, last_checked, last_price, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(canonical_code) DO UPDATE SET
+                    company = excluded.company,
+                    ticker = excluded.ticker,
+                    source_report = excluded.source_report,
+                    enabled = excluded.enabled,
+                    lines_json = excluded.lines_json,
+                    last_checked = excluded.last_checked,
+                    last_price = excluded.last_price,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    canonical_code.strip(),
+                    company.strip(),
+                    ticker.strip(),
+                    source_report.strip(),
+                    int(bool(enabled)),
+                    lines_json,
+                    last_checked.strip()[:10],
+                    float(last_price) if last_price is not None else None,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM tracking_price_lines WHERE canonical_code = ?",
+                (canonical_code.strip(),),
+            ).fetchone()
+        return self._serialize_tracking_price_line(row)
+
+    def delete_tracking_price_line(self, canonical_code: str) -> bool:
+        code = (canonical_code or "").strip()
+        if not code:
+            return False
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM tracking_price_lines WHERE canonical_code = ?",
                 (code,),
             )
             return cur.rowcount > 0

@@ -40,7 +40,13 @@ import type {
   QAThread,
   ReaderPrefs,
   ResearchRunRecord,
+  PriceLineEntry,
+  PriceLineRule,
+  PriceWatchResult,
   TrackedCompany,
+  TrackingAssumption,
+  TrackingItem,
+  TrackingSummary,
   VicCatalogCounts,
   VicCatalogItem,
   VicCatalogResponse,
@@ -909,5 +915,130 @@ export const api = {
   deleteTrackedCompany: (code: string) =>
     reqJson<{ ok: boolean; deleted: string }>(`/api/desk/tracked/${encodeURIComponent(code)}`, {
       method: 'DELETE',
+    }),
+
+  getTrackingSummary: () =>
+    reqJson<TrackingSummary>('/api/desk/tracking/summary'),
+
+  listTrackingItems: (params?: {
+    company?: string
+    status?: string
+    due_within?: string
+    include_frozen?: boolean
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.company) q.set('company', params.company)
+    q.set('status', params?.status || 'open')
+    if (params?.due_within) q.set('due_within', params.due_within)
+    if (params?.include_frozen) q.set('include_frozen', 'true')
+    return reqJson<{ items: TrackingItem[] }>(`/api/desk/tracking/items?${q.toString()}`)
+  },
+
+  createTrackingItem: (payload: {
+    company: string
+    content: string
+    trigger_type: string
+    source?: string
+    due?: string | null
+    falsifier?: string | null
+  }) =>
+    reqJson<{ item: TrackingItem }>('/api/desk/tracking/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  resolveTrackingItem: (id: string, payload: { status: string; note: string }) =>
+    reqJson<{ item: TrackingItem }>(`/api/desk/tracking/items/${encodeURIComponent(id)}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listTrackingAssumptions: (params?: { company?: string; status?: string }) => {
+    const q = new URLSearchParams()
+    if (params?.company) q.set('company', params.company)
+    if (params?.status) q.set('status', params.status)
+    const qs = q.toString()
+    return reqJson<{ items: TrackingAssumption[] }>(
+      `/api/desk/tracking/assumptions${qs ? `?${qs}` : ''}`
+    )
+  },
+
+  upsertTrackingAssumption: (payload: {
+    company: string
+    id?: string
+    hypothesis: string
+    verify?: string
+    falsifier?: string
+    type?: string
+    status?: string
+    next_check?: string
+    note?: string
+  }) =>
+    reqJson<{ item: TrackingAssumption }>('/api/desk/tracking/assumptions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  patchTrackingAssumption: (
+    id: string,
+    payload: Partial<{
+      hypothesis: string
+      verify: string
+      falsifier: string
+      type: string
+      status: string
+      next_check: string
+      note: string
+    }>
+  ) =>
+    reqJson<{ item: TrackingAssumption }>(`/api/desk/tracking/assumptions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTrackingAssumption: (id: string) =>
+    reqJson<{ ok: boolean; deleted: string }>(`/api/desk/tracking/assumptions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  listPriceLines: (company?: string) => {
+    const q = company ? `?company=${encodeURIComponent(company)}` : ''
+    return reqJson<{ items: PriceLineEntry[] }>(`/api/desk/tracking/price-lines${q}`)
+  },
+
+  upsertPriceLines: (payload: {
+    company: string
+    source_report?: string
+    enabled?: boolean
+    lines: PriceLineRule[]
+    preserve_existing_status?: boolean
+  }) =>
+    reqJson<{ item: PriceLineEntry }>('/api/desk/tracking/price-lines', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deletePriceLines: (code: string) =>
+    reqJson<{ ok: boolean; deleted: string }>(`/api/desk/tracking/price-lines/${encodeURIComponent(code)}`, {
+      method: 'DELETE',
+    }),
+
+  runPriceWatch: (payload?: { company?: string; dry_run?: boolean }) =>
+    reqJson<PriceWatchResult>('/api/desk/tracking/price-watch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || { dry_run: true }),
+    }),
+
+  importTrackingJson: (payload?: { path?: string; overwrite?: boolean }) =>
+    reqJson<{ ok: boolean; stats: Record<string, number> }>('/api/desk/tracking/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
     }),
 }

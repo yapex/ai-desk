@@ -162,6 +162,7 @@ _INVEST_SKILL_LABELS: dict[str, str] = {
     "earnings-call-transcript": "财报电话会纪要",
     "retail-store-economics": "零售单店经济模型",
     "drawdown-triage": "历史回撤王子落难筛查",
+    "portfolio-tracker": "长期跟踪清单与假设/价格线台账（portfolio-tracker）",
     "llm-wiki": "原生 LLM Wiki 引擎（llm-wiki）",
 }
 
