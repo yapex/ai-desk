@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any
 
 
+from pit_backtest.errors import HoldoutLockedError
+
+
 def stable_hash(obj: Any) -> str:
     raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
@@ -52,3 +55,38 @@ class TrialLedger:
             for line in self.path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
+
+    def count_holdout_unseals(self, split_name: str, *, exclude_source_sha256: str = "") -> int:
+        """Count distinct candidate SHA-256 versions that already unlocked `split_name`."""
+        seen_keys: set[str] = set()
+        excl = str(exclude_source_sha256 or "").strip()
+        for rec in self.read_all():
+            if not rec.get("unlock_holdout"):
+                continue
+            if split_name not in (rec.get("splits") or ()):
+                continue
+            sha = str(rec.get("source_sha256") or "").strip()
+            if excl and sha == excl:
+                continue
+            key = sha if sha else str(rec.get("params_hash") or rec.get("label") or rec.get("ts") or "")
+            seen_keys.add(key)
+        return len(seen_keys)
+
+    def enforce_holdout_budget(
+        self,
+        split_name: str,
+        *,
+        max_unseals: int = 1,
+        source_sha256: str = "",
+        allow_override: bool = False,
+    ) -> int:
+        """Block repeated holdout unseals by mutated candidates once generation budget is exhausted."""
+        if max_unseals < 0:
+            raise ValueError(f"max_unseals must be >= 0, got {max_unseals}")
+        used = self.count_holdout_unseals(split_name, exclude_source_sha256=source_sha256)
+        if not allow_override and used >= max_unseals:
+            raise HoldoutLockedError(
+                f"Holdout split {split_name!r} unseal budget exhausted ({used}/{max_unseals}); "
+                "ingest a fresh blind generation before testing new candidates."
+            )
+        return used

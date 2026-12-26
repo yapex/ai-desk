@@ -131,3 +131,28 @@ def test_sealed_holdout_is_locked_until_explicit_unlock_and_logged(tmp_path: Pat
     assert lines[0]["unlock_holdout"] is False
     assert lines[1]["unlock_holdout"] is True
     assert lines[1]["label"] == "final_blind"
+
+
+def test_trial_ledger_generation_holdout_budget_ratchet(tmp_path: Path):
+    ledger = TrialLedger(tmp_path / "ledger.jsonl")
+    # Fresh blind_gen_1 allows first candidate SHA_1
+    assert ledger.enforce_holdout_budget("blind_gen_1", max_unseals=1, source_sha256="sha_cand_1") == 0
+    ledger.append(
+        label="gen1_c1",
+        splits=("blind_gen_1",),
+        unlock_holdout=True,
+        params={"k": 1},
+        summary={"score": 1.0},
+        source_sha256="sha_cand_1",
+    )
+    # Re-verifying the exact same SHA_1 is idempotent and allowed
+    assert ledger.enforce_holdout_budget("blind_gen_1", max_unseals=1, source_sha256="sha_cand_1") == 0
+    # Mutated SHA_2 against burned blind_gen_1 MUST fail closed with HoldoutLockedError
+    with pytest.raises(HoldoutLockedError):
+        ledger.enforce_holdout_budget("blind_gen_1", max_unseals=1, source_sha256="sha_cand_2")
+    # Fresh blind_gen_2 has an independent budget and allows SHA_2
+    assert ledger.enforce_holdout_budget("blind_gen_2", max_unseals=1, source_sha256="sha_cand_2") == 0
+    # Explicit override bypasses the ratchet check
+    assert ledger.enforce_holdout_budget(
+        "blind_gen_1", max_unseals=1, source_sha256="sha_cand_2", allow_override=True
+    ) == 1
