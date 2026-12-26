@@ -456,17 +456,38 @@ class InboxStore:
                 shutil.rmtree(self.docs_dir / old_id, ignore_errors=True)
             return self._serialize(row)
 
+    @staticmethod
+    def classify_channel(doc: dict[str, Any]) -> str:
+        meta = doc.get("ingest_meta")
+        if isinstance(meta, dict):
+            ch = str(meta.get("loop_channel") or "").strip().lower()
+            if ch in ("sprout", "mature", "curate", "conflict", "external"):
+                return ch
+        hint = str(doc.get("source_hint") or "").strip()
+        title = str(doc.get("title") or "").strip()
+        if "夜班发芽" in hint or "本地发芽" in hint or title.startswith("[发芽]"):
+            return "sprout"
+        if "聚类催熟" in hint or "概念催熟" in hint or title.startswith("[催熟]"):
+            return "mature"
+        if "夜间自动沉淀" in hint or "对话萃取" in hint or title.startswith("[沉淀]"):
+            return "curate"
+        if "冲突裁决" in hint or "反驳舱" in hint or title.startswith("[冲突") or title.startswith("🔴 [冲突"):
+            return "conflict"
+        return "external"
+
     def list_recent(
         self,
         *,
         limit: int | None = None,
         query: str = "",
         status: str = "all",
+        channel: str = "all",
     ) -> list[dict[str, Any]]:
         eff_limit = self.settings.inbox_history_limit if limit is None else int(limit)
         eff_limit = max(1, min(eff_limit, 200))
         q_norm = (query or "").strip().lower()
         st_clean = (status or "all").strip().lower()
+        ch_clean = (channel or "all").strip().lower()
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -481,7 +502,12 @@ class InboxStore:
             params.extend([like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(eff_limit)
+        sql_limit = (
+            max(eff_limit, self.settings.inbox_retention_limit)
+            if ch_clean in ("sprout", "mature", "curate", "conflict", "external")
+            else eff_limit
+        )
+        params.append(sql_limit)
 
         with self._lock, self._connect() as con:
             rows = con.execute(
@@ -493,7 +519,46 @@ class InboxStore:
                 """,
                 params,
             ).fetchall()
-        return [self._serialize(r) for r in rows]
+        docs = [self._serialize(r) for r in rows]
+        if ch_clean in ("sprout", "mature", "curate", "conflict", "external"):
+            docs = [d for d in docs if self.classify_channel(d) == ch_clean][:eff_limit]
+        return docs
+
+    def count_by_channel(self, *, status: str = "pending") -> dict[str, int]:
+        st_clean = (status or "pending").strip().lower()
+        counts = {"all": 0, "sprout": 0, "mature": 0, "curate": 0, "conflict": 0, "external": 0}
+        with self._lock, self._connect() as con:
+            if st_clean in VALID_REVIEW_STATUSES:
+                rows = con.execute(
+                    "SELECT * FROM inbox_documents WHERE review_status = ?",
+                    (st_clean,),
+                ).fetchall()
+            else:
+                rows = con.execute("SELECT * FROM inbox_documents").fetchall()
+        for r in rows:
+            doc = self._serialize(r)
+            ch = self.classify_channel(doc)
+            counts["all"] += 1
+            counts[ch] = counts.get(ch, 0) + 1
+        return counts
+
+    def update_ingest_meta(self, doc_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        clean_id = validate_doc_id(doc_id)
+        if not isinstance(patch, dict):
+            raise InvalidDocumentError("ingest_meta patch must be a dict")
+        with self._lock, self._connect() as con:
+            row = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise DocumentNotFoundError(f"Document not found: {clean_id}")
+            cur = self._parse_json_dict(row["ingest_meta_json"]) or {}
+            cur.update(patch)
+            con.execute(
+                "UPDATE inbox_documents SET ingest_meta_json = ?, updated_at = ? WHERE doc_id = ?",
+                (json.dumps(cur, ensure_ascii=False), time.time(), clean_id),
+            )
+            con.commit()
+            updated = con.execute("SELECT * FROM inbox_documents WHERE doc_id = ?", (clean_id,)).fetchone()
+        return self._serialize(updated)
 
     def count_by_status(self) -> dict[str, int]:
         counts = {"all": 0, "pending": 0, "ingested": 0, "rejected": 0}

@@ -27,12 +27,16 @@ import {
 import { api } from '../api/client'
 import type {
   InboxBatchAction,
+  InboxChannel,
+  InboxChannelCounts,
   InboxDoc,
   InboxReviewStatus,
   InboxStatusCounts,
   ReaderPrefs,
   WikiProfile,
 } from '../types'
+import { INBOX_CHANNELS } from '../utils/knowledgeLoop'
+import { InboxTriageStrip } from './InboxTriageStrip'
 import {
   formatBatchActionResult,
   invertVisibleSelection,
@@ -57,6 +61,8 @@ import { MarkdownArticle } from './MarkdownArticle'
 interface InboxViewProps {
   docs: InboxDoc[]
   counts: InboxStatusCounts
+  channelCounts?: InboxChannelCounts
+  channelFilter?: 'all' | InboxChannel
   statusFilter: 'all' | InboxReviewStatus
   activeDoc: InboxDoc | null
   activeWikiId: string
@@ -68,7 +74,8 @@ interface InboxViewProps {
   bgTaskStatus?: 'idle' | 'running' | 'done'
   qaThreadCount: number
   onChangeStatusFilter: (status: 'all' | InboxReviewStatus) => void
-  onRefreshList: (q?: string, status?: 'all' | InboxReviewStatus) => Promise<void>
+  onChangeChannelFilter?: (channel: 'all' | InboxChannel) => void
+  onRefreshList: (q?: string, status?: 'all' | InboxReviewStatus, channel?: 'all' | InboxChannel) => Promise<void>
   onSelectDoc: (docId: string) => void
   onActiveDocUpdated?: (doc: InboxDoc) => void
   onCloseDoc: () => void
@@ -114,6 +121,8 @@ const STATUS_BADGES: Record<
 export function InboxView({
   docs,
   counts,
+  channelCounts,
+  channelFilter = 'all',
   statusFilter,
   activeDoc,
   activeWikiId,
@@ -125,6 +134,7 @@ export function InboxView({
   bgTaskStatus = 'idle',
   qaThreadCount,
   onChangeStatusFilter,
+  onChangeChannelFilter,
   onRefreshList,
   onSelectDoc,
   onActiveDocUpdated,
@@ -225,10 +235,10 @@ export function InboxView({
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void onRefreshList(searchQ, statusFilter)
+      void onRefreshList(searchQ, statusFilter, channelFilter)
     }, 180)
     return () => window.clearTimeout(timer)
-  }, [searchQ, statusFilter, onRefreshList])
+  }, [searchQ, statusFilter, channelFilter, onRefreshList])
 
   useEffect(() => {
     setSelectionPopup(null)
@@ -993,6 +1003,13 @@ export function InboxView({
                   ✦ 结合 Wiki 提问本文
                 </button>
               </div>
+              <InboxTriageStrip
+                doc={activeDoc}
+                wikiId={activeWikiId}
+                onDocUpdated={(updated) => onActiveDocUpdated?.(updated)}
+                onJumpToWikiPage={onJumpToWikiPage}
+                onNotify={(m) => onNotifyToast?.(m)}
+              />
               <MarkdownArticle
                 markdown={stripLeadingDuplicateH1(
                   stripFrontmatter(activeDoc.markdown_content || ''),
@@ -1099,6 +1116,34 @@ export function InboxView({
                 粘贴网址（自动抓取）、正文或拖拽 `.pdf` / `.md` / `.html` 文件到此投稿
               </span>
             </div>
+
+            {onChangeChannelFilter && (
+              <div className="flex flex-wrap gap-1.5">
+                {INBOX_CHANNELS.map((ch) => {
+                  const cnt = channelCounts ? channelCounts[ch.id] ?? 0 : undefined
+                  const active = channelFilter === ch.id
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => onChangeChannelFilter(ch.id)}
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                        active ? 'text-white' : 'opacity-75 hover:opacity-100'
+                      }`}
+                      style={
+                        active
+                          ? { backgroundColor: 'var(--wd-accent)', borderColor: 'var(--wd-accent)' }
+                          : { backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }
+                      }
+                    >
+                      {ch.emoji ? `${ch.emoji} ` : ''}
+                      {ch.label}
+                      {cnt !== undefined ? ` (${cnt})` : ''}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
 
             {/* Search */}
             <div
@@ -1385,6 +1430,17 @@ export function InboxView({
                           )}
                         </div>
                       </div>
+
+                      {doc.review_status !== 'ingested' && (
+                        <InboxTriageStrip
+                          compact
+                          doc={doc}
+                          wikiId={activeWikiId}
+                          onDocUpdated={() => void onRefreshList(searchQ, statusFilter, channelFilter)}
+                          onJumpToWikiPage={onJumpToWikiPage}
+                          onNotify={(m) => onNotifyToast?.(m)}
+                        />
+                      )}
 
                       {doc.review_status === 'ingested' && doc.ingested_paths?.length > 0 && (
                         <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-6 text-[11px]">

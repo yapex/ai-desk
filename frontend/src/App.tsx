@@ -11,6 +11,7 @@ import { ResearchFlowCard } from './components/ResearchFlowCard'
 import { ResearchReportView } from './components/ResearchReportView'
 import { UnifiedDeskModal } from './components/UnifiedDeskModal'
 import { VicWorkbenchView } from './components/VicWorkbenchView'
+import { WikiCardStreamView } from './components/WikiCardStreamView'
 import { WikiSidebar } from './components/WikiSidebar'
 import type { WritebackInboxDocInfo } from './components/WritebackModal'
 import { initPwaAutoUpdate } from './utils/pwaUpdate'
@@ -61,6 +62,8 @@ import type {
   FilingMetaResponse,
   FilingPrefs,
   InboxDoc,
+  InboxChannel,
+  InboxChannelCounts,
   InboxReviewStatus,
   InboxStatusCounts,
   PageMaterialsResponse,
@@ -184,6 +187,16 @@ export default function App() {
     ingested: 0,
     rejected: 0,
   })
+  const [inboxChannelCounts, setInboxChannelCounts] = useState<InboxChannelCounts>({
+    all: 0,
+    sprout: 0,
+    mature: 0,
+    curate: 0,
+    conflict: 0,
+    external: 0,
+  })
+  const [inboxChannelFilter, setInboxChannelFilter] = useState<'all' | InboxChannel>('all')
+  const [wikiViewMode, setWikiViewMode] = useState<'directory' | 'cards'>('directory')
   const [inboxStatusFilter, setInboxStatusFilter] = useState<'all' | InboxReviewStatus>(
     DEFAULT_INBOX_STATUS_FILTER
   )
@@ -357,18 +370,28 @@ export default function App() {
   }, [openUnifiedModalWithQuery])
 
   const loadInboxList = useCallback(
-    async (q = '', status: 'all' | InboxReviewStatus = inboxStatusFilter) => {
+    async (
+      q = '',
+      status: 'all' | InboxReviewStatus = inboxStatusFilter,
+      channel: 'all' | InboxChannel = inboxChannelFilter
+    ) => {
       try {
-        const res = await api.listInboxDocs(q, 50, status)
+        const res = await api.listInboxDocsByChannel({
+          q,
+          limit: 50,
+          status,
+          channel,
+        })
         setInboxDocs(res.documents || [])
         if (res.counts) setInboxCounts(res.counts)
+        if (res.channel_counts) setInboxChannelCounts(res.channel_counts)
         setInboxError(null)
       } catch (err) {
         console.warn('加载收件箱列表失败', err)
         setInboxError(err instanceof Error ? err.message : '加载收件箱列表失败')
       }
     },
-    [inboxStatusFilter]
+    [inboxStatusFilter, inboxChannelFilter]
   )
 
   const loadThreads = useCallback(
@@ -1727,6 +1750,11 @@ export default function App() {
                 setSettingsOpen(true)
               }}
               onCloseMobile={() => setSidebarOpen(false)}
+              wikiViewMode={wikiViewMode}
+              onChangeWikiViewMode={(mode) => {
+                setWikiViewMode(mode)
+                setSidebarOpen(false)
+              }}
             />
           </div>
         </>
@@ -1807,6 +1835,17 @@ export default function App() {
             }}
             onConvertVicItem={handleConvertVicItem}
             onLaunchEarningsUpdate={handleLaunchEarningsUpdate}
+            activeWikiId={activeWikiId || 'yapex_ob'}
+            onOpenInboxTab={() => void handleSelectTab('inbox')}
+            onOpenLoopCard={(card) => {
+              if (card.wiki_id && card.wiki_id !== activeWikiId) {
+                void handleOpenCrossWikiLink(card.wiki_id, card.rel_path, undefined, false)
+              } else {
+                setActiveTab('wiki')
+                setWikiViewMode('directory')
+                void handleSelectPage(card.rel_path)
+              }
+            }}
           />
         ) : activeTab === 'flow' && flowState ? (
           <ResearchFlowCard
@@ -1933,6 +1972,26 @@ export default function App() {
             }}
           />
         ) : activeTab === 'wiki' ? (
+          wikiViewMode === 'cards' ? (
+            <WikiCardStreamView
+              wikiId={activeWikiId}
+              onSwitchToDirectory={() => setWikiViewMode('directory')}
+              onOpenPage={(wid, rp) => {
+                if (wid !== activeWikiId) {
+                  void handleOpenCrossWikiLink(wid, rp, undefined, false)
+                } else {
+                  setWikiViewMode('directory')
+                  void handleSelectPage(rp)
+                }
+              }}
+              onContinueChat={(card) => {
+                setPendingQuote(card.summary)
+                setPendingQuestion(`围绕卡片「${card.title}」（${card.rel_path}），接着往下深挖：适用边界、反例与可验证问题是什么？`)
+                setModalMode('maximized')
+              }}
+              onNotify={(msg) => notifyToast(msg)}
+            />
+          ) : (
           <PageView
             page={pageData}
             loading={pageLoading}
@@ -1972,7 +2031,11 @@ export default function App() {
             onOpenFiling={(mat) => void openFilingMaterial(mat)}
             onOpenFilingLink={(rel) => void handleOpenFilingFromPage(rel)}
             onOpenCrossWikiLink={(wid, rel, anc) => void handleOpenCrossWikiLink(wid, rel, anc, false)}
+            wikiId={activeWikiId}
+            onSwitchToCardView={() => setWikiViewMode('cards')}
+            onNotify={(msg) => notifyToast(msg)}
           />
+          )
         ) : activeTab === 'filings' ? (
           activeFiling ? (
             <Suspense
@@ -2053,6 +2116,8 @@ export default function App() {
           <InboxView
             docs={inboxDocs}
             counts={inboxCounts}
+            channelCounts={inboxChannelCounts}
+            channelFilter={inboxChannelFilter}
             statusFilter={inboxStatusFilter}
             activeDoc={activeInboxDoc}
             activeWikiId={activeWikiId}
@@ -2071,6 +2136,7 @@ export default function App() {
             bgTaskStatus={bgTaskStatus}
             qaThreadCount={threads.length}
             onChangeStatusFilter={(st) => setInboxStatusFilter(st)}
+            onChangeChannelFilter={(ch) => setInboxChannelFilter(ch)}
             onRefreshList={loadInboxList}
             onSelectDoc={(id) => void openInboxDoc(id)}
             onActiveDocUpdated={(doc) => setActiveInboxDoc(doc)}

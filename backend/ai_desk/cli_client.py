@@ -343,10 +343,45 @@ def _handle_data(args: argparse.Namespace, extra: list[str]) -> int:
     return int(proc.returncode)
 
 
+def _handle_loop(args: argparse.Namespace, *, http_client: Any | None = None) -> int:
+    server = _resolve_server_url(getattr(args, "server", None))
+    client, owns_client = _open_client(server, http_client=http_client)
+    try:
+        cmd = args.subcmd
+        if cmd == "status":
+            data = _check_resp(client.get("/api/loop/scheduler"))
+            prefs = data.get("prefs") or {}
+            _emit(
+                data,
+                as_json=args.as_json,
+                summary=f"loop scheduler enabled={prefs.get('enabled')} runs={len(data.get('recent_runs') or [])}",
+            )
+            return 0
+        if cmd == "run":
+            data = _check_resp(client.post(f"/api/loop/jobs/{args.job_key}/run"))
+            run = data.get("run") or {}
+            _emit(
+                data,
+                as_json=args.as_json,
+                summary=f"{args.job_key}: status={run.get('status')} created={run.get('created_count')}",
+            )
+            return 0 if run.get("status") == "done" else 1
+        if cmd == "questions":
+            params = {"status": args.status} if getattr(args, "status", "") else {}
+            data = _check_resp(client.get("/api/loop/questions", params=params))
+            qs = data.get("questions") or []
+            _emit(data, as_json=args.as_json, summary=f"活跃问题池共 {len(qs)} 条")
+            return 0
+        raise RuntimeError(f"未知 loop 子命令：{cmd}")
+    finally:
+        if owns_client:
+            client.close()
+
+
 def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
-    """Entry point for `ai-desk {research,inbox,data,track} ...`."""
+    """Entry point for `ai-desk {research,inbox,data,track,loop} ...`."""
     if not argv:
-        print("Usage: ai-desk {research|inbox|data|track|wiki|curate-sessions} ...", file=sys.stderr)
+        print("Usage: ai-desk {research|inbox|data|track|loop|wiki|curate-sessions} ...", file=sys.stderr)
         return 2
 
     domain = argv[0]
@@ -357,6 +392,26 @@ def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
             from .portfolio_tracker import run_track_cli
 
             return run_track_cli(rest, http_client=http_client)
+
+        if domain == "loop":
+            p = argparse.ArgumentParser(prog="ai-desk loop", description="AI Desk knowledge loop CLI")
+            sub = p.add_subparsers(dest="subcmd", required=True)
+            sp_st = sub.add_parser("status", help="Show loop scheduler status and recent runs")
+            sp_st.add_argument("--server", default=None)
+            sp_st.add_argument("--json", action="store_true", dest="as_json")
+
+            sp_run = sub.add_parser("run", help="Trigger a loop job immediately")
+            sp_run.add_argument("job_key", choices=["daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan"])
+            sp_run.add_argument("--server", default=None)
+            sp_run.add_argument("--json", action="store_true", dest="as_json")
+
+            sp_q = sub.add_parser("questions", help="List active questions in Question Tank")
+            sp_q.add_argument("--status", default="open")
+            sp_q.add_argument("--server", default=None)
+            sp_q.add_argument("--json", action="store_true", dest="as_json")
+
+            args = p.parse_args(rest)
+            return _handle_loop(args, http_client=http_client)
 
         if domain == "research":
             p = argparse.ArgumentParser(prog="ai-desk research", description="AI Desk unified research service CLI")

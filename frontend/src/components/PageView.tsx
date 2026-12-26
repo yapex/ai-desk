@@ -6,17 +6,25 @@ import {
   Copy,
   FileSpreadsheet,
   FolderOpen,
+  LayoutGrid,
   Link2,
   ListTree,
+  Loader2,
   MessageSquare,
+  MessageSquarePlus,
   PanelLeft,
+  Send,
+  ShieldAlert,
   Sparkles,
   Sun,
   Moon,
   BookOpenText,
+  ThumbsUp,
 } from 'lucide-react'
+import { api } from '../api/client'
 import type {
   FilingMaterialItem,
+  KnowledgeCardNote,
   PageMaterialsResponse,
   QAThread,
   ReaderPrefs,
@@ -56,6 +64,9 @@ interface PageViewProps {
   onOpenFiling?: (item: FilingMaterialItem) => void
   onOpenFilingLink?: (relPath: string) => void
   onOpenCrossWikiLink?: (wikiId: string, relPath: string, anchor?: string) => void
+  wikiId?: string
+  onSwitchToCardView?: () => void
+  onNotify?: (msg: string) => void
 }
 
 const CROSS_LINK_KIND_LABELS: Record<'explicit_backlink' | 'same_entity' | 'related_research', string> = {
@@ -98,12 +109,20 @@ export function PageView({
   onOpenFiling,
   onOpenFilingLink,
   onOpenCrossWikiLink,
+  wikiId = '',
+  onSwitchToCardView,
+  onNotify,
 }: PageViewProps) {
   const articleRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const [tocOpen, setTocOpen] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const [materialsOpen, setMaterialsOpen] = useState(false)
+  const [loopNoteOpen, setLoopNoteOpen] = useState(false)
+  const [loopNoteInput, setLoopNoteInput] = useState('')
+  const [loopNotes, setLoopNotes] = useState<KnowledgeCardNote[]>([])
+  const [loopBusy, setLoopBusy] = useState('')
+  const [loopCounter, setLoopCounter] = useState<string | null>(null)
   const [desktopPopup, setDesktopPopup] = useState<{
     text: string
     x: number
@@ -117,6 +136,9 @@ export function PageView({
     setTocOpen(false)
     setSourcesOpen(false)
     setMaterialsOpen(false)
+    setLoopNoteOpen(false)
+    setLoopCounter(null)
+    setLoopNotes([])
     scrollRef.current?.scrollTo({ top: 0 })
   }, [page?.rel_path])
 
@@ -238,6 +260,18 @@ export function PageView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {onSwitchToCardView && (
+            <button
+              type="button"
+              onClick={onSwitchToCardView}
+              title="切换至主题卡片网"
+              className="flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium hover:bg-black/5"
+              style={{ borderColor: 'var(--wd-border)' }}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">卡片网</span>
+            </button>
+          )}
           {page && page.headings.length > 0 && (
             <div className="relative">
               <button
@@ -567,11 +601,207 @@ export function PageView({
                 />
               </div>
 
-              {/* Footer: Backlinks + Page Q&A Threads */}
+              {/* Footer: Loop Action Strip + Backlinks + Page Q&A Threads */}
               <div
                 className="mt-10 border-t pt-6 space-y-6"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
+                {wikiId && page && (
+                  <section
+                    className="rounded-xl border p-3 space-y-2"
+                    style={{
+                      backgroundColor: 'var(--wd-surface-soft)',
+                      borderColor: 'var(--wd-border)',
+                    }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold opacity-75">思考回路</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={loopBusy === 'useful'}
+                          onClick={async () => {
+                            setLoopBusy('useful')
+                            try {
+                              await api.patchWikiCardState(wikiId, {
+                                rel_path: page.rel_path,
+                                verdict: 'useful',
+                              })
+                              onNotify?.('已标为有用，后续优先唤醒')
+                            } finally {
+                              setLoopBusy('')
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] hover:bg-black/5"
+                          style={{ borderColor: 'var(--wd-border)' }}
+                        >
+                          <ThumbsUp className="h-3 w-3" />
+                          有用
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loopBusy === 'used'}
+                          onClick={async () => {
+                            setLoopBusy('used')
+                            try {
+                              await api.patchWikiCardState(wikiId, {
+                                rel_path: page.rel_path,
+                                increment_manual_use: true,
+                              })
+                              onNotify?.('已记录一次实战调用（出口密度 +3）')
+                            } finally {
+                              setLoopBusy('')
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] hover:bg-black/5"
+                          style={{ borderColor: 'var(--wd-border)' }}
+                        >
+                          <Check className="h-3 w-3" />
+                          用过
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const next = !loopNoteOpen
+                            setLoopNoteOpen(next)
+                            if (next) {
+                              const res = await api.listWikiCardNotes(wikiId, page.rel_path)
+                              setLoopNotes(res.notes || [])
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] hover:bg-black/5"
+                          style={{ borderColor: 'var(--wd-border)' }}
+                        >
+                          <MessageSquarePlus className="h-3 w-3" />
+                          补一句
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loopBusy === 'counter'}
+                          onClick={async () => {
+                            setLoopBusy('counter')
+                            try {
+                              const res = await api.runCounterArgument({
+                                scope_type: 'wiki',
+                                wiki_id: wikiId,
+                                target_id: page.rel_path,
+                              })
+                              setLoopCounter(res.note.content)
+                              setLoopNotes((prev) => [res.note, ...prev])
+                              setLoopNoteOpen(true)
+                            } finally {
+                              setLoopBusy('')
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
+                        >
+                          {loopBusy === 'counter' ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <ShieldAlert className="h-3 w-3" />
+                          )}
+                          找反例
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onToggleAi}
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                          style={{
+                            backgroundColor: 'var(--wd-accent-soft)',
+                            color: 'var(--wd-accent)',
+                          }}
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          接着聊
+                        </button>
+                      </div>
+                    </div>
+                    {loopCounter && (
+                      <div className="rounded-lg border border-amber-400/40 bg-amber-50/70 p-2.5 text-xs whitespace-pre-wrap leading-relaxed dark:bg-amber-950/30">
+                        {loopCounter}
+                      </div>
+                    )}
+                    {loopNoteOpen && (
+                      <div className="space-y-1.5">
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            value={loopNoteInput}
+                            onChange={(e) => setLoopNoteInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && loopNoteInput.trim()) {
+                                const content = loopNoteInput.trim()
+                                void api
+                                  .addWikiCardNote(wikiId, { rel_path: page.rel_path, note_kind: 'append', content })
+                                  .then((res) => {
+                                    setLoopNotes((prev) => [res.note, ...prev])
+                                    setLoopNoteInput('')
+                                    onNotify?.('已保存批注')
+                                  })
+                              }
+                            }}
+                            placeholder="补一句此刻的判断或边界修正（存侧车，可送回收件箱）…"
+                            className="flex-1 rounded-lg border px-2.5 py-1 text-xs outline-none"
+                            style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                          />
+                          <button
+                            type="button"
+                            disabled={!loopNoteInput.trim()}
+                            onClick={async () => {
+                              const content = loopNoteInput.trim()
+                              if (!content) return
+                              const res = await api.addWikiCardNote(wikiId, {
+                                rel_path: page.rel_path,
+                                note_kind: 'append',
+                                content,
+                              })
+                              setLoopNotes((prev) => [res.note, ...prev])
+                              setLoopNoteInput('')
+                              onNotify?.('已保存批注')
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-45"
+                            style={{ backgroundColor: 'var(--wd-accent)' }}
+                          >
+                            <Send className="h-3 w-3" />
+                            保存
+                          </button>
+                        </div>
+                        {loopNotes.length > 0 && (
+                          <div className="space-y-1">
+                            {loopNotes.some((n) => n.status === 'open') && (
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const res = await api.promoteWikiCardNotes(wikiId, page.rel_path)
+                                    setLoopNotes((prev) => prev.map((n) => (n.status === 'open' ? { ...n, status: 'merged' } : n)))
+                                    onNotify?.(`已将 ${res.promoted_count} 条批注送回收件箱`)
+                                  }}
+                                  className="text-[11px] font-semibold underline"
+                                  style={{ color: 'var(--wd-accent)' }}
+                                >
+                                  将未合并批注送回收件箱升格
+                                </button>
+                              </div>
+                            )}
+                            {loopNotes.slice(0, 5).map((n) => (
+                              <div
+                                key={n.id}
+                                className="rounded-lg border px-2.5 py-1.5 text-[11px] leading-relaxed"
+                                style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                              >
+                                <span className="font-semibold opacity-65 mr-1">
+                                  {n.note_kind === 'counter' ? '⚡ 反例' : '💬 批注'} · {n.status === 'merged' ? '已送回' : '待合并'}：
+                                </span>
+                                {n.content}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                )}
                 <section>
                   <h3 className="mb-3 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider opacity-65">
                     <Link2 className="h-3.5 w-3.5" />

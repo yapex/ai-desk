@@ -11,11 +11,13 @@ import {
 import type {
   DeskRadarResponse,
   EarningsReminderItem,
+  KnowledgeCardItemData,
   RecentResearchItem,
   VicCatalogItem,
   VicOpportunityItem,
 } from '../types'
 import { computeAutoGrowHeight } from '../utils/aiDeskLayout'
+import { QuestionTankPanel } from './QuestionTankPanel'
 
 interface DeskHomeViewProps {
   radar: DeskRadarResponse | null
@@ -30,6 +32,9 @@ interface DeskHomeViewProps {
   onOpenVicWorkbench: (initialIdeaId?: string) => void
   onConvertVicItem: (item: VicCatalogItem | VicOpportunityItem) => void
   onLaunchEarningsUpdate: (item: EarningsReminderItem) => void
+  onOpenLoopCard?: (card: KnowledgeCardItemData) => void
+  onOpenInboxTab?: () => void
+  activeWikiId?: string
 }
 
 export function DeskHomeView({
@@ -45,9 +50,12 @@ export function DeskHomeView({
   onOpenVicWorkbench,
   onConvertVicItem,
   onLaunchEarningsUpdate,
+  onOpenLoopCard,
+  onOpenInboxTab,
+  activeWikiId = 'yapex_ob',
 }: DeskHomeViewProps) {
   const [input, setInput] = useState('')
-  const [dockTab, setDockTab] = useState<'recent' | 'vic' | 'calendar'>('recent')
+  const [dockTab, setDockTab] = useState<'recent' | 'vic' | 'calendar' | 'relay' | 'questions'>('recent')
   const [dismissedAlerts, setDismissedAlerts] = useState<Record<string, boolean>>({})
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -260,6 +268,32 @@ export function DeskHomeView({
                 <CalendarClock className="h-3 w-3" />
                 财报日历
               </button>
+              <button
+                type="button"
+                onClick={() => setDockTab('relay')}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  dockTab === 'relay' ? 'opacity-100' : 'opacity-55 hover:opacity-85'
+                }`}
+                style={dockTab === 'relay' ? { backgroundColor: 'var(--wd-sidebar)' } : undefined}
+              >
+                🌱 今日接力
+                {(radar?.knowledge_loop?.daily_cards?.length || 0) > 0
+                  ? ` (${radar?.knowledge_loop?.daily_cards?.length})`
+                  : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDockTab('questions')}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  dockTab === 'questions' ? 'opacity-100' : 'opacity-55 hover:opacity-85'
+                }`}
+                style={dockTab === 'questions' ? { backgroundColor: 'var(--wd-sidebar)' } : undefined}
+              >
+                ❓ 问题舱
+                {(radar?.knowledge_loop?.open_questions?.length || 0) > 0
+                  ? ` (${radar?.knowledge_loop?.open_questions?.length})`
+                  : ''}
+              </button>
             </div>
             {radar?.geminidock_health && radar.geminidock_health.enabled !== false && (
               <span className="hidden sm:inline text-[10px] opacity-50">
@@ -422,6 +456,62 @@ export function DeskHomeView({
                 </div>
               )}
             </div>
+          ) : dockTab === 'relay' ? (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="opacity-65">
+                  未分类存量待清零：{radar?.knowledge_loop?.unclassified_spark_count ?? 0} 条 · 收件箱待审：
+                  {radar?.knowledge_loop?.inbox_channel_counts?.all ?? 0} 篇
+                </span>
+                {onOpenInboxTab && (
+                  <button
+                    type="button"
+                    onClick={onOpenInboxTab}
+                    className="font-semibold hover:underline"
+                    style={{ color: 'var(--wd-accent)' }}
+                  >
+                    去收件箱分诊 →
+                  </button>
+                )}
+              </div>
+              {(radar?.knowledge_loop?.daily_cards || []).length === 0 ? (
+                <div
+                  className="rounded-xl border px-4 py-6 text-center text-xs opacity-60"
+                  style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                >
+                  今日暂无待唤醒卡片，前往知识库「主题卡片网」查看全量资产。
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {(radar?.knowledge_loop?.daily_cards || []).map((c) => (
+                    <button
+                      key={`${c.wiki_id}:${c.rel_path}`}
+                      type="button"
+                      onClick={() => onOpenLoopCard?.(c)}
+                      className="rounded-xl border p-3 text-left transition-colors hover:border-[var(--wd-accent)] space-y-1"
+                      style={{
+                        backgroundColor: 'var(--wd-surface-soft)',
+                        borderColor: 'var(--wd-border)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate text-xs font-bold">{c.title}</span>
+                        <span className="shrink-0 rounded bg-black/5 px-1.5 py-0 text-[9px] font-semibold opacity-70">
+                          {c.is_linked ? '跨库' : c.is_unclassified ? '未分类' : '活页'}
+                        </span>
+                      </div>
+                      <div className="line-clamp-2 text-[11px] opacity-70">{c.summary}</div>
+                      <div className="text-[10px] opacity-55">{c.topic_cluster}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : dockTab === 'questions' ? (
+            <QuestionTankPanel
+              wikiId={activeWikiId}
+              onAskQuestion={(q) => onSubmitNaturalLanguage(q)}
+            />
           ) : (
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">

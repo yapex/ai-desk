@@ -472,7 +472,7 @@ def test_schema_migrations_upgrade_legacy_db_and_stay_idempotent(tmp_path: Path)
         }.issubset(inbox_cols)
 
         rows_before = con.execute("SELECT version, applied_at FROM schema_migrations ORDER BY version").fetchall()
-        assert [r[0] for r in rows_before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert [r[0] for r in rows_before] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     finally:
         con.close()
 
@@ -500,7 +500,7 @@ def test_schema_migrations_standalone_inbox_then_desk_store(tmp_path: Path) -> N
     con = sqlite3.connect(str(cfg.db_path))
     try:
         versions_second = [r[0] for r in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions_second == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert versions_second == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     finally:
         con.close()
 
@@ -555,7 +555,7 @@ def test_schema_migrations_upgrade_from_prod_v6_preserves_wikis(tmp_path: Path) 
     con = sqlite3.connect(str(cfg.db_path))
     try:
         vers = [(r[0], r[1]) for r in con.execute("SELECT version, name FROM schema_migrations ORDER BY version").fetchall()]
-        assert [v for v, _ in vers] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert [v for v, _ in vers] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         assert dict(vers)[6] == "wiki_profiles_linked_wikis_col"
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {
@@ -565,6 +565,10 @@ def test_schema_migrations_upgrade_from_prod_v6_preserves_wikis(tmp_path: Path) 
             "tracking_items",
             "tracking_assumptions",
             "tracking_price_lines",
+            "knowledge_card_states",
+            "knowledge_card_notes",
+            "knowledge_questions",
+            "loop_job_runs",
         }.issubset(tables)
         qa_cols = {r[1] for r in con.execute("PRAGMA table_info(qa_threads)").fetchall()}
         assert {"curated_message_count", "curated_at"}.issubset(qa_cols)

@@ -104,6 +104,17 @@ from .inbox_store import (
     PayloadTooLargeError,
     validate_doc_id,
 )
+from .inbox_triage import generate_counter_argument, triage_inbox_document
+from .knowledge_cards import (
+    archive_legacy_spark,
+    build_knowledge_loop_radar_summary,
+    build_wiki_cards,
+    extract_open_questions_from_wiki,
+    get_related_cards,
+    promote_card_notes_to_inbox,
+    record_rag_citations_usage,
+)
+from .loop_scheduler import LoopSchedulerManager, VALID_JOB_KEYS
 from .llm import (
     LLMAPIError,
     close_pooled_clients,
@@ -628,6 +639,66 @@ class RunCuratorRequest(BaseModel):
     mode: str | None = None
 
 
+class InboxTriageRequest(BaseModel):
+    wiki_id: str = ""
+
+
+class KnowledgeCardNoteRequest(BaseModel):
+    note_kind: str = "append"
+    content: str
+    wiki_id: str = ""
+    rel_path: str = ""
+
+
+class UpdateLoopSchedulerRequest(BaseModel):
+    enabled: bool | None = None
+    target_wiki_id: str | None = None
+    cooldown_days: int | None = None
+    jobs: dict[str, dict[str, Any]] | None = None
+
+
+class CardStatePatchRequest(BaseModel):
+    rel_path: str
+    verdict: str | None = None
+    topic_cluster: str | None = None
+    summary_override: str | None = None
+    increment_manual_use: bool = False
+    used_target: str = ""
+
+
+class CardPathRequest(BaseModel):
+    rel_path: str
+
+
+class CounterArgumentRequest(BaseModel):
+    scope_type: str = "wiki"
+    wiki_id: str = "yapex_ob"
+    target_id: str
+    quote: str = ""
+
+
+class QuestionCreateRequest(BaseModel):
+    title: str
+    detail: str = ""
+    company: str = ""
+    topic_cluster: str = ""
+    source_type: str = "manual"
+    source_ref: str = ""
+
+
+class QuestionPatchRequest(BaseModel):
+    title: str | None = None
+    detail: str | None = None
+    status: str | None = None
+    company: str | None = None
+    topic_cluster: str | None = None
+    answer_note: str | None = None
+
+
+class ExtractQuestionsRequest(BaseModel):
+    wiki_id: str = "yapex_ob"
+
+
 class UpdateVicItemRequest(BaseModel):
     user_priority: str | None = None
     ignored: bool | None = None
@@ -698,6 +769,13 @@ def create_app(
         pi_auth_check_runner=pi_auth_check_runner,
     )
     vic_screener = VicScreenManager(cfg, store, llm_fn=vic_screen_llm_fn)
+    loop_scheduler = LoopSchedulerManager(
+        cfg,
+        store,
+        inbox,
+        index_mgr,
+        research_orch=research_orch,
+    )
     inflight_qa_counts: dict[str, int] = {}
     inflight_qa_tasks: set[asyncio.Task[None]] = set()
     inflight_qa_controls: dict[str, dict[str, Any]] = {}
@@ -705,9 +783,11 @@ def create_app(
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         research_orch.reconcile_interrupted_runs()
+        loop_scheduler.start()
         try:
             yield
         finally:
+            await loop_scheduler.shutdown()
             for t in list(inflight_qa_tasks):
                 t.cancel()
             if inflight_qa_tasks:
@@ -728,6 +808,7 @@ def create_app(
     app.state.pi_auth = pi_auth
     app.state.research_orch = research_orch
     app.state.vic_screener = vic_screener
+    app.state.loop_scheduler = loop_scheduler
 
     app.add_middleware(
         CORSMiddleware,
@@ -925,6 +1006,13 @@ def create_app(
             "vic": vic,
             "auth_status": auth_status,
             "geminidock_health": gd_health,
+            "knowledge_loop": build_knowledge_loop_radar_summary(
+                cfg,
+                store,
+                inbox,
+                index_mgr,
+                wiki_id="yapex_ob",
+            ),
         }
 
     @app.get("/api/desk/vic/items")
@@ -1153,6 +1241,192 @@ def create_app(
             mode_override=req.mode,
         )
         return {"run": rec}
+
+    # ---------- Knowledge Loop Scheduler (Phase 1–3) ----------
+
+    @app.get("/api/loop/scheduler")
+    async def get_loop_scheduler_status() -> dict[str, Any]:
+        prefs = store.get_loop_scheduler_prefs()
+        runs = store.list_loop_job_runs(limit=25)
+        return {"prefs": prefs, "recent_runs": runs}
+
+    @app.put("/api/loop/scheduler")
+    async def update_loop_scheduler(req: UpdateLoopSchedulerRequest) -> dict[str, Any]:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        store.save_loop_scheduler_prefs(patch)
+        return await get_loop_scheduler_status()
+
+    @app.post("/api/loop/jobs/{job_key}/run")
+    async def trigger_loop_job(job_key: str) -> dict[str, Any]:
+        if job_key not in VALID_JOB_KEYS:
+            raise HTTPException(status_code=400, detail=f"不支持的任务：{job_key}")
+        rec = await loop_scheduler.run_job(job_key, trigger="manual")
+        return {"run": rec}
+
+    @app.post("/api/loop/counter")
+    async def run_counter_argument(req: CounterArgumentRequest) -> dict[str, Any]:
+        try:
+            return await generate_counter_argument(
+                cfg,
+                store,
+                inbox,
+                index_mgr,
+                scope_type=req.scope_type,
+                wiki_id=req.wiki_id,
+                target_id=req.target_id,
+                quote=req.quote,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/loop/questions")
+    async def list_loop_questions(status: str = Query(default="")) -> dict[str, Any]:
+        return {"questions": store.list_knowledge_questions(status=status, limit=150)}
+
+    @app.post("/api/loop/questions")
+    async def create_loop_question(req: QuestionCreateRequest) -> dict[str, Any]:
+        try:
+            q = store.create_knowledge_question(
+                title=req.title,
+                detail=req.detail,
+                source_type=req.source_type,
+                source_ref=req.source_ref,
+                company=req.company,
+                topic_cluster=req.topic_cluster,
+            )
+            return {"question": q}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/loop/questions/extract")
+    async def extract_loop_questions(req: ExtractQuestionsRequest) -> dict[str, Any]:
+        return extract_open_questions_from_wiki(store, index_mgr, req.wiki_id)
+
+    @app.patch("/api/loop/questions/{question_id}")
+    async def patch_loop_question(question_id: str, req: QuestionPatchRequest) -> dict[str, Any]:
+        try:
+            q = store.update_knowledge_question(
+                question_id,
+                title=req.title,
+                detail=req.detail,
+                status=req.status,
+                company=req.company,
+                topic_cluster=req.topic_cluster,
+                answer_note=req.answer_note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if q is None:
+            raise HTTPException(status_code=404, detail=f"未找到问题：{question_id}")
+        return {"question": q}
+
+    # ---------- Wiki Cards (Phase 2 & 3) ----------
+
+    @app.get("/api/wiki/{wiki_id}/cards")
+    async def get_wiki_cards(
+        wiki_id: str,
+        include_linked: bool = Query(default=True),
+        cluster: str = Query(default=""),
+        kind: str = Query(default="all"),
+        verdict: str = Query(default="active"),
+        sort: str = Query(default="outlet"),
+        q: str = Query(default=""),
+        limit: int = Query(default=150, ge=1, le=500),
+    ) -> dict[str, Any]:
+        return build_wiki_cards(
+            cfg,
+            store,
+            index_mgr,
+            wiki_id,
+            include_linked=include_linked,
+            cluster=cluster,
+            kind=kind,
+            verdict=verdict,
+            sort=sort,
+            q=q,
+            limit=limit,
+        )
+
+    @app.get("/api/wiki/{wiki_id}/cards/related")
+    async def get_wiki_card_related(
+        wiki_id: str,
+        rel_path: str = Query(...),
+        limit: int = Query(default=8, ge=1, le=30),
+    ) -> dict[str, Any]:
+        return {"related": get_related_cards(cfg, store, index_mgr, wiki_id, rel_path, limit=limit)}
+
+    @app.patch("/api/wiki/{wiki_id}/cards/state")
+    async def patch_wiki_card_state(wiki_id: str, req: CardStatePatchRequest) -> dict[str, Any]:
+        try:
+            st = store.upsert_knowledge_card_state(
+                wiki_id=wiki_id,
+                rel_path=req.rel_path,
+                verdict=req.verdict,
+                topic_cluster=req.topic_cluster,
+                summary_override=req.summary_override,
+                increment_manual_use=req.increment_manual_use,
+                used_target=req.used_target,
+            )
+            return {"state": st}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/wiki/{wiki_id}/cards/notes")
+    async def get_wiki_card_notes(
+        wiki_id: str,
+        rel_path: str = Query(...),
+        status: str = Query(default=""),
+    ) -> dict[str, Any]:
+        notes = store.list_knowledge_card_notes(
+            scope_type="wiki",
+            wiki_id=wiki_id,
+            target_id=rel_path,
+            status=status,
+            limit=100,
+        )
+        return {"notes": notes}
+
+    @app.post("/api/wiki/{wiki_id}/cards/notes")
+    async def add_wiki_card_note(wiki_id: str, req: KnowledgeCardNoteRequest) -> dict[str, Any]:
+        if not req.rel_path.strip():
+            raise HTTPException(status_code=400, detail="rel_path 不能为空")
+        note = store.add_knowledge_card_note(
+            scope_type="wiki",
+            wiki_id=wiki_id,
+            target_id=req.rel_path.strip(),
+            note_kind=req.note_kind,
+            content=req.content,
+        )
+        return {"note": note}
+
+    @app.post("/api/wiki/{wiki_id}/cards/promote-notes")
+    async def promote_wiki_card_notes(wiki_id: str, req: CardPathRequest) -> dict[str, Any]:
+        try:
+            return promote_card_notes_to_inbox(
+                cfg,
+                store,
+                inbox,
+                index_mgr,
+                wiki_id=wiki_id,
+                rel_path=req.rel_path,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/wiki/{wiki_id}/cards/archive-spark")
+    async def archive_wiki_spark(wiki_id: str, req: CardPathRequest) -> dict[str, Any]:
+        try:
+            return archive_legacy_spark(
+                cfg,
+                store,
+                index_mgr,
+                wiki_id=wiki_id,
+                rel_path=req.rel_path,
+            )
+        except WikiSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/extensions")
     async def get_extensions() -> dict[str, Any]:
@@ -2112,6 +2386,8 @@ def create_app(
                 ir_codes=req.ir_codes,
                 linked_wikis=linked_targets or None,
             )
+            ctx_target = snap.pages[req.page_path].title if req.page_path in snap.pages else ""
+            record_rag_citations_usage(store, req.scope_id, citations, context_target=ctx_target)
             default_title = (
                 f"{snap.pages[req.page_path].title} · {question_text[:28]}"
                 if req.page_path in snap.pages
@@ -2210,6 +2486,12 @@ def create_app(
                 buffett_wiki=buffett_prof,
                 buffett_snap=buffett_snap,
             )
+            record_rag_citations_usage(
+                store,
+                "yapex_ob",
+                citations,
+                context_target=str(bundle.get("company_name") or req.scope_id),
+            )
             default_title = f"{bundle.get('company_name') or req.scope_id} · {question_text[:28]}"
         else:
             doc = inbox.get_doc(req.scope_id, touch=False)
@@ -2251,6 +2533,12 @@ def create_app(
                                     snippet_limit=900,
                                 )
                                 citations.extend(ref_pub_cits)
+                        record_rag_citations_usage(
+                            store,
+                            req_wid,
+                            citations,
+                            context_target=str(doc.get("title") or "")[:40],
+                        )
                     except WikiPageNotFoundError:
                         pass
             system_instruction, context_prompt = build_inbox_qa_context(
@@ -3086,15 +3374,55 @@ def create_app(
         limit: int = Query(default=20, ge=1, le=200),
         q: str = Query(default=""),
         status: str = Query(default="all"),
+        channel: str = Query(default="all"),
     ) -> dict[str, Any]:
-        docs = inbox.list_recent(limit=limit, query=q, status=status)
+        docs = inbox.list_recent(limit=limit, query=q, status=status, channel=channel)
         counts = inbox.count_by_status()
+        channel_counts = inbox.count_by_channel(status=status)
         return {
             "documents": docs,
             "counts": counts,
+            "channel_counts": channel_counts,
             "history_limit": cfg.inbox_history_limit,
             "retention_limit": cfg.inbox_retention_limit,
         }
+
+    @app.post("/api/docs/{doc_id}/triage")
+    async def run_doc_triage(doc_id: str, req: InboxTriageRequest | None = None) -> dict[str, Any]:
+        wid = (req.wiki_id if req else "") or ""
+        return await triage_inbox_document(
+            cfg,
+            store,
+            inbox,
+            index_mgr,
+            doc_id,
+            wiki_id=wid,
+        )
+
+    @app.get("/api/docs/{doc_id}/notes")
+    async def get_doc_notes(doc_id: str, status: str = Query(default="")) -> dict[str, Any]:
+        clean_id = validate_doc_id(doc_id)
+        inbox.get_doc(clean_id, touch=False)
+        notes = store.list_knowledge_card_notes(
+            scope_type="inbox",
+            target_id=clean_id,
+            status=status,
+            limit=100,
+        )
+        return {"notes": notes}
+
+    @app.post("/api/docs/{doc_id}/notes")
+    async def add_doc_note(doc_id: str, req: KnowledgeCardNoteRequest) -> dict[str, Any]:
+        clean_id = validate_doc_id(doc_id)
+        inbox.get_doc(clean_id, touch=False)
+        note = store.add_knowledge_card_note(
+            scope_type="inbox",
+            wiki_id=req.wiki_id or "",
+            target_id=clean_id,
+            note_kind=req.note_kind,
+            content=req.content,
+        )
+        return {"note": note}
 
     @app.post("/api/docs/batch")
     async def batch_docs(req: InboxBatchRequest) -> dict[str, Any]:
@@ -4008,7 +4336,7 @@ def main() -> None:
     if len(_sys.argv) >= 2 and _sys.argv[1] == "wiki":
         raise SystemExit(run_wiki_cli(_sys.argv[2:]))
 
-    if len(_sys.argv) >= 2 and _sys.argv[1] in ("research", "inbox", "data", "track"):
+    if len(_sys.argv) >= 2 and _sys.argv[1] in ("research", "inbox", "data", "track", "loop"):
         from .cli_client import run_service_cli
 
         raise SystemExit(run_service_cli(_sys.argv[1:]))

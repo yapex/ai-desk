@@ -1244,6 +1244,7 @@ export interface DeskRadarResponse {
     total_slots: number
     waiting_count: number
   }
+  knowledge_loop?: KnowledgeLoopRadarSummary
 }
 
 export interface VicDigestDetail {
@@ -1389,4 +1390,159 @@ export interface CuratorStatusResponse {
   prefs: CuratorPrefs
   recent_runs: CuratorRunRecord[]
   pending_thread_count: number
+}
+
+// ---------- Knowledge OS v2.0 (Phase 1–3) ----------
+
+export type InboxChannel = 'sprout' | 'mature' | 'curate' | 'conflict' | 'external'
+export type TriageNovelty = 'incremental' | 'duplicate' | 'conflict'
+export type TriageRecommendedAction = 'merge_live' | 'new_concept' | 'keep_raw' | 'discard'
+export type KnowledgeCardKind = 'concept' | 'entity_verdict' | 'research' | 'topic_people' | 'unmined_spark'
+export type KnowledgeCardVerdict = 'normal' | 'useful' | 'dismissed'
+export type LoopJobKey = 'daily_sprout' | 'nightly_curate' | 'cluster_mature' | 'conflict_scan'
+
+export interface InboxChannelCounts {
+  all: number
+  sprout: number
+  mature: number
+  curate: number
+  conflict: number
+  external: number
+}
+
+export interface TriageRelatedPage {
+  wiki_id: string
+  rel_path: string
+  title: string
+  page_type: string
+  relation: 'corroborate' | 'conflict' | 'extend'
+  snippet: string
+}
+
+export interface TriageMatchedQuestion {
+  id: string
+  title: string
+  company: string
+  score: number
+}
+
+export interface InboxTriageResult {
+  propositions: string[]
+  topic_cluster: string
+  novelty: TriageNovelty
+  related_pages: TriageRelatedPage[]
+  matched_questions: TriageMatchedQuestion[]
+  recommended_action: TriageRecommendedAction
+  recommended_target: string
+  checked_at: string
+  wiki_id: string
+}
+
+export interface KnowledgeCardNote {
+  id: string
+  scope_type: 'wiki' | 'inbox'
+  wiki_id: string
+  target_id: string
+  note_kind: 'append' | 'counter'
+  content: string
+  status: 'open' | 'merged' | 'archived'
+  meta: {
+    quote?: string
+    suggested_question?: string
+    evidence?: { rel_path: string; title: string; wiki_id: string }[]
+    [key: string]: unknown
+  }
+  created_at: string
+  updated_at: string
+}
+
+export interface KnowledgeCardItemData {
+  wiki_id: string
+  wiki_name: string
+  is_linked: boolean
+  rel_path: string
+  title: string
+  kind: KnowledgeCardKind
+  page_type: string
+  is_unclassified: boolean
+  updated: string
+  created: string
+  summary: string
+  tags: string[]
+  topic_cluster: string
+  verdict: KnowledgeCardVerdict
+  manual_use_count: number
+  rag_hit_count: number
+  backlink_count: number
+  outlet_score: number
+  applicable_targets: string[]
+  last_sprouted_at: string
+  last_used_at: string
+  open_note_count: number
+  relation_reason?: string
+}
+
+export interface WikiCardsResponse {
+  wiki_id: string
+  total_cards: number
+  total_active: number
+  unclassified_spark_count: number
+  clusters: { name: string; count: number }[]
+  cards: KnowledgeCardItemData[]
+}
+
+export interface KnowledgeQuestionItem {
+  id: string
+  title: string
+  detail: string
+  source_type: string
+  source_ref: string
+  company: string
+  topic_cluster: string
+  status: 'open' | 'answered' | 'archived'
+  linked_docs: string[]
+  answer_note: string
+  created_at: string
+  updated_at: string
+}
+
+export interface LoopJobConfig {
+  enabled: boolean
+  time: string
+  max_items: number
+  last_run_date: string
+}
+
+export interface LoopSchedulerPrefs {
+  enabled: boolean
+  target_wiki_id: string
+  cooldown_days: number
+  jobs: Record<LoopJobKey, LoopJobConfig>
+}
+
+export interface LoopJobRunRecord {
+  id: string
+  job_key: LoopJobKey | string
+  trigger: string
+  run_date: string
+  status: string
+  summary: string
+  created_count: number
+  items: Record<string, unknown>[]
+  error: string
+  started_at: string
+  finished_at: string
+}
+
+export interface LoopSchedulerStatusResponse {
+  prefs: LoopSchedulerPrefs
+  recent_runs: LoopJobRunRecord[]
+}
+
+export interface KnowledgeLoopRadarSummary {
+  open_questions: KnowledgeQuestionItem[]
+  daily_cards: KnowledgeCardItemData[]
+  inbox_channel_counts: InboxChannelCounts
+  unclassified_spark_count: number
+  scheduler_enabled: boolean
 }

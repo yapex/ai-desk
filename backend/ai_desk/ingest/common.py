@@ -133,7 +133,20 @@ def is_within_any(path: Path, roots: list[Path]) -> bool:
     return any(resolved.is_relative_to(r.resolve()) for r in roots if r)
 
 
+def collect_inline_inbox_notes_markdown(store: DeskStore, doc_id: str) -> str:
+    inline_notes = store.list_knowledge_card_notes(scope_type="inbox", target_id=doc_id, status="open", limit=50)
+    if not inline_notes:
+        return ""
+    note_lines: list[str] = []
+    for n in reversed(inline_notes):
+        label = "反例核查" if n.get("note_kind") == "counter" else "补一句批注"
+        stamp = str(n.get("created_at") or "")[:10]
+        note_lines.append(f"- **[{label} · {stamp}]**：{str(n.get('content') or '').strip()}")
+    return "\n\n## 审阅与反例批注\n\n" + "\n".join(note_lines)
+
+
 def collect_qa_notes_markdown(store: DeskStore, doc_id: str) -> str:
+    sections: list[str] = []
     qa_threads = store.list_qa_threads(scope_type="inbox", scope_id=doc_id, limit=5)
     qa_lines: list[str] = []
     for th in qa_threads:
@@ -143,9 +156,16 @@ def collect_qa_notes_markdown(store: DeskStore, doc_id: str) -> str:
                 qa_lines.append(f"- **追问**：{m['content'].strip()}")
             elif m.get("role") == "assistant" and m.get("status") != "error" and m.get("content"):
                 qa_lines.append(f"  - **回答**：{m['content'].strip()[:600]}")
-    if not qa_lines:
+    if qa_lines:
+        sections.append("## 伴读讨论纪要\n\n" + "\n".join(qa_lines))
+
+    inline_section = collect_inline_inbox_notes_markdown(store, doc_id).strip()
+    if inline_section:
+        sections.append(inline_section)
+
+    if not sections:
         return ""
-    return "\n\n## 伴读讨论纪要\n\n" + "\n".join(qa_lines)
+    return "\n\n" + "\n\n".join(sections)
 
 
 def strip_heavy_fields_for_api(plan: dict[str, Any]) -> dict[str, Any]:

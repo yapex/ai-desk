@@ -192,6 +192,7 @@ async def run_nightly_curation(
                 source_key=source_key,
                 source_hint="夜间自动沉淀",
                 ingest_meta={
+                    "loop_channel": "curate",
                     "curator_thread_id": tid,
                     "intent": intent,
                     "target_wiki_id": target_wiki_id,

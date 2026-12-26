@@ -40,6 +40,8 @@ interface WikiSidebarProps {
   onRefreshTree: () => void
   onOpenSettings: (initialTab?: 'backends' | 'routing' | 'filings' | 'wikis') => void
   onCloseMobile?: () => void
+  wikiViewMode?: 'directory' | 'cards'
+  onChangeWikiViewMode?: (mode: 'directory' | 'cards') => void
 }
 
 function filterTreeNodes(nodes: WikiTreeNode[], q: string): WikiTreeNode[] {
@@ -163,6 +165,8 @@ export function WikiSidebar({
   onRefreshTree,
   onOpenSettings,
   onCloseMobile,
+  wikiViewMode = 'directory',
+  onChangeWikiViewMode,
 }: WikiSidebarProps) {
   const [filterText, setFilterText] = useState('')
   const [filingFilter, setFilingFilter] = useState('')
@@ -281,6 +285,34 @@ export function WikiSidebar({
                 ⌘K
               </kbd>
             </button>
+
+            {onChangeWikiViewMode && (
+              <div
+                className="grid grid-cols-2 gap-1 rounded-lg border p-0.5 text-[11px]"
+                style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => onChangeWikiViewMode('directory')}
+                  className={`rounded-md py-1 font-semibold transition-colors ${
+                    wikiViewMode === 'directory' ? 'text-white' : 'opacity-65 hover:opacity-100'
+                  }`}
+                  style={wikiViewMode === 'directory' ? { backgroundColor: 'var(--wd-accent)' } : undefined}
+                >
+                  📖 目录精读
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeWikiViewMode('cards')}
+                  className={`rounded-md py-1 font-semibold transition-colors ${
+                    wikiViewMode === 'cards' ? 'text-white' : 'opacity-65 hover:opacity-100'
+                  }`}
+                  style={wikiViewMode === 'cards' ? { backgroundColor: 'var(--wd-accent)' } : undefined}
+                >
+                  🗂️ 主题卡片
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Tree Scroll Area */}

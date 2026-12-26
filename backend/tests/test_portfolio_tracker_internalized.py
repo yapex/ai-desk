@@ -38,7 +38,7 @@ def test_schema_migration_v10_creates_portfolio_tracker_tables(
     con = sqlite3.connect(str(cfg.db_path))
     try:
         vers = [r[0] for r in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert vers == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert vers == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"tracking_items", "tracking_assumptions", "tracking_price_lines"}.issubset(tables)
         cols = {r[1] for r in con.execute("PRAGMA table_info(tracked_companies)").fetchall()}

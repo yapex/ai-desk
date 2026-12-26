@@ -22,15 +22,26 @@ import type {
   FilingScanJob,
   InboxBatchAction,
   InboxBatchResponse,
+  InboxChannel,
+  InboxChannelCounts,
   InboxDoc,
   InboxIngestOverrides,
   InboxIngestPlan,
   InboxReviewStatus,
   InboxStatusCounts,
+  InboxTriageResult,
   IrDownloadJob,
   IrSuggestion,
+  KnowledgeCardItemData,
+  KnowledgeCardNote,
+  KnowledgeCardVerdict,
+  KnowledgeQuestionItem,
   LLMProfileInput,
   LLMTaskRoutes,
+  LoopJobKey,
+  LoopJobRunRecord,
+  LoopSchedulerPrefs,
+  LoopSchedulerStatusResponse,
   PageMaterialsResponse,
   PiAgentConfig,
   QACitation,
@@ -54,6 +65,7 @@ import type {
   VicItemDetail,
   VicScreenJob,
   WikiActivityResponse,
+  WikiCardsResponse,
   WikiPageData,
   WikiProfile,
   WikiSearchResponse,
@@ -1040,5 +1052,234 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
+    }),
+
+  // ---------- Knowledge OS v2.0 (Phase 1–3) ----------
+
+  listInboxDocsByChannel: (params?: {
+    limit?: number
+    q?: string
+    status?: 'all' | InboxReviewStatus
+    channel?: 'all' | InboxChannel
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.limit) q.set('limit', String(params.limit))
+    if (params?.q) q.set('q', params.q)
+    if (params?.status) q.set('status', params.status)
+    if (params?.channel) q.set('channel', params.channel)
+    return reqJson<{
+      documents: InboxDoc[]
+      counts: InboxStatusCounts
+      channel_counts: InboxChannelCounts
+      history_limit: number
+      retention_limit: number
+    }>(`/api/docs?${q.toString()}`)
+  },
+
+  triageInboxDoc: (docId: string, wikiId = '') =>
+    reqJson<{ doc: InboxDoc; triage: InboxTriageResult }>(
+      `/api/docs/${encodeURIComponent(docId)}/triage`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wiki_id: wikiId }),
+      }
+    ),
+
+  listInboxDocNotes: (docId: string, status = '') => {
+    const q = status ? `?status=${encodeURIComponent(status)}` : ''
+    return reqJson<{ notes: KnowledgeCardNote[] }>(
+      `/api/docs/${encodeURIComponent(docId)}/notes${q}`
+    )
+  },
+
+  addInboxDocNote: (
+    docId: string,
+    payload: { note_kind?: 'append' | 'counter'; content: string; wiki_id?: string }
+  ) =>
+    reqJson<{ note: KnowledgeCardNote }>(`/api/docs/${encodeURIComponent(docId)}/notes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        note_kind: payload.note_kind || 'append',
+        content: payload.content,
+        wiki_id: payload.wiki_id || '',
+      }),
+    }),
+
+  getWikiCards: (
+    wikiId: string,
+    params?: {
+      include_linked?: boolean
+      cluster?: string
+      kind?: string
+      verdict?: string
+      sort?: 'outlet' | 'recent' | 'dormant'
+      q?: string
+      limit?: number
+    }
+  ) => {
+    const q = new URLSearchParams()
+    if (params?.include_linked !== undefined) q.set('include_linked', String(params.include_linked))
+    if (params?.cluster) q.set('cluster', params.cluster)
+    if (params?.kind) q.set('kind', params.kind)
+    if (params?.verdict) q.set('verdict', params.verdict)
+    if (params?.sort) q.set('sort', params.sort)
+    if (params?.q) q.set('q', params.q)
+    if (params?.limit) q.set('limit', String(params.limit))
+    return reqJson<WikiCardsResponse>(
+      `/api/wiki/${encodeURIComponent(wikiId)}/cards?${q.toString()}`
+    )
+  },
+
+  getRelatedWikiCards: (wikiId: string, relPath: string, limit = 8) =>
+    reqJson<{ related: KnowledgeCardItemData[] }>(
+      `/api/wiki/${encodeURIComponent(wikiId)}/cards/related?rel_path=${encodeURIComponent(relPath)}&limit=${limit}`
+    ),
+
+  patchWikiCardState: (
+    wikiId: string,
+    payload: {
+      rel_path: string
+      verdict?: KnowledgeCardVerdict
+      topic_cluster?: string
+      summary_override?: string
+      increment_manual_use?: boolean
+      used_target?: string
+    }
+  ) =>
+    reqJson<{ state: Record<string, unknown> }>(
+      `/api/wiki/${encodeURIComponent(wikiId)}/cards/state`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  listWikiCardNotes: (wikiId: string, relPath: string, status = '') => {
+    const q = new URLSearchParams({ rel_path: relPath })
+    if (status) q.set('status', status)
+    return reqJson<{ notes: KnowledgeCardNote[] }>(
+      `/api/wiki/${encodeURIComponent(wikiId)}/cards/notes?${q.toString()}`
+    )
+  },
+
+  addWikiCardNote: (
+    wikiId: string,
+    payload: { rel_path: string; note_kind?: 'append' | 'counter'; content: string }
+  ) =>
+    reqJson<{ note: KnowledgeCardNote }>(`/api/wiki/${encodeURIComponent(wikiId)}/cards/notes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rel_path: payload.rel_path,
+        note_kind: payload.note_kind || 'append',
+        content: payload.content,
+      }),
+    }),
+
+  promoteWikiCardNotes: (wikiId: string, relPath: string) =>
+    reqJson<{ doc: InboxDoc; promoted_count: number }>(
+      `/api/wiki/${encodeURIComponent(wikiId)}/cards/promote-notes`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rel_path: relPath }),
+      }
+    ),
+
+  archiveWikiSpark: (wikiId: string, relPath: string) =>
+    reqJson<{ archived_path: string; state: Record<string, unknown> }>(
+      `/api/wiki/${encodeURIComponent(wikiId)}/cards/archive-spark`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rel_path: relPath }),
+      }
+    ),
+
+  runCounterArgument: (payload: {
+    scope_type: 'wiki' | 'inbox'
+    wiki_id: string
+    target_id: string
+    quote?: string
+  }) =>
+    reqJson<{
+      note: KnowledgeCardNote
+      suggested_question: string
+      evidence: { rel_path: string; title: string; wiki_id: string }[]
+    }>('/api/loop/counter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listLoopQuestions: (status = '') => {
+    const q = status ? `?status=${encodeURIComponent(status)}` : ''
+    return reqJson<{ questions: KnowledgeQuestionItem[] }>(`/api/loop/questions${q}`)
+  },
+
+  createLoopQuestion: (payload: {
+    title: string
+    detail?: string
+    company?: string
+    topic_cluster?: string
+    source_type?: string
+    source_ref?: string
+  }) =>
+    reqJson<{ question: KnowledgeQuestionItem }>('/api/loop/questions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  patchLoopQuestion: (
+    questionId: string,
+    payload: Partial<{
+      title: string
+      detail: string
+      status: 'open' | 'answered' | 'archived'
+      company: string
+      topic_cluster: string
+      answer_note: string
+    }>
+  ) =>
+    reqJson<{ question: KnowledgeQuestionItem }>(
+      `/api/loop/questions/${encodeURIComponent(questionId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  extractLoopQuestions: (wikiId = 'yapex_ob') =>
+    reqJson<{ created_count: number; questions: KnowledgeQuestionItem[] }>(
+      '/api/loop/questions/extract',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wiki_id: wikiId }),
+      }
+    ),
+
+  getLoopScheduler: () => reqJson<LoopSchedulerStatusResponse>('/api/loop/scheduler'),
+
+  updateLoopScheduler: (payload: {
+    enabled?: boolean
+    target_wiki_id?: string
+    cooldown_days?: number
+    jobs?: Partial<Record<LoopJobKey, Partial<LoopSchedulerPrefs['jobs'][LoopJobKey]>>>
+  }) =>
+    reqJson<LoopSchedulerStatusResponse>('/api/loop/scheduler', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  runLoopJobNow: (jobKey: LoopJobKey) =>
+    reqJson<{ run: LoopJobRunRecord }>(`/api/loop/jobs/${encodeURIComponent(jobKey)}/run`, {
+      method: 'POST',
     }),
 }

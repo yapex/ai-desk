@@ -26,6 +26,7 @@ from ..writeback import (
     run_wiki_lint,
 )
 from .common import (
+    collect_inline_inbox_notes_markdown,
     collect_qa_notes_markdown,
     format_entity_sources,
     inbox_source_ref,
@@ -287,6 +288,8 @@ async def execute_inbox_ingest(
             raw_body = (inbox.read_source_markdown(doc_id) or inbox.read_context_text(doc_id) or doc["title"]).strip()
             if include_qa_notes:
                 raw_body = f"{raw_body}{collect_qa_notes_markdown(store, doc_id)}".strip()
+            else:
+                raw_body = f"{raw_body}{collect_inline_inbox_notes_markdown(store, doc_id)}".strip()
             full_plan = plan_single_doc_auto(doc, wiki, adapter, raw_body, overrides=overrides)
             full_plan["to_write"][0]["markdown"] = _strip_frontmatter_clean(raw_body) or raw_body
 
@@ -456,6 +459,27 @@ async def execute_inbox_ingest(
                     run_id=updated_run["id"],
                     target_paths=primary_outputs or ordered_targets,
                 )
+                store.mark_knowledge_card_notes_status(
+                    scope_type="inbox",
+                    target_id=doc_id,
+                    from_status="open",
+                    to_status="merged",
+                )
+                meta_dict = doc.get("ingest_meta") or {}
+                triage_obj = meta_dict.get("triage") if isinstance(meta_dict, dict) else None
+                matched_qs = []
+                if isinstance(triage_obj, dict):
+                    for q in triage_obj.get("matched_questions") or []:
+                        if isinstance(q, dict) and q.get("id"):
+                            matched_qs.append(str(q["id"]))
+                        elif isinstance(q, str) and q.strip():
+                            matched_qs.append(q.strip())
+                if isinstance(meta_dict, dict):
+                    for qid in meta_dict.get("matched_question_ids") or []:
+                        if str(qid).strip() and str(qid).strip() not in matched_qs:
+                            matched_qs.append(str(qid).strip())
+                for qid in matched_qs:
+                    store.update_knowledge_question(qid, add_linked_doc=doc_id)
             return {
                 "doc": updated_doc,
                 "run": updated_run,

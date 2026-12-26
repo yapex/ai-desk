@@ -255,7 +255,84 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
         "qa_threads",
         lambda c: _migrate_v10_portfolio_tracker(c),
     ),
+    (
+        11,
+        "knowledge_loop_tables",
+        "qa_threads",
+        lambda c: _migrate_v11_knowledge_loop(c),
+    ),
 )
+
+
+def _migrate_v11_knowledge_loop(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_card_states (
+            wiki_id TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            verdict TEXT NOT NULL DEFAULT 'normal',
+            topic_cluster TEXT NOT NULL DEFAULT '',
+            summary_override TEXT NOT NULL DEFAULT '',
+            manual_use_count INTEGER NOT NULL DEFAULT 0,
+            rag_hit_count INTEGER NOT NULL DEFAULT 0,
+            used_targets_json TEXT NOT NULL DEFAULT '[]',
+            last_sprouted_at TEXT NOT NULL DEFAULT '',
+            last_used_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (wiki_id, rel_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_kcard_states_wiki_verdict
+        ON knowledge_card_states(wiki_id, verdict);
+
+        CREATE TABLE IF NOT EXISTS knowledge_card_notes (
+            id TEXT PRIMARY KEY,
+            scope_type TEXT NOT NULL,
+            wiki_id TEXT NOT NULL DEFAULT '',
+            target_id TEXT NOT NULL,
+            note_kind TEXT NOT NULL,
+            content TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_kcard_notes_target
+        ON knowledge_card_notes(scope_type, target_id, status, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS knowledge_questions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL DEFAULT 'manual',
+            source_ref TEXT NOT NULL DEFAULT '',
+            company TEXT NOT NULL DEFAULT '',
+            topic_cluster TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            linked_docs_json TEXT NOT NULL DEFAULT '[]',
+            answer_note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_kquestions_status
+        ON knowledge_questions(status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS loop_job_runs (
+            id TEXT PRIMARY KEY,
+            job_key TEXT NOT NULL,
+            trigger TEXT NOT NULL DEFAULT 'manual',
+            run_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'done',
+            summary TEXT NOT NULL DEFAULT '',
+            created_count INTEGER NOT NULL DEFAULT 0,
+            items_json TEXT NOT NULL DEFAULT '[]',
+            error TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL,
+            finished_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_loop_job_runs_job_date
+        ON loop_job_runs(job_key, run_date DESC, started_at DESC);
+        """
+    )
 
 
 def _migrate_v10_portfolio_tracker(conn: sqlite3.Connection) -> None:

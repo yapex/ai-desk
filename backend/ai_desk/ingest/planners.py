@@ -222,7 +222,10 @@ def plan_single_doc_auto(
         page_type = str(ov.get("page_type") or meta.get("page_type") or "research").strip()
 
     category = str(ov.get("category") or meta.get("category") or "精读").strip()
-    target_name = _sanitize_filename(str(ov.get("target_name") or title), fallback=title)
+    target_name = _sanitize_filename(
+        str(ov.get("target_name") or meta.get("target_name") or title),
+        fallback=title,
+    )
     summary = str(ov.get("summary") or meta.get("summary") or "").strip()
 
     if adapter in ("yapex_ob", "native_wiki") and default_intent == "raw" and page_type == "mp":

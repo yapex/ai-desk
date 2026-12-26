@@ -3237,3 +3237,612 @@ class DeskStore:
                 (code,),
             )
             return cur.rowcount > 0
+
+    # ---------- Knowledge OS v2.0 (Phase 1–3) ----------
+
+    @staticmethod
+    def _default_loop_scheduler_prefs() -> dict[str, Any]:
+        return {
+            "enabled": False,
+            "target_wiki_id": "yapex_ob",
+            "cooldown_days": 90,
+            "jobs": {
+                "daily_sprout": {
+                    "enabled": False,
+                    "time": "07:30",
+                    "max_items": 1,
+                    "last_run_date": "",
+                },
+                "nightly_curate": {
+                    "enabled": False,
+                    "time": "03:30",
+                    "max_items": 5,
+                    "last_run_date": "",
+                },
+                "cluster_mature": {
+                    "enabled": False,
+                    "time": "04:00",
+                    "max_items": 1,
+                    "last_run_date": "",
+                },
+                "conflict_scan": {
+                    "enabled": False,
+                    "time": "04:30",
+                    "max_items": 2,
+                    "last_run_date": "",
+                },
+            },
+        }
+
+    @classmethod
+    def _sanitize_loop_scheduler_prefs(cls, raw: dict[str, Any] | None) -> dict[str, Any]:
+        base = cls._default_loop_scheduler_prefs()
+        if not isinstance(raw, dict):
+            return base
+        if "enabled" in raw:
+            base["enabled"] = bool(raw["enabled"])
+        twid = str(raw.get("target_wiki_id") or base["target_wiki_id"]).strip()
+        if twid:
+            base["target_wiki_id"] = twid
+        if "cooldown_days" in raw:
+            try:
+                base["cooldown_days"] = max(1, min(int(raw["cooldown_days"]), 365))
+            except (TypeError, ValueError):
+                pass
+        raw_jobs = raw.get("jobs")
+        if isinstance(raw_jobs, dict):
+            for key, default_cfg in base["jobs"].items():
+                patch = raw_jobs.get(key)
+                if not isinstance(patch, dict):
+                    continue
+                if "enabled" in patch:
+                    default_cfg["enabled"] = bool(patch["enabled"])
+                if "time" in patch and isinstance(patch["time"], str):
+                    m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", patch["time"].strip())
+                    if m:
+                        default_cfg["time"] = f"{m.group(1)}:{m.group(2)}"
+                if "max_items" in patch:
+                    try:
+                        default_cfg["max_items"] = max(1, min(int(patch["max_items"]), 20))
+                    except (TypeError, ValueError):
+                        pass
+                if "last_run_date" in patch and isinstance(patch["last_run_date"], str):
+                    default_cfg["last_run_date"] = patch["last_run_date"].strip()[:10]
+        return base
+
+    def get_loop_scheduler_prefs(self) -> dict[str, Any]:
+        raw = self.get_setting("loop_scheduler_prefs", {})
+        return self._sanitize_loop_scheduler_prefs(raw if isinstance(raw, dict) else {})
+
+    def save_loop_scheduler_prefs(self, patch: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_loop_scheduler_prefs()
+        if isinstance(patch, dict):
+            for key in ("enabled", "target_wiki_id", "cooldown_days"):
+                if key in patch and patch[key] is not None:
+                    current[key] = patch[key]
+            if isinstance(patch.get("jobs"), dict):
+                jobs_copy = {k: dict(v) for k, v in current["jobs"].items()}
+                for jk, jv in patch["jobs"].items():
+                    if jk in jobs_copy and isinstance(jv, dict):
+                        for fk, fv in jv.items():
+                            if fv is not None:
+                                jobs_copy[jk][fk] = fv
+                current["jobs"] = jobs_copy
+        clean = self._sanitize_loop_scheduler_prefs(current)
+        self.set_setting("loop_scheduler_prefs", clean)
+        return clean
+
+    @staticmethod
+    def _serialize_card_state(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        try:
+            used_targets = json.loads(r.get("used_targets_json") or "[]")
+            if not isinstance(used_targets, list):
+                used_targets = []
+        except (TypeError, json.JSONDecodeError):
+            used_targets = []
+        return {
+            "wiki_id": str(r["wiki_id"]),
+            "rel_path": str(r["rel_path"]),
+            "verdict": str(r.get("verdict") or "normal"),
+            "topic_cluster": str(r.get("topic_cluster") or ""),
+            "summary_override": str(r.get("summary_override") or ""),
+            "manual_use_count": int(r.get("manual_use_count") or 0),
+            "rag_hit_count": int(r.get("rag_hit_count") or 0),
+            "used_targets": [str(x) for x in used_targets if str(x).strip()],
+            "last_sprouted_at": str(r.get("last_sprouted_at") or ""),
+            "last_used_at": str(r.get("last_used_at") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+
+    def get_knowledge_card_state(self, wiki_id: str, rel_path: str) -> dict[str, Any] | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM knowledge_card_states WHERE wiki_id = ? AND rel_path = ?",
+                (wiki_id.strip(), rel_path.strip()),
+            ).fetchone()
+        return self._serialize_card_state(row) if row is not None else None
+
+    def list_knowledge_card_states(self, wiki_id: str = "") -> dict[tuple[str, str], dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            if wiki_id.strip():
+                rows = conn.execute(
+                    "SELECT * FROM knowledge_card_states WHERE wiki_id = ?",
+                    (wiki_id.strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM knowledge_card_states").fetchall()
+        return {(str(r["wiki_id"]), str(r["rel_path"])): self._serialize_card_state(r) for r in rows}
+
+    def upsert_knowledge_card_state(
+        self,
+        *,
+        wiki_id: str,
+        rel_path: str,
+        verdict: str | None = None,
+        topic_cluster: str | None = None,
+        summary_override: str | None = None,
+        increment_manual_use: bool = False,
+        increment_rag_hit: bool = False,
+        used_target: str = "",
+        last_sprouted_at: str | None = None,
+    ) -> dict[str, Any]:
+        wid = wiki_id.strip()
+        rp = rel_path.strip()
+        if not wid or not rp:
+            raise ValueError("wiki_id and rel_path are required")
+        valid_verdicts = {"normal", "useful", "dismissed"}
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM knowledge_card_states WHERE wiki_id = ? AND rel_path = ?",
+                (wid, rp),
+            ).fetchone()
+            cur = self._serialize_card_state(row) if row is not None else {
+                "wiki_id": wid,
+                "rel_path": rp,
+                "verdict": "normal",
+                "topic_cluster": "",
+                "summary_override": "",
+                "manual_use_count": 0,
+                "rag_hit_count": 0,
+                "used_targets": [],
+                "last_sprouted_at": "",
+                "last_used_at": "",
+                "updated_at": now,
+            }
+            if verdict is not None:
+                v_clean = verdict.strip().lower()
+                if v_clean not in valid_verdicts:
+                    raise ValueError(f"Unsupported card verdict: {verdict}")
+                cur["verdict"] = v_clean
+            if topic_cluster is not None:
+                cur["topic_cluster"] = topic_cluster.strip()[:60]
+            if summary_override is not None:
+                cur["summary_override"] = summary_override.strip()[:400]
+            if increment_manual_use:
+                cur["manual_use_count"] = int(cur["manual_use_count"]) + 1
+                cur["last_used_at"] = now
+            if increment_rag_hit:
+                cur["rag_hit_count"] = int(cur["rag_hit_count"]) + 1
+                cur["last_used_at"] = now
+            ut = (used_target or "").strip()[:60]
+            if ut:
+                targets = list(cur["used_targets"])
+                if ut not in targets:
+                    targets.append(ut)
+                cur["used_targets"] = targets[:20]
+            if last_sprouted_at is not None:
+                cur["last_sprouted_at"] = last_sprouted_at.strip()[:32]
+            conn.execute(
+                """
+                INSERT INTO knowledge_card_states (
+                    wiki_id, rel_path, verdict, topic_cluster, summary_override,
+                    manual_use_count, rag_hit_count, used_targets_json,
+                    last_sprouted_at, last_used_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(wiki_id, rel_path) DO UPDATE SET
+                    verdict = excluded.verdict,
+                    topic_cluster = excluded.topic_cluster,
+                    summary_override = excluded.summary_override,
+                    manual_use_count = excluded.manual_use_count,
+                    rag_hit_count = excluded.rag_hit_count,
+                    used_targets_json = excluded.used_targets_json,
+                    last_sprouted_at = excluded.last_sprouted_at,
+                    last_used_at = excluded.last_used_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    wid,
+                    rp,
+                    cur["verdict"],
+                    cur["topic_cluster"],
+                    cur["summary_override"],
+                    cur["manual_use_count"],
+                    cur["rag_hit_count"],
+                    json.dumps(cur["used_targets"], ensure_ascii=False),
+                    cur["last_sprouted_at"],
+                    cur["last_used_at"],
+                    now,
+                ),
+            )
+            fresh = conn.execute(
+                "SELECT * FROM knowledge_card_states WHERE wiki_id = ? AND rel_path = ?",
+                (wid, rp),
+            ).fetchone()
+        return self._serialize_card_state(fresh)
+
+    @staticmethod
+    def _serialize_card_note(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        try:
+            meta = json.loads(r.get("meta_json") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except (TypeError, json.JSONDecodeError):
+            meta = {}
+        return {
+            "id": str(r["id"]),
+            "scope_type": str(r["scope_type"]),
+            "wiki_id": str(r.get("wiki_id") or ""),
+            "target_id": str(r["target_id"]),
+            "note_kind": str(r["note_kind"]),
+            "content": str(r["content"]),
+            "status": str(r.get("status") or "open"),
+            "meta": meta,
+            "created_at": str(r["created_at"]),
+            "updated_at": str(r["updated_at"]),
+        }
+
+    def add_knowledge_card_note(
+        self,
+        *,
+        scope_type: str,
+        target_id: str,
+        note_kind: str,
+        content: str,
+        wiki_id: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        st = scope_type.strip().lower()
+        if st not in ("wiki", "inbox"):
+            raise ValueError(f"Unsupported scope_type: {scope_type}")
+        nk = note_kind.strip().lower()
+        if nk not in ("append", "counter"):
+            raise ValueError(f"Unsupported note_kind: {note_kind}")
+        body = (content or "").strip()
+        if not body:
+            raise ValueError("Note content cannot be empty")
+        nid = f"kcn-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO knowledge_card_notes (
+                    id, scope_type, wiki_id, target_id, note_kind,
+                    content, status, meta_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                """,
+                (
+                    nid,
+                    st,
+                    wiki_id.strip(),
+                    target_id.strip(),
+                    nk,
+                    body[:8000],
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM knowledge_card_notes WHERE id = ?", (nid,)).fetchone()
+        return self._serialize_card_note(row)
+
+    def list_knowledge_card_notes(
+        self,
+        *,
+        scope_type: str = "",
+        wiki_id: str = "",
+        target_id: str = "",
+        status: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope_type.strip():
+            clauses.append("scope_type = ?")
+            params.append(scope_type.strip().lower())
+        if wiki_id.strip():
+            clauses.append("wiki_id = ?")
+            params.append(wiki_id.strip())
+        if target_id.strip():
+            clauses.append("target_id = ?")
+            params.append(target_id.strip())
+        if status.strip():
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 500)))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM knowledge_card_notes {where} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [self._serialize_card_note(r) for r in rows]
+
+    def mark_knowledge_card_notes_status(
+        self,
+        *,
+        note_ids: list[str] | None = None,
+        scope_type: str = "",
+        target_id: str = "",
+        wiki_id: str = "",
+        from_status: str = "open",
+        to_status: str = "merged",
+    ) -> int:
+        if to_status not in ("open", "merged", "archived"):
+            raise ValueError(f"Unsupported note status: {to_status}")
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            if note_ids:
+                cleaned = [str(x).strip() for x in note_ids if str(x).strip()]
+                if not cleaned:
+                    return 0
+                ph = ",".join("?" for _ in cleaned)
+                cur = conn.execute(
+                    f"UPDATE knowledge_card_notes SET status = ?, updated_at = ? WHERE id IN ({ph})",
+                    tuple([to_status, now, *cleaned]),
+                )
+                return int(cur.rowcount or 0)
+            clauses = ["status = ?"]
+            params: list[Any] = [from_status]
+            if scope_type.strip():
+                clauses.append("scope_type = ?")
+                params.append(scope_type.strip().lower())
+            if target_id.strip():
+                clauses.append("target_id = ?")
+                params.append(target_id.strip())
+            if wiki_id.strip():
+                clauses.append("wiki_id = ?")
+                params.append(wiki_id.strip())
+            cur = conn.execute(
+                f"UPDATE knowledge_card_notes SET status = ?, updated_at = ? WHERE {' AND '.join(clauses)}",
+                tuple([to_status, now, *params]),
+            )
+            return int(cur.rowcount or 0)
+
+    @staticmethod
+    def _serialize_question(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        try:
+            linked_docs = json.loads(r.get("linked_docs_json") or "[]")
+            if not isinstance(linked_docs, list):
+                linked_docs = []
+        except (TypeError, json.JSONDecodeError):
+            linked_docs = []
+        return {
+            "id": str(r["id"]),
+            "title": str(r["title"]),
+            "detail": str(r.get("detail") or ""),
+            "source_type": str(r.get("source_type") or "manual"),
+            "source_ref": str(r.get("source_ref") or ""),
+            "company": str(r.get("company") or ""),
+            "topic_cluster": str(r.get("topic_cluster") or ""),
+            "status": str(r.get("status") or "open"),
+            "linked_docs": [str(x) for x in linked_docs if str(x).strip()],
+            "answer_note": str(r.get("answer_note") or ""),
+            "created_at": str(r["created_at"]),
+            "updated_at": str(r["updated_at"]),
+        }
+
+    def create_knowledge_question(
+        self,
+        *,
+        title: str,
+        detail: str = "",
+        source_type: str = "manual",
+        source_ref: str = "",
+        company: str = "",
+        topic_cluster: str = "",
+    ) -> dict[str, Any]:
+        t = (title or "").strip()[:200]
+        if not t:
+            raise ValueError("Question title cannot be empty")
+        qid = f"kq-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO knowledge_questions (
+                    id, title, detail, source_type, source_ref, company,
+                    topic_cluster, status, linked_docs_json, answer_note,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '[]', '', ?, ?)
+                """,
+                (
+                    qid,
+                    t,
+                    (detail or "").strip()[:2000],
+                    (source_type or "manual").strip()[:32],
+                    (source_ref or "").strip()[:200],
+                    (company or "").strip()[:60],
+                    (topic_cluster or "").strip()[:60],
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM knowledge_questions WHERE id = ?", (qid,)).fetchone()
+        return self._serialize_question(row)
+
+    def get_knowledge_question(self, question_id: str) -> dict[str, Any] | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM knowledge_questions WHERE id = ?",
+                (question_id.strip(),),
+            ).fetchone()
+        return self._serialize_question(row) if row is not None else None
+
+    def list_knowledge_questions(self, *, status: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        st = (status or "").strip().lower()
+        params: list[Any] = []
+        where = ""
+        if st in ("open", "answered", "archived"):
+            where = "WHERE status = ?"
+            params.append(st)
+        params.append(max(1, min(int(limit), 300)))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM knowledge_questions {where} ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [self._serialize_question(r) for r in rows]
+
+    def update_knowledge_question(
+        self,
+        question_id: str,
+        *,
+        title: str | None = None,
+        detail: str | None = None,
+        status: str | None = None,
+        company: str | None = None,
+        topic_cluster: str | None = None,
+        answer_note: str | None = None,
+        add_linked_doc: str = "",
+    ) -> dict[str, Any] | None:
+        qid = question_id.strip()
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM knowledge_questions WHERE id = ?", (qid,)).fetchone()
+            if row is None:
+                return None
+            cur = self._serialize_question(row)
+            if title is not None and title.strip():
+                cur["title"] = title.strip()[:200]
+            if detail is not None:
+                cur["detail"] = detail.strip()[:2000]
+            if status is not None:
+                st = status.strip().lower()
+                if st not in ("open", "answered", "archived"):
+                    raise ValueError(f"Unsupported question status: {status}")
+                cur["status"] = st
+            if company is not None:
+                cur["company"] = company.strip()[:60]
+            if topic_cluster is not None:
+                cur["topic_cluster"] = topic_cluster.strip()[:60]
+            if answer_note is not None:
+                cur["answer_note"] = answer_note.strip()[:2000]
+            doc_id = (add_linked_doc or "").strip()
+            if doc_id and doc_id not in cur["linked_docs"]:
+                cur["linked_docs"].append(doc_id)
+                cur["linked_docs"] = cur["linked_docs"][-30:]
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE knowledge_questions
+                SET title = ?, detail = ?, status = ?, company = ?,
+                    topic_cluster = ?, answer_note = ?, linked_docs_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    cur["title"],
+                    cur["detail"],
+                    cur["status"],
+                    cur["company"],
+                    cur["topic_cluster"],
+                    cur["answer_note"],
+                    json.dumps(cur["linked_docs"], ensure_ascii=False),
+                    now,
+                    qid,
+                ),
+            )
+            fresh = conn.execute("SELECT * FROM knowledge_questions WHERE id = ?", (qid,)).fetchone()
+        return self._serialize_question(fresh)
+
+    def create_loop_job_run(
+        self,
+        *,
+        job_key: str,
+        trigger: str,
+        run_date: str,
+        status: str,
+        summary: str,
+        created_count: int = 0,
+        items: list[dict[str, Any]] | None = None,
+        error: str = "",
+        started_at: str = "",
+    ) -> dict[str, Any]:
+        rid = f"lrun-{uuid.uuid4().hex[:10]}"
+        finished = utc_now_iso()
+        started = started_at or finished
+        item_list = items if isinstance(items, list) else []
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO loop_job_runs (
+                    id, job_key, trigger, run_date, status, summary,
+                    created_count, items_json, error, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    job_key.strip(),
+                    trigger.strip(),
+                    run_date.strip()[:10],
+                    status.strip(),
+                    (summary or "")[:500],
+                    int(created_count),
+                    json.dumps(item_list, ensure_ascii=False),
+                    (error or "")[:500],
+                    started,
+                    finished,
+                ),
+            )
+        return {
+            "id": rid,
+            "job_key": job_key.strip(),
+            "trigger": trigger.strip(),
+            "run_date": run_date.strip()[:10],
+            "status": status.strip(),
+            "summary": (summary or "")[:500],
+            "created_count": int(created_count),
+            "items": item_list,
+            "error": (error or "")[:500],
+            "started_at": started,
+            "finished_at": finished,
+        }
+
+    def list_loop_job_runs(self, *, job_key: str = "", limit: int = 30) -> list[dict[str, Any]]:
+        params: list[Any] = []
+        where = ""
+        if job_key.strip():
+            where = "WHERE job_key = ?"
+            params.append(job_key.strip())
+        params.append(max(1, min(int(limit), 100)))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM loop_job_runs {where} ORDER BY started_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                items = json.loads(r["items_json"] or "[]")
+                if not isinstance(items, list):
+                    items = []
+            except (TypeError, json.JSONDecodeError):
+                items = []
+            out.append(
+                {
+                    "id": str(r["id"]),
+                    "job_key": str(r["job_key"]),
+                    "trigger": str(r["trigger"]),
+                    "run_date": str(r["run_date"]),
+                    "status": str(r["status"]),
+                    "summary": str(r["summary"] or ""),
+                    "created_count": int(r["created_count"] or 0),
+                    "items": items,
+                    "error": str(r["error"] or ""),
+                    "started_at": str(r["started_at"]),
+                    "finished_at": str(r["finished_at"]),
+                }
+            )
+        return out

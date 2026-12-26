@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { CURRENT_APP_BUILD, checkForAppUpdate } from '../utils/pwaUpdate'
+import { LoopSchedulerSection } from './LoopSchedulerSection'
 import type {
   AgentAuthStatus,
   AppConfig,
@@ -1936,6 +1937,8 @@ export function SettingsModal({
                   </div>
                 )}
               </section>
+
+              <LoopSchedulerSection wikis={wikis} onMessage={setMessage} />
             </div>
           )}
         </div>
