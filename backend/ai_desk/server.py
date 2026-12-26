@@ -104,6 +104,7 @@ from .pi_invest_agent import PiBridgeError, ask_via_pi
 from .research_orchestrator import ResearchOrchestrator
 from .vic_catalog import build_vic_catalog, read_vic_item_detail
 from .vic_screener import VicScreenLlmFn, VicScreenManager
+from .wiki_activity import collect_wiki_activity
 from .wiki_engine import run_wiki_cli
 from .qa_visuals import (
     VISUAL_ID_RE,
@@ -1486,7 +1487,23 @@ def create_app(
             "cross_wiki_links": cross_wiki_links,
             "is_archived": page.is_archived,
             "is_raw": page.is_raw,
+            "is_entry_page": page.rel_path.lower() == (wiki.get("entry_page") or "index.md").strip().lower(),
         }
+
+    @app.get("/api/wikis/{wiki_id}/activity")
+    async def get_wiki_activity(
+        wiki_id: str,
+        days: int = Query(default=14, ge=1, le=60),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        wiki = _require_wiki(wiki_id)
+        snap = index_mgr.get_snapshot(wiki, force=refresh)
+        return collect_wiki_activity(
+            snap,
+            log_page=str(wiki.get("log_page") or "log.md"),
+            entry_page=str(wiki.get("entry_page") or "index.md"),
+            days=days,
+        )
 
     @app.get("/api/wikis/{wiki_id}/resolve")
     async def resolve_wiki_link(

@@ -21,9 +21,12 @@ import type {
   QAThread,
   ReaderPrefs,
   ReaderTheme,
+  WikiActivityResponse,
   WikiPageData,
 } from '../types'
 import { MarkdownArticle } from './MarkdownArticle'
+import { WikiActivityDashboard } from './WikiActivityDashboard'
+import { isEntryPagePath } from '../utils/wikiActivity'
 
 interface PageViewProps {
   page: WikiPageData | null
@@ -31,6 +34,9 @@ interface PageViewProps {
   error: string | null
   pageThreads: QAThread[]
   materials?: PageMaterialsResponse | null
+  activity?: WikiActivityResponse | null
+  activityLoading?: boolean
+  onRefreshActivity?: () => void
   canGoBack: boolean
   canGoForward: boolean
   prefs: ReaderPrefs
@@ -70,6 +76,9 @@ export function PageView({
   error,
   pageThreads,
   materials,
+  activity,
+  activityLoading = false,
+  onRefreshActivity,
   canGoBack,
   canGoForward,
   prefs,
@@ -527,6 +536,16 @@ export function PageView({
                   </div>
                 )}
               </div>
+
+              {/* Native Activity Dashboard on Wiki Entry Pages */}
+              {(page.is_entry_page || isEntryPagePath(page.rel_path)) && onRefreshActivity && (
+                <WikiActivityDashboard
+                  activity={activity ?? null}
+                  loading={activityLoading}
+                  onRefresh={onRefreshActivity}
+                  onNavigatePage={(relPath) => onNavigatePage(relPath)}
+                />
+              )}
 
               {/* Main Rendered Markdown */}
               <div

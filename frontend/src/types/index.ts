@@ -276,6 +276,39 @@ export interface WikiBacklink {
   snippet: string
   is_archived: boolean
   is_raw: boolean
+  is_entry_page?: boolean
+}
+
+export interface WikiActivityItem {
+  rel_path: string
+  title: string
+  page_type: string
+  folder: string
+  date: string
+  action: 'create' | 'update'
+  is_raw: boolean
+  source: string
+}
+
+export interface WikiActivityDuplicate {
+  rel_path: string
+  title: string
+  kind: 'body_identical' | 'wechat_url'
+  detail: string
+  matches: string[]
+}
+
+export interface WikiActivityResponse {
+  today: string
+  window_days: number
+  window_start: string
+  window_end: string
+  today_total: number
+  recent_total: number
+  today_items: WikiActivityItem[]
+  recent_items: WikiActivityItem[]
+  today_duplicates: WikiActivityDuplicate[]
+  sources_used: string[]
 }
 
 export interface WikiRelatedRef {
@@ -313,6 +346,39 @@ export interface WikiPageData {
   cross_wiki_links?: WikiCrossLink[]
   is_archived: boolean
   is_raw: boolean
+  is_entry_page?: boolean
+}
+
+export interface WikiActivityItem {
+  rel_path: string
+  title: string
+  page_type: string
+  folder: string
+  date: string
+  action: 'create' | 'update'
+  is_raw: boolean
+  source: string
+}
+
+export interface WikiActivityDuplicate {
+  rel_path: string
+  title: string
+  kind: 'body_identical' | 'wechat_url'
+  detail: string
+  matches: string[]
+}
+
+export interface WikiActivityResponse {
+  today: string
+  window_days: number
+  window_start: string
+  window_end: string
+  today_total: number
+  recent_total: number
+  today_items: WikiActivityItem[]
+  recent_items: WikiActivityItem[]
+  today_duplicates: WikiActivityDuplicate[]
+  sources_used: string[]
 }
 
 export interface SearchPageHit {

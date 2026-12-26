@@ -47,6 +47,7 @@ import type {
   VicDigestDetail,
   VicItemDetail,
   VicScreenJob,
+  WikiActivityResponse,
   WikiPageData,
   WikiProfile,
   WikiSearchResponse,
@@ -193,6 +194,13 @@ export const api = {
   getWikiPage: (wikiId: string, path: string) =>
     reqJson<WikiPageData>(
       `/api/wikis/${encodeURIComponent(wikiId)}/page?path=${encodeURIComponent(path)}`
+    ),
+
+  getWikiActivity: (wikiId: string, days = 14, refresh = false) =>
+    reqJson<WikiActivityResponse>(
+      `/api/wikis/${encodeURIComponent(wikiId)}/activity?days=${encodeURIComponent(
+        String(days)
+      )}&refresh=${refresh ? 'true' : 'false'}`
     ),
 
   resolveWikilink: (wikiId: string, target: string, fromPath = '') =>

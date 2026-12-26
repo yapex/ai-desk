@@ -21,6 +21,7 @@ import {
   resolveDefaultIngestWikiId,
   shouldAutoExecuteInboxIngest,
 } from './utils/inboxIngest'
+import { isEntryPagePath } from './utils/wikiActivity'
 import { useEdgeSwipeBack } from './utils/useEdgeSwipeBack'
 import { shouldShowOnboarding } from './utils/onboarding'
 import {
@@ -73,6 +74,7 @@ import type {
   UnifiedModalMode,
   VicCatalogItem,
   VicOpportunityItem,
+  WikiActivityResponse,
   WikiPageData,
   WikiPinnedItem,
   WikiProfile,
@@ -129,6 +131,8 @@ export default function App() {
   const [currentPath, setCurrentPath] = useState<string>('')
   const [pageData, setPageData] = useState<WikiPageData | null>(null)
   const [pageMaterials, setPageMaterials] = useState<PageMaterialsResponse | null>(null)
+  const [pageActivity, setPageActivity] = useState<WikiActivityResponse | null>(null)
+  const [activityLoading, setActivityLoading] = useState(false)
   const [pageLoading, setPageLoading] = useState(false)
   const [pageError, setPageError] = useState<string | null>(null)
 
@@ -170,6 +174,7 @@ export default function App() {
   activeWikiIdRef.current = activeWikiId
   const mainRef = useRef<HTMLElement>(null)
   const pageReqSeqRef = useRef(0)
+  const activityReqSeqRef = useRef(0)
   const filingReqSeqRef = useRef(0)
 
   const [inboxDocs, setInboxDocs] = useState<InboxDoc[]>([])
@@ -433,6 +438,27 @@ export default function App() {
     })
   }, [])
 
+  const loadWikiActivity = useCallback(async (wikiId: string, refresh = false) => {
+    if (!wikiId) return
+    const actSeq = ++activityReqSeqRef.current
+    setActivityLoading(true)
+    try {
+      const act = await api.getWikiActivity(wikiId, 14, refresh)
+      if (actSeq === activityReqSeqRef.current) {
+        setPageActivity(act)
+      }
+    } catch (err) {
+      console.warn('加载知识库产出动态失败', err)
+      if (actSeq === activityReqSeqRef.current) {
+        setPageActivity(null)
+      }
+    } finally {
+      if (actSeq === activityReqSeqRef.current) {
+        setActivityLoading(false)
+      }
+    }
+  }, [])
+
   const openWikiPage = useCallback(
     async (
       wikiId: string,
@@ -449,6 +475,16 @@ export default function App() {
         setPageData(data)
         setCurrentPath(data.rel_path)
         setPageMaterials(null)
+        const entryHint =
+          wikis.find((w) => w.id === wikiId)?.entry_page || 'index.md'
+        if (data.is_entry_page || isEntryPagePath(data.rel_path, entryHint)) {
+          setPageActivity(null)
+          void loadWikiActivity(wikiId, false)
+        } else {
+          activityReqSeqRef.current += 1
+          setPageActivity(null)
+          setActivityLoading(false)
+        }
         void api
           .getPageMaterials(wikiId, data.rel_path)
           .then((m) => {
@@ -493,7 +529,7 @@ export default function App() {
         }
       }
     },
-    []
+    [wikis, loadWikiActivity]
   )
 
   const loadWikiTreeAndEntry = useCallback(
@@ -1422,6 +1458,9 @@ export default function App() {
           try {
             const pg = await api.getWikiPage(activeWikiId, currentPath)
             setPageData(pg)
+            if (pg.is_entry_page || isEntryPagePath(pg.rel_path, res.wiki.entry_page || 'index.md')) {
+              void loadWikiActivity(activeWikiId, true)
+            }
           } catch {
             // Page might have been reverted and deleted; navigate back to entry page
             await openWikiPage(activeWikiId, res.wiki.entry_page || 'index.md')
@@ -1900,6 +1939,11 @@ export default function App() {
             error={pageError}
             pageThreads={pageThreads}
             materials={pageMaterials}
+            activity={pageActivity}
+            activityLoading={activityLoading}
+            onRefreshActivity={() => {
+              if (activeWikiId) void loadWikiActivity(activeWikiId, true)
+            }}
             canGoBack={navState.index > 0}
             canGoForward={navState.index < navState.entries.length - 1}
             prefs={
