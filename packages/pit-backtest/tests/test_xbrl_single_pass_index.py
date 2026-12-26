@@ -484,3 +484,49 @@ def test_xbrl_extracts_sbc_and_leaves_missing_as_none():
     )
     assert cps_none[0]["financials"]["ttm_sbc"] is None
     assert cps_none[0]["fy_history"][0]["sbc"] is None
+
+
+def test_ttm_op_reported_flag_distinguishes_unreported_operating_income_from_zero():
+    payload_missing_op = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 100e8},
+                ]}},
+                "NetIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 20e8},
+                ]}},
+            }
+        }
+    }
+    cps_miss = extract_us_pit_checkpoints(
+        CompanyFactsIndex.from_payload(payload_missing_op),
+        us10y_pts=[("2023-01-01", 0.04)],
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+    )
+    assert cps_miss[-1]["financials"]["ttm_op_reported"] is False
+
+    payload_with_op = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 100e8},
+                ]}},
+                "OperatingIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 25e8},
+                ]}},
+                "NetIncomeLoss": {"units": {"USD": [
+                    {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 20e8},
+                ]}},
+            }
+        }
+    }
+    cps_ok = extract_us_pit_checkpoints(
+        CompanyFactsIndex.from_payload(payload_with_op),
+        us10y_pts=[("2023-01-01", 0.04)],
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+    )
+    assert cps_ok[-1]["financials"]["ttm_op_reported"] is True
+    assert cps_ok[-1]["financials"]["ttm_operating_profit"] == pytest.approx(25.0)

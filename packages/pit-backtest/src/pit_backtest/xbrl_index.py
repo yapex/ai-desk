@@ -968,6 +968,7 @@ def extract_us_pit_checkpoints(
                 "ttm_net_income": round((ttm_ni or 0.0) / YI, 4),
                 "ttm_revenue": round((ttm_rev or 0.0) / YI, 4),
                 "ttm_operating_profit": round((ttm_op or 0.0) / YI, 4),
+                "ttm_op_reported": ttm_op is not None,
                 "ttm_gross_profit": round(float(ttm_gp) / YI, 4) if isinstance(ttm_gp, (int, float)) else None,
                 "ttm_interest_expense": round(abs(ttm_int or 0.0) / YI, 4),
                 "ttm_ocf": round(float(ttm_ocf) / YI, 4) if ttm_ocf is not None else None,
