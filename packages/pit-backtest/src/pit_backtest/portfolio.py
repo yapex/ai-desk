@@ -12,7 +12,7 @@ Supports:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -42,6 +42,52 @@ class PortfolioSignals:
     neg_fcf_years: np.ndarray         # int16   [total_cps]
     net_debt_to_fcf: np.ndarray       # float64 [total_cps]
     win_years: np.ndarray             # int16   [total_cps]
+    forward_certainty: np.ndarray | None = None  # float64 [total_cps]
+
+
+def compute_checkpoint_forward_certainty(cp: Mapping[str, Any]) -> float:
+    """PIT-safe operating momentum ratio around 1.0 (revenue / op-profit / FCF vs recent 2-3 FY)."""
+    fin = cp.get("financials") or {}
+    fys = cp.get("fy_history") or []
+    if len(fys) < 2:
+        return 1.0
+    rec2 = fys[-2:]
+    rec3 = fys[-3:] if len(fys) >= 3 else fys[-2:]
+
+    ttm_rev = float(fin.get("ttm_revenue") or 0.0)
+    prev_revs = [float(x.get("revenue") or 0.0) for x in rec2 if float(x.get("revenue") or 0.0) > 0.0]
+    rev_r = (ttm_rev / max(prev_revs)) if (ttm_rev > 0.0 and prev_revs) else 1.0
+
+    ttm_op = float(fin.get("ttm_operating_profit") or 0.0)
+    prev_ops = [float(x.get("operating_profit") or 0.0) for x in rec2 if float(x.get("operating_profit") or 0.0) > 0.0]
+    if ttm_op <= 0.0 or not prev_ops:
+        ttm_op = float(fin.get("ttm_net_income") or 0.0)
+        prev_ops = [float(x.get("net_income") or 0.0) for x in rec2 if float(x.get("net_income") or 0.0) > 0.0]
+    if ttm_op > 0.0 and prev_ops:
+        op_r = ttm_op / max(prev_ops)
+    elif prev_ops and ttm_op <= 0.0:
+        op_r = 0.40
+    else:
+        op_r = 1.0
+
+    raw_fcf = fin.get("ttm_fcf")
+    pos_fcfs = sorted(float(x.get("fcf") or 0.0) for x in rec3 if float(x.get("fcf") or 0.0) > 0.0)
+    med_fcf = pos_fcfs[len(pos_fcfs) // 2] if pos_fcfs else 0.0
+    if raw_fcf is None:
+        fcf_r = 1.0
+    else:
+        ttm_fcf = float(raw_fcf)
+        if med_fcf > 0.0 and ttm_fcf > 0.0:
+            fcf_r = ttm_fcf / med_fcf
+        elif med_fcf > 0.0 and ttm_fcf <= 0.0:
+            fcf_r = 0.40
+        else:
+            fcf_r = 1.0
+
+    rev_c = min(1.35, max(0.50, rev_r))
+    op_c = min(1.40, max(0.40, op_r))
+    fcf_c = min(1.40, max(0.40, fcf_r))
+    return 0.30 * rev_c + 0.40 * op_c + 0.30 * fcf_c
 
 
 @dataclass
@@ -102,6 +148,22 @@ class PortfolioConfig:
     swap_only_when_full: bool = False
     # Optional buy cooldown on same stock (trading days)
     min_buy_cooldown_days: int = 0
+    # Phase-2: Forward-certainty ranking/entry/swap controls (backward-compatible 0.0 / False defaults)
+    certainty_exp: float = 0.0
+    min_buy_certainty: float = 0.0
+    deep_require_certainty: float = 0.0
+    swap_in_min_certainty: float = 0.0
+    swap_in_require_intact: bool = False
+    swap_protect_intact_mult: float = 0.0
+    swap_out_decay_certainty: float = 0.93
+    # Phase-2: Passive single-stock drift ceiling (0.0 disables mechanical trimming)
+    drift_trim_threshold: float = 0.0
+    drift_trim_target: float = 0.40
+    drift_trim_cooldown_days: int = 63
+    # Phase-3 (Gate 2): Strictly causal workup_as_of <= bar_date confidence tiering
+    workup_as_of_by_symbol: tuple[tuple[str, str], ...] = ()
+    workup_moat_bonus: float = 0.0
+    unverified_max_single_weight: float = 0.0
 
     def __post_init__(self) -> None:
         if not (1 <= int(self.max_positions) <= 10):
@@ -110,6 +172,25 @@ class PortfolioConfig:
             raise ValueError(f"max_single_weight must be in (0, 0.45], got {self.max_single_weight}")
         if not (0.0 <= float(self.familiar_bonus) <= 0.15 + 1e-12):
             raise ValueError(f"familiar_bonus must be in [0.0, 0.15], got {self.familiar_bonus}")
+        for fld in ("certainty_exp", "min_buy_certainty", "deep_require_certainty", "swap_in_min_certainty", "swap_protect_intact_mult"):
+            if float(getattr(self, fld)) < 0.0:
+                raise ValueError(f"{fld} must be >= 0.0, got {getattr(self, fld)}")
+        if float(self.drift_trim_threshold) > 0.0:
+            if not (0.0 < float(self.drift_trim_target) < float(self.drift_trim_threshold) <= 1.0 + 1e-12):
+                raise ValueError(
+                    f"drift_trim_target ({self.drift_trim_target}) must satisfy 0 < target < threshold ({self.drift_trim_threshold}) <= 1"
+                )
+        if not (0.0 <= float(self.workup_moat_bonus) <= 0.25 + 1e-12):
+            raise ValueError(f"workup_moat_bonus must be in [0.0, 0.25], got {self.workup_moat_bonus}")
+        if float(self.unverified_max_single_weight) > 0.0:
+            if not (0.0 < float(self.unverified_max_single_weight) <= float(self.max_single_weight) + 1e-12):
+                raise ValueError(
+                    f"unverified_max_single_weight ({self.unverified_max_single_weight}) must be in (0, max_single_weight ({self.max_single_weight})]"
+                )
+        for sym, d_str in self.workup_as_of_by_symbol:
+            if not sym or len(str(d_str)[:10]) != 10:
+                raise ValueError(f"Invalid workup_as_of entry: {(sym, d_str)!r}")
+            iso_to_i32(str(d_str)[:10])
 
 
 def build_portfolio_signals(
@@ -138,6 +219,7 @@ def build_portfolio_signals(
     neg_fcf_years = np.zeros(total_cps, dtype=np.int16)
     net_debt_to_fcf = np.full(total_cps, 99.0, dtype=np.float64)
     win_years = np.zeros(total_cps, dtype=np.int16)
+    forward_certainty = np.ones(total_cps, dtype=np.float64)
 
     cursor = 0
     for s in range(n_stocks):
@@ -206,6 +288,7 @@ def build_portfolio_signals(
             if wy is None:
                 wy = min(8, int(m["fy_count"])) if m.get("fy_count") is not None else min(8, len(cp.get("fy_history") or ()))
             win_years[slot] = int(wy)
+            forward_certainty[slot] = compute_checkpoint_forward_certainty(cp_eval)
 
         cursor += len(cps)
     cp_offsets[n_stocks] = cursor
@@ -228,6 +311,7 @@ def build_portfolio_signals(
         neg_fcf_years=neg_fcf_years,
         net_debt_to_fcf=net_debt_to_fcf,
         win_years=win_years,
+        forward_certainty=forward_certainty,
     )
 
 
@@ -376,6 +460,15 @@ def align_portfolio_panel(
             filing_events[ti].append((col, slot, 1.0))
             filing_ts_by_stock[col].append((ti, slot, 1.0))
 
+    sig_out = signals
+    if sig_out.forward_certainty is None:
+        fc = np.ones(int(signals.cp_offsets[-1]), dtype=np.float64)
+        for s_i in range(panel.n_stocks):
+            c0_i = int(signals.cp_offsets[s_i])
+            for k_i, cp_i in enumerate(panel.checkpoints[s_i]):
+                fc[c0_i + k_i] = compute_checkpoint_forward_certainty(cp_i)
+        sig_out = replace(signals, forward_certainty=fc)
+
     return PortfolioAlignedMatrix(
         symbols=symbols,
         markets=markets,
@@ -389,7 +482,7 @@ def align_portfolio_panel(
         stock_ret_mult=stock_ret_mult,
         fee_rates=fee_rates,
         filing_events=filing_events,
-        signals=signals,
+        signals=sig_out,
         first_bar_t=first_bar_t,
         filing_ts_by_stock=filing_ts_by_stock,
         split_ratio=split_ratio_mat,
@@ -447,6 +540,15 @@ def simulate_portfolio_fast(
     sig = aligned.signals
     fam_set = set(cfg.familiar_symbols)
     is_fam = [sym in fam_set for sym in aligned.symbols]
+    workup_map: dict[str, int] = {}
+    for w_sym, w_dt in cfg.workup_as_of_by_symbol:
+        w_i = iso_to_i32(str(w_dt)[:10])
+        prev_w = workup_map.get(w_sym)
+        if prev_w is None or w_i < prev_w:
+            workup_map[w_sym] = w_i
+    workup_i32 = [workup_map.get(sym, 99999999) for sym in aligned.symbols]
+    w_bonus = float(cfg.workup_moat_bonus)
+    unver_cap = float(cfg.unverified_max_single_weight)
 
     # Per-stock live anchor state (updated ONLY when a filing arrives at t <= e_t)
     anc_qual = [False] * n_sel
@@ -460,6 +562,7 @@ def simulate_portfolio_fast(
     anc_core = [0.0] * n_sel
     anc_slot = [-1] * n_sel
     anc_moat = [0.0] * n_sel
+    anc_cert = [1.0] * n_sel
     fort_streak = [0] * n_sel
     # Split-adjusted cumulative sell anchor multiplier tracker (tracks unadj ratio on active holdings)
     last_trade_t = [-999999] * n_sel
@@ -513,6 +616,7 @@ def simulate_portfolio_fast(
             anc_sell[col] = float(sig.sell_px[lat_slot]) / sp_adj if math.isfinite(float(sig.sell_px[lat_slot])) else math.nan
             anc_core[col] = float(sig.core_frac[lat_slot])
             anc_slot[col] = lat_slot
+            anc_cert[col] = float(sig.forward_certainty[lat_slot]) if sig.forward_certainty is not None else 1.0
             fort_streak[col] = streak
             anc_moat[col] = _compute_moat_score(sig, lat_slot, fort_streak[col], cfg, is_fam[col]) if q_ok and not anc_broken[col] else 0.0
 
@@ -594,6 +698,7 @@ def simulate_portfolio_fast(
             anc_sell[col] = float(sig.sell_px[slot])
             anc_core[col] = float(sig.core_frac[slot])
             anc_slot[col] = slot
+            anc_cert[col] = float(sig.forward_certainty[slot]) if sig.forward_certainty is not None else 1.0
             if q_ok and not m_brk and m_int and q_tr == 2:
                 fort_streak[col] += 1
             else:
@@ -668,14 +773,39 @@ def simulate_portfolio_fast(
                 if pos_val[col] > 1e-9:
                     ladder_done[col] = hit_level
 
-        # 3) Candidate discovery & moat-depth ranking (plus familiarity tie-break)
+        # 2.5) Passive single-stock drift ceiling (optional; 0.0 disables mechanical trimming)
+        if cfg.drift_trim_threshold > 0.0:
+            nav_now = cash + float(pos_val.sum())
+            held_idxs = np.flatnonzero(pos_val > 1e-12)
+            thresh_w = float(cfg.drift_trim_threshold)
+            target_w = float(cfg.drift_trim_target)
+            trim_cd = int(cfg.drift_trim_cooldown_days)
+            for col in held_idxs:
+                if not aligned.tradable[ti, col]:
+                    continue
+                if ti - last_trade_t[col] < trim_cd:
+                    continue
+                cur_w = float(pos_val[col]) / max(nav_now, 1e-12)
+                if cur_w > thresh_w:
+                    fee_c = float(aligned.fee_rates[col])
+                    gross = (cur_w - target_w) * nav_now / max(1e-9, 1.0 - target_w * fee_c)
+                    trim_frac = min(1.0, max(0.0, gross / max(float(pos_val[col]), 1e-12)))
+                    if trim_frac > 1e-4:
+                        _sell_slice(col, ti, trim_frac, "SELL_DRIFT_TRIM", nav_now)
+                        nav_now = cash + float(pos_val.sum())
+
+        # 3) Candidate discovery & moat-depth ranking (plus familiarity tie-break & causal workup_as_of gate)
+        cur_d_i32 = int(aligned.dates_i32[ti])
         check_all = (stride > 0 and (ti - s_t) % stride == 0)
         cand_cols = filing_today if stride == 0 else (range(n_sel) if check_all else filing_today)
-        candidates: list[tuple[float, float, int, str, float]] = []  # (utility, moat, col, side, desired_step_w)
+        candidates: list[tuple[float, float, int, str, float, float]] = []  # (utility, moat, col, side, desired_step_w, eff_cap_w)
+        c_exp = float(cfg.certainty_exp)
         for col in cand_cols:
             if not aligned.tradable[ti, col]:
                 continue
             if not anc_qual[col] or not anc_intact[col] or anc_broken[col] or anc_fragile[col]:
+                continue
+            if cfg.min_buy_certainty > 0.0 and anc_cert[col] < float(cfg.min_buy_certainty):
                 continue
             if ti - last_trade_t[col] < cfg.min_inter_trade_days:
                 continue
@@ -695,6 +825,12 @@ def simulate_portfolio_fast(
                 continue
             if cfg.standard_heavy_only and anc_tier[col] < 2 and not in_heavy:
                 continue
+            if in_deep and cfg.deep_require_certainty > 0.0 and (
+                anc_cert[col] < float(cfg.deep_require_certainty)
+                or anc_tier[col] < 2
+                or not anc_intact[col]
+            ):
+                in_deep = False
             if in_deep:
                 side = "BUY_DEEP"
                 step_w = float(cfg.deep_step_weight)
@@ -704,22 +840,25 @@ def simulate_portfolio_fast(
             else:
                 side = "BUY_FAIR"
                 step_w = float(cfg.fair_step_weight)
+            is_verified = cur_d_i32 >= workup_i32[col]
+            eff_cap_w = cap_w if (is_verified or unver_cap <= 0.0) else min(cap_w, unver_cap)
             cur_w = float(pos_val[col]) / max(nav_now, 1e-12)
-            if cur_w >= cap_w - 0.005:
+            if cur_w >= eff_cap_w - 0.005:
                 continue
-            moat_sc = anc_moat[col]
-            util = moat_sc * ((fp / px) ** float(cfg.valuation_gamma))
-            candidates.append((util, moat_sc, col, side, step_w))
+            moat_sc = anc_moat[col] * ((1.0 + w_bonus) if (is_verified and w_bonus > 0.0) else 1.0)
+            cert_f = (max(0.2, anc_cert[col]) ** c_exp) if c_exp > 0.0 else 1.0
+            util = moat_sc * cert_f * ((fp / px) ** float(cfg.valuation_gamma))
+            candidates.append((util, moat_sc, col, side, step_w, eff_cap_w))
 
         if candidates:
             candidates.sort(key=lambda x: (x[0], x[1], -x[2]), reverse=True)
-            for util_c, _m_c, col, side, step_w in candidates:
+            for util_c, _m_c, col, side, step_w, eff_cap_w in candidates:
                 nav_now = cash + float(pos_val.sum())
                 held_mask = pos_val > 1e-12
                 n_held = int(held_mask.sum())
                 already_held = bool(held_mask[col])
                 cur_w = float(pos_val[col]) / max(nav_now, 1e-12)
-                target_add_w = min(step_w, cap_w - cur_w)
+                target_add_w = min(step_w, eff_cap_w - cur_w)
                 if target_add_w < 0.01:
                     continue
                 target_add_val = target_add_w * nav_now
@@ -728,8 +867,12 @@ def simulate_portfolio_fast(
                 need_slot = (not already_held) and (n_held >= max_pos)
                 need_cash = cash < target_add_val * (1.0 + aligned.fee_rates[col]) - 1e-9
                 if need_slot or need_cash:
-                    if cfg.enable_opportunity_swap and ((not cfg.swap_only_when_full) or need_slot or cash < 0.02 * nav_now):
-                        # Evaluate weakest current holding by forward utility U_{h,t}
+                    swap_in_ok = (
+                        (not cfg.swap_in_require_intact or anc_intact[col])
+                        and (cfg.swap_in_min_certainty <= 0.0 or anc_cert[col] >= float(cfg.swap_in_min_certainty))
+                    )
+                    if swap_in_ok and cfg.enable_opportunity_swap and ((not cfg.swap_only_when_full) or need_slot or cash < 0.02 * nav_now):
+                        # Evaluate weakest current holding by forward certainty-adjusted utility U_{h,t}
                         weakest_col = -1
                         weakest_u = math.inf
                         for h_col in np.flatnonzero(held_mask):
@@ -741,8 +884,14 @@ def simulate_portfolio_fast(
                                 continue
                             h_px = float(aligned.unadj_close[ti, h_col])
                             h_fp = anc_fair[h_col]
+                            if cfg.swap_protect_intact_mult > 0.0:
+                                is_protected = anc_intact[h_col] and (anc_cert[h_col] >= float(cfg.swap_out_decay_certainty))
+                                if is_protected and math.isfinite(h_px) and math.isfinite(h_fp) and h_fp > 0.0 and h_px < float(cfg.swap_protect_intact_mult) * h_fp:
+                                    continue
                             if math.isfinite(h_px) and h_px > 0.0 and math.isfinite(h_fp) and h_fp > 0.0 and anc_qual[h_col] and not anc_broken[h_col]:
-                                h_u = anc_moat[h_col] * ((h_fp / h_px) ** float(cfg.valuation_gamma))
+                                cert_h = (max(0.2, anc_cert[h_col]) ** c_exp) if c_exp > 0.0 else 1.0
+                                h_moat = anc_moat[h_col] * ((1.0 + w_bonus) if (cur_d_i32 >= workup_i32[h_col] and w_bonus > 0.0) else 1.0)
+                                h_u = h_moat * cert_h * ((h_fp / h_px) ** float(cfg.valuation_gamma))
                             else:
                                 h_u = 0.0
                             if h_u < weakest_u:
@@ -768,10 +917,10 @@ def simulate_portfolio_fast(
                     continue
                 max_spend_by_cash = cash / (1.0 + aligned.fee_rates[col])
                 spend = min(target_add_w * nav_now, max_spend_by_cash)
-                # Enforce exact post-buy <= cap_w accounting for fees reducing post-trade nav
+                # Enforce exact post-buy <= eff_cap_w accounting for fees reducing post-trade nav
                 max_spend_by_cap = max(
                     0.0,
-                    (cap_w * nav_now - float(pos_val[col])) / (1.0 + cap_w * aligned.fee_rates[col]),
+                    (eff_cap_w * nav_now - float(pos_val[col])) / (1.0 + eff_cap_w * aligned.fee_rates[col]),
                 )
                 spend = min(spend, max_spend_by_cap)
                 if spend < 0.01 * nav_now:

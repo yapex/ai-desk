@@ -543,3 +543,309 @@ def test_p1_3_fort_streak_hydration_and_delisted_liquidation():
     al_rev = pb.align_portfolio_panel(pan_s, psig_s, stock_indices=[1, 0], fee_bps_override=0.0)
     res_st = pb.simulate_portfolio_fast(al_rev, cfg_st, start_t=420, record_trades=True)
     assert [t["symbol"] for t in res_st["trades"] if t["side"].startswith("BUY_")] == ["SYN_OLD_F"]
+
+
+def _cp_with_growth(filed: str, pe: str, tag: str, *, rev_mult: float, op_mult: float, fcf_mult: float) -> dict:
+    fy_hist = [
+        {"fy": 2017, "revenue": 100.0, "operating_profit": 25.0, "net_income": 20.0, "fcf": 20.0},
+        {"fy": 2018, "revenue": 105.0, "operating_profit": 26.0, "net_income": 21.0, "fcf": 21.0},
+        {"fy": 2019, "revenue": 110.0, "operating_profit": 28.0, "net_income": 22.0, "fcf": 22.0},
+    ]
+    return {
+        "filed_date": filed,
+        "period_end": pe,
+        "max_filed": filed,
+        "rf_10y": 0.03,
+        "financials": {
+            "ttm_net_income": 22.0 * op_mult,
+            "ttm_operating_profit": 28.0 * op_mult,
+            "ttm_revenue": 110.0 * rev_mult,
+            "ttm_fcf": 22.0 * fcf_mult,
+            "total_shares": 1.0,
+            "tag": tag,
+        },
+        "fy_history": fy_hist,
+    }
+
+
+def test_forward_certainty_swap_gates_block_shrinking_trap_and_allow_decay_rotation():
+    # Case A: expanding INTACT incumbent rallies to 105 (< 1.20 * fair=100), shrinking BUY_DEEP trap arrives at 45 -> MUST NOT swap!
+    meta_a = [
+        {"symbol": "SYN_GROW_HELD", "group": "A_quality", "market": "us"},
+        {"symbol": "SYN_SHRINK_TRAP", "group": "A_quality", "market": "us"},
+    ]
+    bars_a = {
+        "SYN_GROW_HELD": _make_bars("2020-01-01", 80, lambda t: 70.0 if t < 15 else 105.0, cash_rf=0.0),
+        "SYN_SHRINK_TRAP": _make_bars("2020-01-01", 80, lambda t: 160.0 if t < 30 else 45.0, cash_rf=0.0),
+    }
+    cps_a = {
+        "SYN_GROW_HELD": [_cp_with_growth("2020-01-03", "2019-12-31", "grow", rev_mult=1.15, op_mult=1.18, fcf_mult=1.20)],
+        "SYN_SHRINK_TRAP": [
+            _cp_with_growth("2020-01-03", "2019-12-31", "trap", rev_mult=0.72, op_mult=0.65, fcf_mult=0.62),
+            _cp_with_growth("2020-02-01", "2020-01-28", "trap", rev_mult=0.72, op_mult=0.65, fcf_mult=0.62),
+        ],
+    }
+    pan_a = pb.compile_panel(meta_a, bars_a, cps_a)
+    psig_a = pb.build_portfolio_signals(
+        pan_a,
+        lambda _cp, _rf: {
+            "qualified": True,
+            "moat_status": "INTACT",
+            "quality_tier": "FORTRESS",
+            "heavy_buy_line": 75.0,
+            "fair_buy_line": 100.0,
+            "sell_line": 160.0,
+            "core_frac": 0.5,
+            "metrics": {"median_fcf_roic": 0.28, "sum_fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al_a = pb.align_portfolio_panel(pan_a, psig_a, fee_bps_override=0.0)
+    cfg_gate = pb.PortfolioConfig(
+        max_positions=1,
+        max_single_weight=0.45,
+        fair_step_weight=0.45,
+        heavy_step_weight=0.45,
+        deep_step_weight=0.45,
+        buy_check_stride_days=1,
+        enable_opportunity_swap=True,
+        swap_hurdle_ratio=1.20,
+        swap_min_hold_days=5,
+        swap_in_min_certainty=1.00,
+        swap_in_require_intact=True,
+        swap_protect_intact_mult=1.20,
+        swap_out_decay_certainty=0.93,
+    )
+    res_a = pb.simulate_portfolio_fast(al_a, cfg_gate, record_trades=True)
+    assert not any(t["side"] == "SWAP_OUT" for t in res_a["trades"])
+
+    # Case B: decaying incumbent (cert < 0.80 < 0.93) vs expanding challenger (cert > 1.15) -> MUST rotate!
+    meta_b = [
+        {"symbol": "SYN_DECAY_HELD", "group": "A_quality", "market": "us"},
+        {"symbol": "SYN_NEW_COMP", "group": "A_quality", "market": "us"},
+    ]
+    bars_b = {
+        "SYN_DECAY_HELD": _make_bars("2020-01-01", 80, lambda t: 70.0 if t < 15 else 105.0, cash_rf=0.0),
+        "SYN_NEW_COMP": _make_bars("2020-01-01", 80, lambda t: 160.0 if t < 30 else 65.0, cash_rf=0.0),
+    }
+    cps_b = {
+        "SYN_DECAY_HELD": [
+            _cp_with_growth("2020-01-03", "2019-12-31", "init", rev_mult=1.0, op_mult=1.0, fcf_mult=1.0),
+            _cp_with_growth("2020-01-25", "2020-01-20", "decay", rev_mult=0.78, op_mult=0.70, fcf_mult=0.72),
+        ],
+        "SYN_NEW_COMP": [
+            _cp_with_growth("2020-01-03", "2019-12-31", "new", rev_mult=1.18, op_mult=1.22, fcf_mult=1.20),
+            _cp_with_growth("2020-02-01", "2020-01-28", "new", rev_mult=1.18, op_mult=1.22, fcf_mult=1.20),
+        ],
+    }
+    pan_b = pb.compile_panel(meta_b, bars_b, cps_b)
+    psig_b = pb.build_portfolio_signals(
+        pan_b,
+        lambda _cp, _rf: {
+            "qualified": True,
+            "moat_status": "INTACT",
+            "quality_tier": "FORTRESS",
+            "heavy_buy_line": 75.0,
+            "fair_buy_line": 100.0,
+            "sell_line": 160.0,
+            "core_frac": 0.5,
+            "metrics": {"median_fcf_roic": 0.28, "sum_fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al_b = pb.align_portfolio_panel(pan_b, psig_b, fee_bps_override=0.0)
+    res_b = pb.simulate_portfolio_fast(al_b, cfg_gate, record_trades=True)
+    assert any(t["side"] == "SWAP_OUT" and t["symbol"] == "SYN_DECAY_HELD" for t in res_b["trades"])
+    assert any(t["side"].startswith("BUY_") and t["symbol"] == "SYN_NEW_COMP" for t in res_b["trades"])
+
+
+def test_passive_drift_trim_ceiling_harvests_oversized_position_with_cooldown():
+    meta = [{"symbol": "SYN_RUNNER", "group": "A_quality", "market": "us"}]
+    # Bought at 45% weight at px=50, rallies linearly to 150 (3x!) while still below sell_line=500
+    bars_map = {"SYN_RUNNER": _make_bars("2020-01-01", 100, lambda t: 50.0 if t < 15 else 50.0 + (t - 15) * 1.5, cash_rf=0.0)}
+    cps_map = {"SYN_RUNNER": [_cp("2020-01-05", "2019-12-31")]}
+    panel = pb.compile_panel(meta, bars_map, cps_map)
+    psig = pb.build_portfolio_signals(
+        panel,
+        lambda _cp, _rf: {
+            "qualified": True,
+            "moat_status": "INTACT",
+            "quality_tier": "FORTRESS",
+            "heavy_buy_line": 80.0,
+            "fair_buy_line": 100.0,
+            "sell_line": 500.0,
+            "core_frac": 0.5,
+            "metrics": {"median_fcf_roic": 0.25, "sum_fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al = pb.align_portfolio_panel(panel, psig, fee_bps_override=0.0)
+    # Default drift_trim_threshold=0.0 produces ZERO SELL_DRIFT_TRIM trades
+    res_off = pb.simulate_portfolio_fast(
+        al,
+        pb.PortfolioConfig(max_positions=1, max_single_weight=0.45, fair_step_weight=0.45, heavy_step_weight=0.45, deep_step_weight=0.45),
+        record_trades=True,
+    )
+    assert not any(t["side"] == "SELL_DRIFT_TRIM" for t in res_off["trades"])
+
+    # Enabled ceiling trims to ~0.42 when weight exceeds 0.55, respecting 20-day cooldown
+    res_on = pb.simulate_portfolio_fast(
+        al,
+        pb.PortfolioConfig(
+            max_positions=1,
+            max_single_weight=0.45,
+            fair_step_weight=0.45,
+            heavy_step_weight=0.45,
+            deep_step_weight=0.45,
+            drift_trim_threshold=0.55,
+            drift_trim_target=0.42,
+            drift_trim_cooldown_days=20,
+        ),
+        record_trades=True,
+    )
+    trims = [t for t in res_on["trades"] if t["side"] == "SELL_DRIFT_TRIM"]
+    assert trims
+    assert trims[0]["post_weight"] == pytest.approx(0.42, abs=0.005)
+    if len(trims) >= 2:
+        d0 = date.fromisoformat(trims[0]["date"])
+        d1 = date.fromisoformat(trims[1]["date"])
+        assert (d1 - d0).days >= 20
+
+
+def test_deep_require_certainty_downgrades_shrinking_or_standard_deep_step():
+    meta = [
+        {"symbol": "SYN_SHRINK_D", "group": "A_quality", "market": "us"},
+        {"symbol": "SYN_GROW_F", "group": "A_quality", "market": "us"},
+        {"symbol": "SYN_STD_G", "group": "A_quality", "market": "us"},
+    ]
+    bars = {s["symbol"]: _make_bars("2020-01-01", 40, lambda _t: 40.0, cash_rf=0.0) for s in meta}
+    cps = {
+        "SYN_SHRINK_D": [_cp_with_growth("2020-01-05", "2019-12-31", "shrink_f", rev_mult=0.80, op_mult=0.75, fcf_mult=0.75)],
+        "SYN_GROW_F": [_cp_with_growth("2020-01-05", "2019-12-31", "grow_f", rev_mult=1.15, op_mult=1.18, fcf_mult=1.18)],
+        "SYN_STD_G": [_cp_with_growth("2020-01-05", "2019-12-31", "grow_s", rev_mult=1.15, op_mult=1.18, fcf_mult=1.18)],
+    }
+    pan = pb.compile_panel(meta, bars, cps)
+    psig = pb.build_portfolio_signals(
+        pan,
+        lambda cp, _rf: {
+            "qualified": True,
+            "moat_status": "INTACT",
+            "quality_tier": "STANDARD" if cp["financials"]["tag"] == "grow_s" else "FORTRESS",
+            "heavy_buy_line": 70.0,
+            "fair_buy_line": 100.0,
+            "sell_line": 200.0,
+            "core_frac": 0.0 if cp["financials"]["tag"] == "grow_s" else 0.5,
+            "metrics": {"median_fcf_roic": 0.25, "sum_fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al = pb.align_portfolio_panel(pan, psig, fee_bps_override=0.0)
+    cfg = pb.PortfolioConfig(
+        max_positions=3,
+        max_single_weight=0.45,
+        fair_step_weight=0.15,
+        heavy_step_weight=0.25,
+        deep_heavy_ratio=0.85,
+        deep_step_weight=0.45,
+        deep_require_certainty=1.00,
+    )
+    res = pb.simulate_portfolio_fast(al, cfg, record_trades=True)
+    by_sym = {t["symbol"]: t for t in res["trades"] if t["side"].startswith("BUY_")}
+    assert by_sym["SYN_GROW_F"]["side"] == "BUY_DEEP"
+    assert by_sym["SYN_GROW_F"]["amount"] == pytest.approx(0.45, abs=0.005)
+    assert by_sym["SYN_SHRINK_D"]["side"] == "BUY_HEAVY"
+    assert by_sym["SYN_SHRINK_D"]["amount"] == pytest.approx(0.25, abs=0.005)
+    assert by_sym["SYN_STD_G"]["side"] == "BUY_HEAVY"
+    assert by_sym["SYN_STD_G"]["amount"] == pytest.approx(0.25, abs=0.005)
+
+
+def test_workup_as_of_gate_blocks_future_leakage_and_activates_causally():
+    with pytest.raises(ValueError):
+        pb.PortfolioConfig(workup_moat_bonus=0.30)
+    with pytest.raises(ValueError):
+        pb.PortfolioConfig(max_single_weight=0.45, unverified_max_single_weight=0.46)
+
+    meta = [
+        {"symbol": "SYN_A", "group": "A_quality", "market": "us"},
+        {"symbol": "SYN_B", "group": "A_quality", "market": "us"},
+    ]
+    # 2017-01-01 .. 2017-04-30 (120 days)
+    bars_map = {
+        "SYN_A": _make_bars("2017-01-01", 120, lambda t: 70.0 if t < 75 else 70.0 + (t - 75) * 0.5, cash_rf=0.0),
+        "SYN_B": _make_bars("2017-01-01", 120, lambda _t: 70.0, cash_rf=0.0),
+    }
+    # Filing 1 on 2017-01-05 (before 2017-03-01), Filing 2 on 2017-03-02 (after 2017-03-01)
+    cps_map = {
+        "SYN_A": [_cp("2017-01-05", "2016-12-31"), _cp("2017-03-02", "2017-02-28")],
+        "SYN_B": [_cp("2017-01-05", "2016-12-31"), _cp("2017-03-02", "2017-02-28")],
+    }
+    panel = pb.compile_panel(meta, bars_map, cps_map)
+    psig = pb.build_portfolio_signals(
+        panel,
+        lambda _cp, _rf: {
+            "qualified": True,
+            "moat_status": "INTACT",
+            "quality_tier": "FORTRESS",
+            "heavy_buy_line": 60.0,
+            "fair_buy_line": 100.0,
+            "sell_line": 200.0,
+            "core_frac": 0.5,
+            "metrics": {"median_fcf_roic": 0.30, "fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al = pb.align_portfolio_panel(panel, psig, fee_bps_override=0.0)
+    base_cfg = pb.PortfolioConfig(
+        max_positions=2,
+        max_single_weight=0.45,
+        fair_step_weight=0.45,
+        heavy_step_weight=0.45,
+        deep_step_weight=0.45,
+        unverified_max_single_weight=0.25,
+        workup_moat_bonus=0.15,
+    )
+    # 1) Future 2026-09-07 workup must match empty registry BIT-FOR-BIT across 2017!
+    res_empty = pb.simulate_portfolio_fast(al, base_cfg, record_trades=True, record_daily=True)
+    cfg_future = pb.PortfolioConfig(
+        max_positions=2,
+        max_single_weight=0.45,
+        fair_step_weight=0.45,
+        heavy_step_weight=0.45,
+        deep_step_weight=0.45,
+        unverified_max_single_weight=0.25,
+        workup_moat_bonus=0.15,
+        workup_as_of_by_symbol=(("SYN_A", "2026-09-07"),),
+    )
+    res_future = pb.simulate_portfolio_fast(al, cfg_future, record_trades=True, record_daily=True)
+    assert res_future["trades"] == res_empty["trades"]
+    assert res_future["daily_snapshots"] == res_empty["daily_snapshots"]
+    assert res_future["total_nav"] == res_empty["total_nav"]
+    assert all(t["post_weight"] <= 0.25 + 1e-6 for t in res_future["trades"] if t["side"].startswith("BUY_"))
+
+    # 2) Historical capsule as_of=2017-03-01: first buy (2017-01-06) capped at 0.25; second buy (2017-03-03) unlocks 0.45!
+    cfg_hist = pb.PortfolioConfig(
+        max_positions=2,
+        max_single_weight=0.45,
+        fair_step_weight=0.45,
+        heavy_step_weight=0.45,
+        deep_step_weight=0.45,
+        unverified_max_single_weight=0.25,
+        workup_moat_bonus=0.15,
+        workup_as_of_by_symbol=(("SYN_A", "2017-03-01"),),
+    )
+    res_hist = pb.simulate_portfolio_fast(al, cfg_hist, record_trades=True)
+    syn_a_buys = [t for t in res_hist["trades"] if t["symbol"] == "SYN_A" and t["side"].startswith("BUY_")]
+    syn_b_buys = [t for t in res_hist["trades"] if t["symbol"] == "SYN_B" and t["side"].startswith("BUY_")]
+    assert len(syn_a_buys) == 2
+    assert syn_a_buys[0]["date"] < "2017-03-01"
+    assert syn_a_buys[0]["post_weight"] == pytest.approx(0.25, abs=0.005)
+    assert syn_a_buys[1]["date"] >= "2017-03-01"
+    assert syn_a_buys[1]["post_weight"] == pytest.approx(0.45, abs=0.005)
+    assert all(t["post_weight"] <= 0.25 + 1e-6 for t in syn_b_buys)
+
+    # 3) Tie-break check: equal discount, max_positions=1, SYN_B verified <= bar_date beats SYN_A (even though SYN_A has lower idx)
+    cfg_tie = pb.PortfolioConfig(
+        max_positions=1,
+        max_single_weight=0.45,
+        fair_step_weight=0.45,
+        heavy_step_weight=0.45,
+        workup_moat_bonus=0.10,
+        workup_as_of_by_symbol=(("SYN_B", "2017-01-01"),),
+    )
+    res_tie = pb.simulate_portfolio_fast(al, cfg_tie, record_trades=True)
+    assert [t["symbol"] for t in res_tie["trades"] if t["side"].startswith("BUY_")][0] == "SYN_B"

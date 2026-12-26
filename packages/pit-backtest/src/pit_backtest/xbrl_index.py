@@ -43,6 +43,16 @@ INCOME_SPECS: tuple[FieldSpec, ...] = (
         ("us-gaap", "OperatingIncomeLoss"),
         ("ifrs-full", "ProfitLossFromOperatingActivities"),
     )),
+    ("GrossProfit", "currency", (
+        ("us-gaap", "GrossProfit"),
+        ("ifrs-full", "GrossProfit"),
+    )),
+    ("CostOfRevenue", "currency", (
+        ("us-gaap", "CostOfGoodsAndServicesSold"),
+        ("us-gaap", "CostOfRevenue"),
+        ("us-gaap", "CostOfGoodsSold"),
+        ("ifrs-full", "CostOfSales"),
+    )),
     ("NetIncome", "currency", (
         ("us-gaap", "NetIncomeLoss"),
         ("us-gaap", "ProfitLoss"),
@@ -125,6 +135,27 @@ BALANCE_SPECS: tuple[FieldSpec, ...] = (
     ("SeniorLongTermNotes", "currency", (("us-gaap", "SeniorLongTermNotes"),)),
     ("SeniorNotesCurrent", "currency", (("us-gaap", "SeniorNotesCurrent"),)),
     ("Goodwill", "currency", (("us-gaap", "Goodwill"), ("ifrs-full", "Goodwill"))),
+    ("AccountsReceivable", "currency", (
+        ("us-gaap", "AccountsReceivableNetCurrent"),
+        ("us-gaap", "ReceivablesNetCurrent"),
+        ("ifrs-full", "TradeAndOtherReceivablesCurrent"),
+    )),
+    ("Inventories", "currency", (
+        ("us-gaap", "InventoryNet"),
+        ("ifrs-full", "Inventories"),
+    )),
+    ("Prepayments", "currency", (
+        ("us-gaap", "PrepaidExpenseAndOtherAssetsCurrent"),
+        ("us-gaap", "PrepaidExpenseCurrent"),
+    )),
+    ("FixedAssets", "currency", (
+        ("us-gaap", "PropertyPlantAndEquipmentNet"),
+        ("ifrs-full", "PropertyPlantAndEquipment"),
+    )),
+    ("ContractLiabilities", "currency", (
+        ("us-gaap", "ContractWithCustomerLiabilityCurrent"),
+        ("us-gaap", "DeferredRevenueCurrent"),
+    )),
     ("CommonSharesOutstanding", "shares", (
         ("us-gaap", "CommonStockSharesOutstanding"),
         ("dei", "EntityCommonStockSharesOutstanding"),
@@ -252,7 +283,7 @@ class CompanyFactsIndex:
                             continue
                         end_s = str(it.get("end") or "")[:10]
                         filed_s = str(it.get("filed") or "")[:10]
-                        if len(end_s) != 10 or len(filed_s) != 10:
+                        if len(end_s) != 10 or len(filed_s) != 10 or end_s > filed_s:
                             continue
                         end_ord = iso_to_ord(end_s)
                         end_i32 = iso_to_i32(end_s)
@@ -307,7 +338,7 @@ class CompanyFactsIndex:
                     continue
                 end_s = str(it.get("end") or "")[:10]
                 filed_s = str(it.get("filed") or "")[:10]
-                if len(end_s) == 10 and len(filed_s) == 10:
+                if len(end_s) == 10 and len(filed_s) == 10 and end_s <= filed_s:
                     by_end.setdefault(end_s, []).append((filed_s, float(it["val"])))
             for lst in by_end.values():
                 lst.sort(key=lambda x: x[0])
@@ -326,7 +357,7 @@ class CompanyFactsIndex:
                     continue
                 pe = str(it.get("end") or "")[:10]
                 fl = str(it.get("filed") or "")[:10]
-                if len(pe) == 10 and len(fl) == 10:
+                if len(pe) == 10 and len(fl) == 10 and pe <= fl:
                     scan_items.append((pe, fl))
 
         return cls(facts, inc_recs, bal_recs, cf_recs, usd_instant_by_tag, scan_items)
@@ -787,6 +818,13 @@ def extract_us_pit_checkpoints(
             b_y = bal_fy_map.get(yr) or {}
             b_end = str(b_y.get("_date") or "")
             op_v = float(r.get("OperatingIncome") or 0.0)
+            gp_raw = r.get("GrossProfit")
+            if not isinstance(gp_raw, (int, float)):
+                cost_raw = r.get("CostOfRevenue")
+                if isinstance(cost_raw, (int, float)):
+                    gp_raw = float(rev) - float(cost_raw)
+                else:
+                    gp_raw = None
             ocf_v = cf_y.get("NetOperateCashFlow")
             cap_v = cf_y.get("CapEx")
             eq_y = b_y.get("TotalShareholderEquity")
@@ -814,6 +852,7 @@ def extract_us_pit_checkpoints(
                 "operating_profit": round(op_v / YI, 4),
                 "op_reported": isinstance(r.get("OperatingIncome"), (int, float)),
                 "net_income": round(float(ni) / YI, 4),
+                "gross_profit": round(float(gp_raw) / YI, 4) if isinstance(gp_raw, (int, float)) else None,
             }
             if isinstance(ocf_v, (int, float)):
                 cap_abs = abs(float(cap_v)) if isinstance(cap_v, (int, float)) else 0.0
@@ -824,6 +863,12 @@ def extract_us_pit_checkpoints(
                 entry["equity"] = round(float(eq_y or 0.0) / YI, 4)
                 entry["total_debt"] = round(debt_y / YI, 4)
                 entry["broad_cash"] = round(broad_c_y / YI, 4)
+                ar_y = b_y.get("AccountsReceivable")
+                inv_y = b_y.get("Inventories")
+                fa_y = b_y.get("FixedAssets")
+                entry["accounts_receivable"] = round(float(ar_y) / YI, 4) if isinstance(ar_y, (int, float)) else None
+                entry["inventories"] = round(float(inv_y) / YI, 4) if isinstance(inv_y, (int, float)) else None
+                entry["fixed_assets"] = round(float(fa_y) / YI, 4) if isinstance(fa_y, (int, float)) else None
             sh_fy_raw = r.get("WeightedAverageSharesDiluted") or r.get("WeightedAverageSharesBasic") or b_y.get("CommonSharesOutstanding")
             if isinstance(sh_fy_raw, (int, float)) and sh_fy_raw > 1e5:
                 mult_fy = 1.0
@@ -840,6 +885,12 @@ def extract_us_pit_checkpoints(
         if ttm_rev is None:
             ttm_rev, rev_fl = _extract_ttm_flow(inc_rows, "_ServicesRevenue", cutoff_ord, strict_latest=True)
         ttm_op, op_fl = _extract_ttm_flow(inc_rows, "OperatingIncome", cutoff_ord)
+        ttm_gp, gp_fl = _extract_ttm_flow(inc_rows, "GrossProfit", cutoff_ord)
+        if ttm_gp is None:
+            ttm_cost, cost_fl = _extract_ttm_flow(inc_rows, "CostOfRevenue", cutoff_ord)
+            if ttm_rev is not None and ttm_cost is not None:
+                ttm_gp = float(ttm_rev) - float(ttm_cost)
+                gp_fl = cost_fl or rev_fl
         ttm_int, int_fl = _extract_ttm_flow(inc_rows, "InterestExpense", cutoff_ord)
         ttm_ocf, ocf_fl = _extract_ttm_flow(cf_rows, "NetOperateCashFlow", cutoff_ord)
         ttm_capex, cap_fl = _extract_ttm_flow(cf_rows, "CapEx", cutoff_ord)
@@ -871,12 +922,17 @@ def extract_us_pit_checkpoints(
         cash_incl_st = cash_tag == "CashCashEquivalentsAndShortTermInvestments"
 
         sh_raw, sh_fl, sh_src = _select_fresh_shares(bal_rows, inc_rows, cutoff_ord)
-        fl_dates = [d for d in (ni_fl, rev_fl, op_fl, int_fl, ocf_fl, cap_fl, div_fl, bb_fl, bs_fl, sh_fl) if d and len(d) >= 10]
+        fl_dates = [d for d in (ni_fl, rev_fl, op_fl, gp_fl, int_fl, ocf_fl, cap_fl, div_fl, bb_fl, bs_fl, sh_fl) if d and len(d) >= 10]
         max_filed = max(d[:10] for d in fl_dates) if fl_dates else filed_date
 
         st_debt = float(bs_row.get("ShortTermDebt") or 0.0)
         lt_debt = float(bs_row.get("LongTermDebt") or 0.0)
         tot_debt = float(bs_row.get("TotalDebt") if bs_row.get("TotalDebt") is not None else (st_debt + lt_debt))
+        ar_val = bs_row.get("AccountsReceivable")
+        inv_val = bs_row.get("Inventories")
+        prepay_val = bs_row.get("Prepayments")
+        fa_val = bs_row.get("FixedAssets")
+        cl_val = bs_row.get("ContractLiabilities")
 
         checkpoints.append({
             "filed_date": filed_date,
@@ -890,6 +946,7 @@ def extract_us_pit_checkpoints(
                 "ttm_net_income": round((ttm_ni or 0.0) / YI, 4),
                 "ttm_revenue": round((ttm_rev or 0.0) / YI, 4),
                 "ttm_operating_profit": round((ttm_op or 0.0) / YI, 4),
+                "ttm_gross_profit": round(float(ttm_gp) / YI, 4) if isinstance(ttm_gp, (int, float)) else None,
                 "ttm_interest_expense": round(abs(ttm_int or 0.0) / YI, 4),
                 "ttm_ocf": round(float(ttm_ocf) / YI, 4) if ttm_ocf is not None else None,
                 "ttm_capex": round(ttm_cap_abs / YI, 4) if ttm_ocf is not None else None,
@@ -912,6 +969,12 @@ def extract_us_pit_checkpoints(
                 "intangibles": round(float(intang_val or 0.0) / YI, 4),
                 "current_assets": round(float(bs_row.get("TotalCurrentAssets") or 0.0) / YI, 4),
                 "current_liabilities": round(float(bs_row.get("TotalCurrentLiabilities") or 0.0) / YI, 4),
+                "accounts_receivable": round(float(ar_val) / YI, 4) if isinstance(ar_val, (int, float)) else None,
+                "inventories": round(float(inv_val) / YI, 4) if isinstance(inv_val, (int, float)) else None,
+                "prepayments": round(float(prepay_val) / YI, 4) if isinstance(prepay_val, (int, float)) else None,
+                "other_receivables": None,
+                "fixed_assets": round(float(fa_val) / YI, 4) if isinstance(fa_val, (int, float)) else None,
+                "contract_liabilities": round(float(cl_val) / YI, 4) if isinstance(cl_val, (int, float)) else None,
             },
             "fy_history": fy_history,
         })

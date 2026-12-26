@@ -342,3 +342,89 @@ def test_per_field_longest_duration_keeps_3m_field_alongside_9m_revenue_and_chec
     assert cps[0]["financials"]["ttm_revenue"] == pytest.approx(1100.0)
     # InterestExpense MUST NOT subtract 273d(30) from 91d(11) -> 21! Falls back cleanly to FY2023 (40)!
     assert cps[0]["financials"]["ttm_interest_expense"] == pytest.approx(40.0)
+
+
+def test_risk_scan_fields_extract_and_leave_missing_as_none():
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 1000e8},
+                        ]
+                    }
+                },
+                "CostOfRevenue": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 400e8},
+                        ]
+                    }
+                },
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 200e8},
+                        ]
+                    }
+                },
+                "Assets": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 1500e8},
+                        ]
+                    }
+                },
+                "AccountsReceivableNetCurrent": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 120e8},
+                        ]
+                    }
+                },
+                "InventoryNet": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 80e8},
+                        ]
+                    }
+                },
+                "PropertyPlantAndEquipmentNet": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 300e8},
+                        ]
+                    }
+                },
+                "ContractWithCustomerLiabilityCurrent": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 50e8},
+                        ]
+                    }
+                },
+            }
+        }
+    }
+    idx = CompanyFactsIndex.from_payload(payload)
+    cps = extract_us_pit_checkpoints(
+        idx,
+        us10y_pts=[("2023-01-01", 0.04)],
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+    )
+    assert len(cps) == 1
+    fin = cps[0]["financials"]
+    assert fin["ttm_gross_profit"] == pytest.approx(600.0)
+    assert fin["accounts_receivable"] == pytest.approx(120.0)
+    assert fin["inventories"] == pytest.approx(80.0)
+    assert fin["prepayments"] is None
+    assert fin["other_receivables"] is None
+    assert fin["fixed_assets"] == pytest.approx(300.0)
+    assert fin["contract_liabilities"] == pytest.approx(50.0)
+    fy0 = cps[0]["fy_history"][0]
+    assert fy0["gross_profit"] == pytest.approx(600.0)
+    assert fy0["accounts_receivable"] == pytest.approx(120.0)
+    assert fy0["inventories"] == pytest.approx(80.0)
+    assert fy0["fixed_assets"] == pytest.approx(300.0)
