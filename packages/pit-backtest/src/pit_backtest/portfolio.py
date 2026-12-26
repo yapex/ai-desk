@@ -161,8 +161,9 @@ class PortfolioConfig:
     drift_trim_threshold: float = 0.0
     drift_trim_target: float = 0.40
     drift_trim_cooldown_days: int = 63
-    # Phase-3 (Gate 2): Strictly causal workup_as_of <= bar_date confidence tiering
+    # Phase-3 (Gate 2): Strictly causal workup_as_of <= bar_date confidence tiering & rejection
     workup_as_of_by_symbol: tuple[tuple[str, str], ...] = ()
+    workup_reject_as_of_by_symbol: tuple[tuple[str, str], ...] = ()
     workup_moat_bonus: float = 0.0
     unverified_max_single_weight: float = 0.0
     # Phase-4: Hard-trap exit parity & Tier-2 broad-index parking for idle base capital
@@ -195,6 +196,10 @@ class PortfolioConfig:
         for sym, d_str in self.workup_as_of_by_symbol:
             if not sym or len(str(d_str)[:10]) != 10:
                 raise ValueError(f"Invalid workup_as_of entry: {(sym, d_str)!r}")
+            iso_to_i32(str(d_str)[:10])
+        for sym, d_str in self.workup_reject_as_of_by_symbol:
+            if not sym or len(str(d_str)[:10]) != 10:
+                raise ValueError(f"Invalid workup_reject_as_of entry: {(sym, d_str)!r}")
             iso_to_i32(str(d_str)[:10])
         if not (0.0 <= float(self.idle_tier2_weight) <= 1.0 + 1e-12):
             raise ValueError(f"idle_tier2_weight must be in [0.0, 1.0], got {self.idle_tier2_weight}")
@@ -587,6 +592,13 @@ def simulate_portfolio_fast(
         if prev_w is None or w_i < prev_w:
             workup_map[w_sym] = w_i
     workup_i32 = [workup_map.get(sym, 99999999) for sym in aligned.symbols]
+    reject_map: dict[str, int] = {}
+    for r_sym, r_dt in cfg.workup_reject_as_of_by_symbol:
+        r_i = iso_to_i32(str(r_dt)[:10])
+        prev_r = reject_map.get(r_sym)
+        if prev_r is None or r_i < prev_r:
+            reject_map[r_sym] = r_i
+    reject_i32 = [reject_map.get(sym, 99999999) for sym in aligned.symbols]
     w_bonus = float(cfg.workup_moat_bonus)
     unver_cap = float(cfg.unverified_max_single_weight)
 
@@ -759,6 +771,7 @@ def simulate_portfolio_fast(
                 fort_streak[col] = 0
             anc_moat[col] = _compute_moat_score(sig, slot, fort_streak[col], cfg, is_fam[col]) if (q_ok and not m_brk) else 0.0
 
+        cur_d_i32 = int(aligned.dates_i32[ti])
         nav_now = cash + tier2_val + float(pos_val.sum())
 
         # 1) Red-light & delisting exits on held stocks
@@ -802,6 +815,8 @@ def simulate_portfolio_fast(
                 _sell_slice(col, ti, 1.0, "SELL_FRAGILE_DEBT", nav_now, park_in_tier2=True)
             elif cfg.hard_trap_exit and anc_hard_trap[col] and col in filing_today:
                 _sell_slice(col, ti, 1.0, "SELL_HARD_RED_TRAP", nav_now, park_in_tier2=True)
+            elif cur_d_i32 >= reject_i32[col]:
+                _sell_slice(col, ti, 1.0, "SELL_WORKUP_REJECT", nav_now, park_in_tier2=True)
 
         # 2) 4-step valuation sell ladder (exact parity with kernel.py: multi-step gap jump + FORTRESS core_frac floor)
         nav_now = cash + tier2_val + float(pos_val.sum())
@@ -851,12 +866,13 @@ def simulate_portfolio_fast(
                         nav_now = cash + tier2_val + float(pos_val.sum())
 
         # 3) Candidate discovery & moat-depth ranking (plus familiarity tie-break & causal workup_as_of gate)
-        cur_d_i32 = int(aligned.dates_i32[ti])
         check_all = (stride > 0 and (ti - s_t) % stride == 0)
         cand_cols = filing_today if stride == 0 else (range(n_sel) if check_all else filing_today)
         candidates: list[tuple[float, float, int, str, float, float]] = []  # (utility, moat, col, side, desired_step_w, eff_cap_w)
         c_exp = float(cfg.certainty_exp)
         for col in cand_cols:
+            if cur_d_i32 >= reject_i32[col]:
+                continue
             if not aligned.tradable[ti, col]:
                 continue
             if not anc_qual[col] or not anc_intact[col] or anc_broken[col] or anc_fragile[col]:

@@ -964,3 +964,63 @@ def test_market_matched_benchmark_and_cash_rates():
     res_mix = pb.simulate_portfolio_fast(al_mix, pb.PortfolioConfig())
     assert res_mix["bench_nav"] == pytest.approx(1.29, abs=0.02)
     assert res_mix["total_nav"] > res_cn["total_nav"]
+
+
+def test_gate2_causal_workup_reject_blocks_entry_and_exits_held_on_or_after_t0():
+    meta = [{"symbol": "SYN_REJ", "group": "C_value_trap", "market": "us"}]
+    bars_map = {"SYN_REJ": _make_bars("2020-01-01", 60, lambda _t: 80.0, rf=0.0, cash_rf=0.0)}
+    cps_map = {"SYN_REJ": [_cp("2020-01-05", "2019-12-31", tag="p1"), _cp("2020-02-10", "2020-01-31", tag="p2")]}
+    panel = pb.compile_panel(meta, bars_map, cps_map)
+    psig = pb.build_portfolio_signals(
+        panel,
+        lambda _cp, _rf: {
+            "qualified": True,
+            "moat_status": "INTACT",
+            "quality_tier": "FORTRESS",
+            "heavy_buy_line": 90.0,
+            "fair_buy_line": 100.0,
+            "sell_line": 200.0,
+            "core_frac": 0.5,
+            "metrics": {"median_fcf_roic": 0.25, "fcf_to_ni": 1.0, "neg_fcf_years": 0, "net_debt_to_fcf": 0.0, "win_years": 8},
+        },
+    )
+    al = pb.align_portfolio_panel(panel, psig, fee_bps_override=0.0)
+
+    # 1) Reject on first-entry date (2020-01-06) blocks all buys and preserves cash nav == 1.0
+    cfg_t0 = pb.PortfolioConfig(
+        max_positions=1,
+        max_single_weight=0.45,
+        fair_step_weight=0.45,
+        heavy_step_weight=0.45,
+        workup_reject_as_of_by_symbol=(("SYN_REJ", "2020-01-06"),),
+    )
+    res_t0 = pb.simulate_portfolio_fast(al, cfg_t0, record_trades=True)
+    assert not any(t["side"].startswith("BUY_") for t in res_t0["trades"])
+    assert res_t0["total_nav"] == pytest.approx(1.0)
+
+    # 2) Causal invariance before 2020-01-25, then liquidate held position on/after 2020-01-25 and never re-buy
+    pre_idx = int(np.searchsorted(al.dates_i32, 20200124, side="right")) - 1
+    cfg_base = pb.PortfolioConfig(max_positions=1, max_single_weight=0.45, fair_step_weight=0.45, heavy_step_weight=0.45)
+    cfg_mid = pb.PortfolioConfig(
+        max_positions=1,
+        max_single_weight=0.45,
+        fair_step_weight=0.45,
+        heavy_step_weight=0.45,
+        workup_reject_as_of_by_symbol=(("SYN_REJ", "2020-01-25"),),
+    )
+    res_base_pre = pb.simulate_portfolio_fast(al, cfg_base, end_t=pre_idx, record_trades=True)
+    res_mid_pre = pb.simulate_portfolio_fast(al, cfg_mid, end_t=pre_idx, record_trades=True)
+    assert any(t["side"].startswith("BUY_") and t["date"] == "2020-01-06" for t in res_base_pre["trades"])
+    assert res_mid_pre["trades"] == res_base_pre["trades"]
+    assert res_mid_pre["total_nav"] == pytest.approx(res_base_pre["total_nav"])
+
+    res_mid_full = pb.simulate_portfolio_fast(al, cfg_mid, record_trades=True)
+    sells = [t for t in res_mid_full["trades"] if t["side"] == "SELL_WORKUP_REJECT"]
+    assert len(sells) == 1
+    assert sells[0]["date"] >= "2020-01-25"
+    buys_after = [t for t in res_mid_full["trades"] if t["side"].startswith("BUY_") and t["date"] >= "2020-01-25"]
+    assert buys_after == []
+
+    # 3) Invalid date fails closed
+    with pytest.raises(ValueError):
+        pb.PortfolioConfig(workup_reject_as_of_by_symbol=(("SYN_REJ", "bad-date"),))
