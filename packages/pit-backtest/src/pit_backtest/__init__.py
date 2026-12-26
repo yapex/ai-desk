@@ -23,6 +23,16 @@ from pit_backtest.panel import (
     save_panel_npz,
     validate_cn_whitelist_join,
 )
+from pit_backtest.portfolio import (
+    CONC6_MOAT_NOSWAP_CONFIG,
+    PortfolioAlignedMatrix,
+    PortfolioConfig,
+    PortfolioSignals,
+    align_portfolio_panel,
+    build_portfolio_signals,
+    run_portfolio_cohorts,
+    simulate_portfolio_fast,
+)
 from pit_backtest.signals import SignalTable, build_signal_table
 from pit_backtest.xbrl_index import (
     CompanyFactsIndex,
@@ -34,6 +44,7 @@ from pit_backtest.xbrl_index import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "CONC6_MOAT_NOSWAP_CONFIG",
     "CohortEntry",
     "CohortSamplingSpec",
     "CompanyFactsIndex",
@@ -44,11 +55,16 @@ __all__ = [
     "PanelDataset",
     "PitBacktestError",
     "PitLeakError",
+    "PortfolioAlignedMatrix",
+    "PortfolioConfig",
+    "PortfolioSignals",
     "S3_HEAVY_SWING_CONFIG",
     "S5_FRAGILE_EXIT_CONFIG",
     "S5_S3_COMBO_CONFIG",
     "SignalTable",
     "TrialLedger",
+    "align_portfolio_panel",
+    "build_portfolio_signals",
     "build_signal_table",
     "compile_panel",
     "extract_us_pit_checkpoints",
@@ -60,7 +76,9 @@ __all__ = [
     "run_backtest",
     "run_cohort_matrix",
     "run_multi_seed_check",
+    "run_portfolio_cohorts",
     "save_panel_npz",
+    "simulate_portfolio_fast",
     "simulate_stock_fast",
     "validate_cn_whitelist_join",
 ]

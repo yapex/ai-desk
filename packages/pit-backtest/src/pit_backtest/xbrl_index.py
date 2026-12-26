@@ -384,8 +384,8 @@ class CompanyFactsIndex:
         *,
         is_instant: bool,
     ) -> list[dict[str, Any]]:
-        # Pass 1: determine longest duration per (end_i32, pt) for flow tables
-        longest: dict[tuple[int, str], int] = {}
+        # Pass 1: determine longest duration per (end_i32, pt, field_name) so 3M-only sub-fields are not dropped by 9M Revenue
+        longest: dict[tuple[int, str, str], int] = {}
         eligible: list[tuple[str, int, str, FactRecord]] = []
         for (fn, prio_idx, tag), recs in recs_map.items():
             for r in recs:
@@ -395,9 +395,9 @@ class CompanyFactsIndex:
                     continue
                 eligible.append((fn, prio_idx, tag, r))
                 if not is_instant:
-                    rk = (r.end_i32, r.period_type)
-                    if r.days > longest.get(rk, 0):
-                        longest[rk] = r.days
+                    rk_f = (r.end_i32, r.period_type, fn)
+                    if r.days > longest.get(rk_f, 0):
+                        longest[rk_f] = r.days
 
         rows_by_key: dict[tuple[int, str], dict[str, Any]] = {}
         best_meta: dict[tuple[int, str, str], tuple[int, int, int]] = {}
@@ -406,7 +406,7 @@ class CompanyFactsIndex:
 
         for fn, prio_idx, tag, r in eligible:
             rk = (r.end_i32, r.period_type)
-            if (not is_instant) and r.days < longest.get(rk, 0):
+            if (not is_instant) and r.days < longest.get((r.end_i32, r.period_type, fn), 0):
                 continue
             if (not is_instant) and fn == "Revenue" and prio_idx <= 4 and r.val > 0.0:
                 rc_map = rev_cands.setdefault(rk, {})
@@ -431,12 +431,15 @@ class CompanyFactsIndex:
                     "filed": r.filed_str,
                     "_filed_i32": r.filed_i32,
                     "fp": r.fp,
+                    "_field_days": {},
                 }
                 rows_by_key[rk] = row
             elif r.filed_i32 >= row["_filed_i32"]:
                 row["filed"] = r.filed_str
                 row["_filed_i32"] = r.filed_i32
             row[fn] = r.val
+            if not is_instant:
+                row["_field_days"][fn] = r.days
 
         if not is_instant:
             # Disambiguate sub-item footnote tags mapped to Revenues vs full consolidated SalesRevenueNet
@@ -506,9 +509,13 @@ def _extract_ttm_flow(
         return None, None
     if (cur["_end_ord"] - prev_fy["_end_ord"]) > 420:
         return None, None
+    cur_days = int((cur.get("_field_days") or {}).get(field, -1))
     prev_q = None
     for r in usable:
         if r["fp"] == "FY" or r["_end_i32"] >= prev_fy["_end_i32"]:
+            continue
+        pq_days = int((r.get("_field_days") or {}).get(field, -1))
+        if cur_days > 0 and pq_days > 0 and abs(cur_days - pq_days) > 25:
             continue
         if abs((cur["_end_ord"] - r["_end_ord"]) - 365) <= 20:
             prev_q = r
@@ -552,6 +559,7 @@ def parse_edgar_instance_multiclass_shares(
     *,
     filed_date: str,
     form: str = "10-K",
+    prefer_class_substring: str = "CommonClassAMember",
 ) -> list[dict[str, Any]]:
     """Extract PIT equivalent diluted common shares from SEC XBRL instance XML for multi-class filers.
 
@@ -642,6 +650,10 @@ def parse_edgar_instance_multiclass_shares(
         by_se.setdefault((s_d, e_d), []).append(cm)
 
     def _pick_primary(members: list[str], se: tuple[str, str]) -> str:
+        if prefer_class_substring:
+            for m in members:
+                if prefer_class_substring in m:
+                    return m
         for m in members:
             if "CommonClassAMember" in m:
                 return m
@@ -833,12 +845,12 @@ def extract_us_pit_checkpoints(
         ttm_capex, cap_fl = _extract_ttm_flow(cf_rows, "CapEx", cutoff_ord)
         if ttm_ocf is None and cf_fy_map:
             lat_cf = cf_fy_map[max(cf_fy_map.keys())]
-            if isinstance(lat_cf.get("NetOperateCashFlow"), (int, float)):
+            if isinstance(lat_cf.get("NetOperateCashFlow"), (int, float)) and 0 <= (cutoff_ord - int(lat_cf["_end_ord"])) <= 420:
                 ttm_ocf = float(lat_cf["NetOperateCashFlow"])
                 ocf_fl = lat_cf["filed"]
         if ttm_capex is None and cf_fy_map:
             lat_cf = cf_fy_map[max(cf_fy_map.keys())]
-            if isinstance(lat_cf.get("CapEx"), (int, float)):
+            if isinstance(lat_cf.get("CapEx"), (int, float)) and 0 <= (cutoff_ord - int(lat_cf["_end_ord"])) <= 420:
                 ttm_capex = abs(float(lat_cf["CapEx"]))
                 cap_fl = lat_cf["filed"]
         ttm_cap_abs = abs(float(ttm_capex)) if ttm_capex is not None else 0.0

@@ -251,3 +251,94 @@ def test_consolidated_revenue_disambiguation_and_op_reported_flag():
     assert cps[0]["fy_history"][0]["op_reported"] is True
     assert cps[1]["fy_history"][1]["operating_profit"] == pytest.approx(0.0)
     assert cps[1]["fy_history"][1]["op_reported"] is False
+
+
+def test_multiclass_shares_prefer_class_b_for_convertible_dual_class():
+    from pit_backtest.xbrl_index import parse_edgar_instance_multiclass_shares
+
+    xml_conv = """<?xml version="1.0" encoding="UTF-8"?>
+    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:xbrldi="http://xbrl.org/2006/xbrldi" xmlns:us-gaap="http://fasb.org/us-gaap/2024">
+      <xbrli:context id="c_cons">
+        <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0008888888</xbrli:identifier></xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-01-01</xbrli:startDate><xbrli:endDate>2024-12-31</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="c_clsA">
+        <xbrli:entity>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0008888888</xbrli:identifier>
+          <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassAMember</xbrldi:explicitMember></xbrli:segment>
+        </xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-01-01</xbrli:startDate><xbrli:endDate>2024-12-31</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <xbrli:context id="c_clsB">
+        <xbrli:entity>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0008888888</xbrli:identifier>
+          <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">us-gaap:CommonClassBMember</xbrldi:explicitMember></xbrli:segment>
+        </xbrli:entity>
+        <xbrli:period><xbrli:startDate>2024-01-01</xbrli:startDate><xbrli:endDate>2024-12-31</xbrli:endDate></xbrli:period>
+      </xbrli:context>
+      <us-gaap:NetIncomeLoss contextRef="c_cons">30000000000</us-gaap:NetIncomeLoss>
+      <us-gaap:WeightedAverageNumberOfSharesOutstandingBasic contextRef="c_clsA">1000000</us-gaap:WeightedAverageNumberOfSharesOutstandingBasic>
+      <us-gaap:EarningsPerShareBasic contextRef="c_clsA">30000.00</us-gaap:EarningsPerShareBasic>
+      <us-gaap:WeightedAverageNumberOfSharesOutstandingBasic contextRef="c_clsB">1500000000</us-gaap:WeightedAverageNumberOfSharesOutstandingBasic>
+      <us-gaap:EarningsPerShareBasic contextRef="c_clsB">20.00</us-gaap:EarningsPerShareBasic>
+    </xbrli:xbrl>
+    """
+    items_default = parse_edgar_instance_multiclass_shares(xml_conv, filed_date="2025-03-01", form="10-K")
+    items_b = parse_edgar_instance_multiclass_shares(
+        xml_conv,
+        filed_date="2025-03-01",
+        form="10-K",
+        prefer_class_substring="CommonClassBMember",
+    )
+    assert items_default[0]["val"] == pytest.approx(1_000_000.0)
+    assert items_b[0]["val"] == pytest.approx(1_500_000_000.0)
+
+
+def test_per_field_longest_duration_keeps_3m_field_alongside_9m_revenue_and_checks_ytd_days():
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 1000e8},
+                            {"form": "10-Q", "start": "2023-01-01", "end": "2023-09-30", "filed": "2023-10-25", "fp": "Q3", "val": 700e8},
+                            # Q3 2024 Revenues has 9M (273d) YTD
+                            {"form": "10-Q", "start": "2024-01-01", "end": "2024-09-30", "filed": "2024-10-25", "fp": "Q3", "val": 800e8},
+                        ]
+                    }
+                },
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 200e8},
+                            {"form": "10-Q", "start": "2023-01-01", "end": "2023-09-30", "filed": "2023-10-25", "fp": "Q3", "val": 140e8},
+                            {"form": "10-Q", "start": "2024-01-01", "end": "2024-09-30", "filed": "2024-10-25", "fp": "Q3", "val": 160e8},
+                        ]
+                    }
+                },
+                "InterestExpense": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "fp": "FY", "val": 40e8},
+                            # 2023 Q3 InterestExpense reported as 9M (273d) while 2024 Q3 ONLY reports 3M (91d)
+                            {"form": "10-Q", "start": "2023-01-01", "end": "2023-09-30", "filed": "2023-10-25", "fp": "Q3", "val": 30e8},
+                            {"form": "10-Q", "start": "2024-07-01", "end": "2024-09-30", "filed": "2024-10-25", "fp": "Q3", "val": 11e8},
+                        ]
+                    }
+                },
+            }
+        }
+    }
+    idx = CompanyFactsIndex.from_payload(payload)
+    cps = extract_us_pit_checkpoints(
+        idx,
+        us10y_pts=[("2023-01-01", 0.04)],
+        start_date="2024-09-01",
+        end_date="2024-12-31",
+    )
+    assert len(cps) == 1
+    # Revenues Q3 TTM = 1000 + 800 - 700 = 1100
+    assert cps[0]["financials"]["ttm_revenue"] == pytest.approx(1100.0)
+    # InterestExpense MUST NOT subtract 273d(30) from 91d(11) -> 21! Falls back cleanly to FY2023 (40)!
+    assert cps[0]["financials"]["ttm_interest_expense"] == pytest.approx(40.0)

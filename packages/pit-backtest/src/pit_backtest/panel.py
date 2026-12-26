@@ -15,9 +15,9 @@ from pit_backtest.errors import PitLeakError
 DEFAULT_COMPILER_VERSION = "3.0.0"
 
 DEFAULT_FEE_BPS_BY_MARKET: dict[str, float] = {
-    "us": 10.0,
-    "cn": 20.0,
-    "hk": 30.0,
+    "us": 5.0,
+    "cn": 1.5,
+    "hk": 15.0,
 }
 
 
