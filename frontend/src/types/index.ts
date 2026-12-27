@@ -420,6 +420,37 @@ export interface WikiCrossLink {
   snippet: string
 }
 
+export interface WikiVerifiedEvent {
+  by: string
+  at: string
+  is_human: boolean
+  is_current: boolean
+}
+
+export interface WikiGeneratedMeta {
+  by: string
+  at?: string
+}
+
+export interface WikiPageMetadataResponse {
+  wiki_id: string
+  path: string
+  changed: boolean
+  committed: boolean
+  description: string
+  generated: WikiGeneratedMeta | null
+  verified: WikiVerifiedEvent[]
+  trust_tier: 'unverified' | 'machine-confirmed' | 'human-reviewed'
+  has_trust_metadata: boolean
+  verified_stale_after_edit: boolean
+  latest_verified_by: string
+  latest_verified_at: string
+  stale_after: string
+  stale_state: 'unset' | 'fresh' | 'stale' | 'malformed'
+  is_stale: boolean
+  days_until_stale: number | null
+}
+
 export interface WikiPageData {
   wiki_id: string
   rel_path: string
@@ -441,6 +472,18 @@ export interface WikiPageData {
   is_archived: boolean
   is_raw: boolean
   is_entry_page?: boolean
+  description?: string
+  generated?: WikiGeneratedMeta | null
+  verified?: WikiVerifiedEvent[]
+  trust_tier?: 'unverified' | 'machine-confirmed' | 'human-reviewed'
+  has_trust_metadata?: boolean
+  verified_stale_after_edit?: boolean
+  latest_verified_by?: string
+  latest_verified_at?: string
+  stale_after?: string
+  stale_state?: 'unset' | 'fresh' | 'stale' | 'malformed'
+  is_stale?: boolean
+  days_until_stale?: number | null
 }
 
 export interface WikiActivityItem {
@@ -483,6 +526,7 @@ export interface SearchPageHit {
   tags: string[]
   updated: string
   is_archived: boolean
+  description?: string
 }
 
 export interface SearchContentHit {
@@ -1480,6 +1524,14 @@ export interface KnowledgeCardItemData {
   last_used_at: string
   open_note_count: number
   relation_reason?: string
+  description?: string
+  trust_tier?: 'unverified' | 'machine-confirmed' | 'human-reviewed'
+  has_trust_metadata?: boolean
+  verified_stale_after_edit?: boolean
+  stale_after?: string
+  stale_state?: 'unset' | 'fresh' | 'stale' | 'malformed'
+  is_stale?: boolean
+  days_until_stale?: number | null
 }
 
 export interface WikiCardsResponse {
@@ -1539,10 +1591,28 @@ export interface LoopSchedulerStatusResponse {
   recent_runs: LoopJobRunRecord[]
 }
 
+export interface StaleWikiPageItem {
+  wiki_id: string
+  wiki_name: string
+  rel_path: string
+  title: string
+  page_type: string
+  description: string
+  stale_after: string
+  stale_state: 'stale' | 'malformed'
+  days_until_stale: number | null
+  trust_tier: 'unverified' | 'machine-confirmed' | 'human-reviewed'
+  verified_stale_after_edit: boolean
+  updated: string
+}
+
 export interface KnowledgeLoopRadarSummary {
   open_questions: KnowledgeQuestionItem[]
   daily_cards: KnowledgeCardItemData[]
   inbox_channel_counts: InboxChannelCounts
   unclassified_spark_count: number
   scheduler_enabled: boolean
+  stale_pages?: StaleWikiPageItem[]
+  stale_page_count?: number
+  reverify_needed_count?: number
 }

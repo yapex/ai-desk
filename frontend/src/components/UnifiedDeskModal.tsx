@@ -2672,6 +2672,11 @@ export function UnifiedDeskModal({
                                         </span>
                                       )}
                                     </div>
+                                    {hit.description && (
+                                      <div className="truncate pl-5 text-[11px] opacity-75">
+                                        {hit.description}
+                                      </div>
+                                    )}
                                     <div className="truncate pl-5 text-[10px] opacity-55">{hit.rel_path}</div>
                                   </div>
                                   <ExternalLink className="h-3 w-3 shrink-0 opacity-40" />
@@ -2743,6 +2748,11 @@ export function UnifiedDeskModal({
                                           </span>
                                           <span className="truncate">{hit.title}</span>
                                         </div>
+                                        {hit.description && (
+                                          <div className="truncate text-[11px] opacity-75">
+                                            {hit.description}
+                                          </div>
+                                        )}
                                         <div className="truncate text-[10px] opacity-55">{hit.rel_path}</div>
                                       </div>
                                       <ExternalLink className="h-3 w-3 shrink-0 opacity-45" />

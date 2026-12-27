@@ -19,6 +19,7 @@ from .wiki_index import (
     WikiSecurityError,
     resolve_safe_relpath,
 )
+from .wiki_metadata import compute_freshness, compute_trust_tier
 
 _META_ROOT_FILES = frozenset(
     {
@@ -75,6 +76,9 @@ def _extract_section_text(body: str, heading_re: re.Pattern[str]) -> str:
 def _extract_card_summary(rec: Any, override: str = "") -> str:
     if override.strip():
         return _clean_summary_text(override, 180)
+    desc = str(getattr(rec, "description", "") or "").strip()
+    if desc:
+        return _clean_summary_text(desc, 170)
     body = rec.body_markdown or ""
 
     if rec.page_type == "entity" or "当前判定" in body:
@@ -179,6 +183,11 @@ def _project_snapshot_cards(
             if len(applicable_targets) >= 5:
                 break
 
+        trust = compute_trust_tier(
+            getattr(rec, "generated", None),
+            getattr(rec, "verified", ()),
+        )
+        fresh = compute_freshness(getattr(rec, "stale_after", ""))
         cards.append(
             {
                 "wiki_id": wid,
@@ -191,6 +200,7 @@ def _project_snapshot_cards(
                 "is_unclassified": rp.replace("\\", "/").startswith("raw/ideas/未分类/"),
                 "updated": rec.updated or rec.created or "",
                 "created": rec.created or "",
+                "description": str(getattr(rec, "description", "") or ""),
                 "summary": summary,
                 "tags": list(rec.tags or ())[:6],
                 "topic_cluster": cluster,
@@ -203,6 +213,13 @@ def _project_snapshot_cards(
                 "last_sprouted_at": str(st.get("last_sprouted_at") or ""),
                 "last_used_at": str(st.get("last_used_at") or ""),
                 "open_note_count": open_note_counts.get((wid, rp), 0),
+                "trust_tier": trust["trust_tier"],
+                "has_trust_metadata": trust["has_trust_metadata"],
+                "verified_stale_after_edit": trust["verified_stale_after_edit"],
+                "stale_after": fresh["stale_after"],
+                "stale_state": fresh["stale_state"],
+                "is_stale": fresh["is_stale"],
+                "days_until_stale": fresh["days_until_stale"],
             }
         )
     return cards
@@ -575,6 +592,68 @@ def extract_open_questions_from_wiki(
     return {"created_count": len(created), "questions": created}
 
 
+def collect_stale_wiki_pages(
+    store: DeskStore,
+    index_mgr: WikiIndexManager,
+    *,
+    limit: int = 20,
+    now: datetime | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Scan all mounted wikis for stale/malformed `stale_after` pages and post-edit unverified count."""
+    stale_items: list[dict[str, Any]] = []
+    reverify_needed_count = 0
+    seen_keys: set[tuple[str, str]] = set()
+
+    for wiki in store.list_wikis():
+        if not wiki.get("exists"):
+            continue
+        wid = str(wiki["id"])
+        wname = str(wiki.get("name") or wid)
+        try:
+            snap = index_mgr.get_snapshot(wiki)
+        except Exception:
+            continue
+        for rp, rec in snap.pages.items():
+            if rec.is_archived or (wid, rp) in seen_keys:
+                continue
+            seen_keys.add((wid, rp))
+            trust = compute_trust_tier(
+                getattr(rec, "generated", None),
+                getattr(rec, "verified", ()),
+            )
+            if trust["verified_stale_after_edit"]:
+                reverify_needed_count += 1
+            fresh = compute_freshness(getattr(rec, "stale_after", ""), now=now)
+            if not fresh["is_stale"]:
+                continue
+            stale_items.append(
+                {
+                    "wiki_id": wid,
+                    "wiki_name": wname,
+                    "rel_path": rp,
+                    "title": rec.title,
+                    "page_type": rec.page_type,
+                    "description": str(getattr(rec, "description", "") or ""),
+                    "stale_after": fresh["stale_after"],
+                    "stale_state": fresh["stale_state"],
+                    "days_until_stale": fresh["days_until_stale"],
+                    "trust_tier": trust["trust_tier"],
+                    "verified_stale_after_edit": trust["verified_stale_after_edit"],
+                    "updated": rec.updated or rec.created or "",
+                }
+            )
+
+    stale_items.sort(
+        key=lambda item: (
+            0 if item["stale_state"] == "malformed" else 1,
+            item["days_until_stale"] if isinstance(item["days_until_stale"], int) else -999999,
+            item["rel_path"],
+        )
+    )
+    eff_limit = max(1, min(int(limit), 500))
+    return stale_items[:eff_limit], reverify_needed_count
+
+
 def build_knowledge_loop_radar_summary(
     settings: Settings,
     store: DeskStore,
@@ -624,10 +703,19 @@ def build_knowledge_loop_radar_summary(
         except Exception:
             pass
 
+    all_stale_pages, reverify_needed_count = collect_stale_wiki_pages(
+        store,
+        index_mgr,
+        limit=500,
+    )
+
     return {
         "open_questions": open_qs,
         "daily_cards": daily_cards[:3],
         "inbox_channel_counts": channel_counts,
         "unclassified_spark_count": unclassified_count,
         "scheduler_enabled": bool(store.get_loop_scheduler_prefs().get("enabled")),
+        "stale_pages": all_stale_pages[:12],
+        "stale_page_count": len(all_stale_pages),
+        "reverify_needed_count": reverify_needed_count,
     }

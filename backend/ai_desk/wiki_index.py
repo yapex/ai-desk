@@ -301,6 +301,10 @@ class WikiPageRecord:
     size: int
     is_archived: bool
     is_raw: bool
+    description: str = ""
+    generated: dict[str, str] | None = None
+    verified: list[dict[str, Any]] = field(default_factory=list)
+    stale_after: str = ""
 
 
 @dataclass
@@ -526,6 +530,10 @@ def _parse_page(rel_path: str, file_path: Path, stat_res: os.stat_result) -> Wik
     plain_text = re.sub(r"[#*_`>\[\]]+", " ", body)
     plain_text = re.sub(r"\s+", " ", plain_text).strip()
 
+    from .wiki_metadata import extract_okf_metadata
+
+    okf = extract_okf_metadata(fm)
+
     return WikiPageRecord(
         rel_path=rel_path,
         stem=stem,
@@ -546,6 +554,10 @@ def _parse_page(rel_path: str, file_path: Path, stat_res: os.stat_result) -> Wik
         size=stat_res.st_size,
         is_archived=is_archived,
         is_raw=is_raw,
+        description=okf["description"],
+        generated=okf["generated"],
+        verified=okf["verified"],
+        stale_after=okf["stale_after"],
     )
 
 
@@ -894,6 +906,7 @@ def build_tree_nodes(snapshot: WikiIndexSnapshot) -> list[dict[str, Any]]:
                     "page_type": page.page_type,
                     "updated": page.updated,
                     "is_archived": page.is_archived,
+                    "description": page.description,
                 }
             )
 

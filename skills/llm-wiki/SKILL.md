@@ -33,8 +33,12 @@ Generic, zero-external-dependency Markdown knowledge base engine built into AI D
 # Initialize a new wiki (creates skeleton + git repo)
 ai-desk wiki init /path/to/vault --title "My Research Wiki"
 
-# Create or update a live page (auto-updates index.md and log.md)
+# Create or update a live page (auto-updates index.md and log.md; optional OKF metadata flags)
 ai-desk wiki page --vault /path/to/vault --type entity --name "Acme Corp" --file note.md
+ai-desk wiki page --vault /path/to/vault --type entity --name "Acme Corp" --description "One-line summary" --stale-after 2027-03-31 --file note.md
+
+# Surgically record human verification, description, or review deadline without re-serializing unrelated YAML keys
+ai-desk wiki verify --vault /path/to/vault --path entities/Acme\ Corp.md --by human:yapex --stale-after 2027-06-30 --json
 
 # Write a dated or fixed-name company report (prior fixed-name reports auto-archive)
 ai-desk wiki report --vault /path/to/vault --company "Acme Corp" --title "2026Q3财报拆解" --file report.md

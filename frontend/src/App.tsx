@@ -1843,6 +1843,15 @@ export default function App() {
                 void handleSelectPage(card.rel_path)
               }
             }}
+            onOpenStalePage={(sp) => {
+              if (sp.wiki_id && sp.wiki_id !== activeWikiId) {
+                void handleOpenCrossWikiLink(sp.wiki_id, sp.rel_path, undefined, false)
+              } else {
+                setActiveTab('wiki')
+                setWikiViewMode('directory')
+                void handleSelectPage(sp.rel_path)
+              }
+            }}
           />
         ) : activeTab === 'flow' && flowState ? (
           <ResearchFlowCard
@@ -2030,6 +2039,9 @@ export default function App() {
             onOpenCrossWikiLink={(wid, rel, anc) => void handleOpenCrossWikiLink(wid, rel, anc, false)}
             wikiId={activeWikiId}
             onSwitchToCardView={() => setWikiViewMode('cards')}
+            onRefreshPage={() => {
+              if (pageData?.rel_path) void handleSelectPage(pageData.rel_path)
+            }}
             onNotify={(msg) => notifyToast(msg)}
           />
           )

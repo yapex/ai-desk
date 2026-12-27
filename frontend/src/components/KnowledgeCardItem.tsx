@@ -21,6 +21,7 @@ import type {
   KnowledgeCardVerdict,
 } from '../types'
 import { formatCardKindBadge } from '../utils/knowledgeLoop'
+import { formatStaleBadge, formatTrustTierBadge } from '../utils/okfMetadata'
 
 interface KnowledgeCardItemProps {
   card: KnowledgeCardItemData
@@ -58,6 +59,8 @@ export function KnowledgeCardItem({
   const [confirmArchive, setConfirmArchive] = useState(false)
 
   const badge = formatCardKindBadge(card.kind)
+  const trustBadge = formatTrustTierBadge(card)
+  const staleBadge = formatStaleBadge(card)
 
   const handleVerdict = async (next: KnowledgeCardVerdict) => {
     const eff: KnowledgeCardVerdict = card.verdict === next ? 'normal' : next
@@ -277,6 +280,30 @@ export function KnowledgeCardItem({
           {card.open_note_count > 0 && (
             <span className="rounded-full bg-blue-500/12 px-2 py-0.5 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
               {card.open_note_count} 条批注
+            </span>
+          )}
+          {card.is_stale && staleBadge && (
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${staleBadge.className}`}
+              title={staleBadge.title}
+            >
+              {card.stale_state === 'malformed' ? '⏰ 日期异常' : '⏰ 待复审'}
+            </span>
+          )}
+          {card.trust_tier === 'human-reviewed' && trustBadge && (
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${trustBadge.className}`}
+              title={trustBadge.title}
+            >
+              ✓ 已核
+            </span>
+          )}
+          {card.verified_stale_after_edit && trustBadge && (
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${trustBadge.className}`}
+              title={trustBadge.title}
+            >
+              ⚠ 改后待复核
             </span>
           )}
         </div>

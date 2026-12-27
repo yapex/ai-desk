@@ -29,11 +29,13 @@ from .wiki_engine import (
 from .wiki_index import (
     WikiIndexManager,
     WikiIndexSnapshot,
+    WikiPageNotFoundError,
     WikiSecurityError,
     parse_frontmatter,
     resolve_local_external_ref,
     resolve_safe_relpath,
 )
+from .wiki_metadata import extract_okf_metadata, patch_frontmatter_metadata, utc_now_rfc3339
 
 _WIKI_LOCKS: dict[str, asyncio.Lock] = {}
 
@@ -152,20 +154,29 @@ def _build_frontmatter(
     tags: list[str],
     sources: list[str],
     today_iso: str | None = None,
+    description: str = "",
+    stale_after: str = "",
 ) -> str:
     day = today_iso or date.today().isoformat()
     tag_str = ", ".join(tags)
     src_str = ", ".join(sources)
-    return (
-        "---\n"
-        f"title: {title}\n"
-        f"created: {day}\n"
-        f"updated: {day}\n"
-        f"type: {ptype}\n"
-        f"tags: [{tag_str}]\n"
-        f"sources: [{src_str}]\n"
-        "---\n\n"
-    )
+    lines = [
+        "---",
+        f"title: {title}",
+        f"created: {day}",
+        f"updated: {day}",
+        f"type: {ptype}",
+    ]
+    desc_clean = str(description or "").replace("\n", " ").strip()
+    if desc_clean:
+        lines.append(f"description: {json.dumps(desc_clean, ensure_ascii=False) if any(c in desc_clean for c in (':', '#', '[', ']', '{', '}', ',')) else desc_clean}")
+    lines.append(f"tags: [{tag_str}]")
+    lines.append(f"sources: [{src_str}]")
+    stale_clean = str(stale_after or "").strip()
+    if stale_clean:
+        lines.append(f"stale_after: {json.dumps(stale_clean, ensure_ascii=False)}")
+    lines.append("---")
+    return "\n".join(lines) + "\n\n"
 
 
 def _run_cmd_sync(
@@ -1728,10 +1739,21 @@ def _apply_native_wiki_write_sync(
     summary: str,
     markdown: str,
     fixed_name: str = "",
+    description: str = "",
+    stale_after: str = "",
 ) -> list[str]:
+    eff_desc = (description or "").strip() or (summary or "").strip()
     if intent == "raw":
         if page_type == "mp":
-            return write_wiki_mp(root, title=title, markdown=markdown, tags=tags, sources=sources)
+            return write_wiki_mp(
+                root,
+                title=title,
+                markdown=markdown,
+                tags=tags,
+                sources=sources,
+                description=eff_desc,
+                stale_after=stale_after,
+            )
         if page_type == "report" and company.strip():
             return write_wiki_report(
                 root,
@@ -1741,6 +1763,8 @@ def _apply_native_wiki_write_sync(
                 tags=tags,
                 sources=sources,
                 fixed_name=fixed_name,
+                description=eff_desc,
+                stale_after=stale_after,
             )
         return write_wiki_idea(
             root,
@@ -1749,6 +1773,8 @@ def _apply_native_wiki_write_sync(
             markdown=markdown,
             tags=tags,
             sources=sources,
+            description=eff_desc,
+            stale_after=stale_after,
         )
     return write_wiki_page(
         root,
@@ -1758,6 +1784,8 @@ def _apply_native_wiki_write_sync(
         tags=tags,
         sources=sources,
         summary=summary,
+        description=eff_desc,
+        stale_after=stale_after,
     )
 
 
@@ -1772,6 +1800,8 @@ def _apply_generic_write_sync(
     tags: list[str],
     sources: list[str],
     markdown: str,
+    description: str = "",
+    stale_after: str = "",
 ) -> list[str]:
     today_iso = date.today().isoformat()
     body = _strip_frontmatter_clean(markdown)
@@ -1783,7 +1813,17 @@ def _apply_generic_write_sync(
         target = root / "raw" / f"{today_iso}-{safe_title}.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
-            _build_frontmatter(title=title, ptype="raw", tags=tags, sources=sources, today_iso=today_iso) + body + "\n",
+            _build_frontmatter(
+                title=title,
+                ptype="raw",
+                tags=tags,
+                sources=sources,
+                today_iso=today_iso,
+                description=description,
+                stale_after=stale_after,
+            )
+            + body
+            + "\n",
             encoding="utf-8",
         )
     elif intent == "update_live":
@@ -1795,10 +1835,28 @@ def _apply_generic_write_sync(
         cand.parent.mkdir(parents=True, exist_ok=True)
         if cand.is_file():
             old_txt = _bump_frontmatter_updated(cand.read_text(encoding="utf-8"), today_iso)
+            old_txt = patch_frontmatter_metadata(
+                old_txt,
+                description=description.strip() if description.strip() else None,
+                generated={"by": "ai-desk/writeback", "at": utc_now_rfc3339()},
+                stale_after=stale_after.strip() if stale_after.strip() else None,
+                default_title=safe_target,
+                default_type=page_type or "note",
+            )
             cand.write_text(f"{old_txt.rstrip()}\n\n---\n\n## 更新 {today_iso}\n\n{body}\n", encoding="utf-8")
         else:
             cand.write_text(
-                _build_frontmatter(title=safe_target, ptype=page_type or "note", tags=tags, sources=sources, today_iso=today_iso) + body + "\n",
+                _build_frontmatter(
+                    title=safe_target,
+                    ptype=page_type or "note",
+                    tags=tags,
+                    sources=sources,
+                    today_iso=today_iso,
+                    description=description,
+                    stale_after=stale_after,
+                )
+                + body
+                + "\n",
                 encoding="utf-8",
             )
         target = cand
@@ -1806,7 +1864,17 @@ def _apply_generic_write_sync(
         target = root / "research" / f"{safe_target}.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
-            _build_frontmatter(title=safe_target, ptype=page_type or "research", tags=tags, sources=sources, today_iso=today_iso) + body + "\n",
+            _build_frontmatter(
+                title=safe_target,
+                ptype=page_type or "research",
+                tags=tags,
+                sources=sources,
+                today_iso=today_iso,
+                description=description,
+                stale_after=stale_after,
+            )
+            + body
+            + "\n",
             encoding="utf-8",
         )
     touched.append(target.relative_to(root).as_posix())
@@ -1840,6 +1908,8 @@ async def apply_writeback(
     tags: list[str] | None = None,
     sources: list[str] | None = None,
     summary: str = "",
+    description: str = "",
+    stale_after: str = "",
     thread_id: str = "",
     message_id: str = "",
     include_thread_transcript: bool = False,
@@ -2095,6 +2165,8 @@ async def apply_writeback(
                     sources=clean_sources,
                     summary=summary,
                     markdown=clean_body,
+                    description=description,
+                    stale_after=stale_after,
                 )
             elif adapter == "warren_buffett":
                 main_touched = await asyncio.to_thread(
@@ -2121,6 +2193,8 @@ async def apply_writeback(
                     tags=clean_tags,
                     sources=clean_sources,
                     markdown=clean_body,
+                    description=description,
+                    stale_after=stale_after,
                 )
 
             main_note_rel = next(
@@ -2311,3 +2385,80 @@ async def quick_save_thread_to_wiki(
         "warnings": draft_res["warnings"],
         "model_label": draft_res["model_label"],
     }
+
+
+async def update_wiki_page_metadata(
+    settings: Settings,
+    store: DeskStore,
+    index_mgr: WikiIndexManager,
+    *,
+    wiki_id: str,
+    rel_path: str,
+    description: str | None = None,
+    verify: bool = False,
+    verify_by: str = "human:yapex",
+    stale_after: str | None = None,
+    clear_stale_after: bool = False,
+) -> dict[str, Any]:
+    """Surgically patch OKF metadata on a single Markdown page and commit only that file if git-tracked."""
+    _ = settings
+    wiki = store.get_wiki(wiki_id)
+    if not wiki:
+        raise WikiPageNotFoundError(f"未找到挂载的 Wiki：{wiki_id}")
+    root = Path(wiki["root_path"]).expanduser().resolve()
+    if not root.is_dir():
+        raise WikiPageNotFoundError(f"Wiki 根目录不存在：{root}")
+
+    target_fs = resolve_safe_relpath(root, rel_path)
+    norm_rel = target_fs.relative_to(root).as_posix()
+    if target_fs.suffix.lower() not in (".md", ".markdown") or not target_fs.is_file():
+        raise WikiPageNotFoundError(f"页面不存在：{rel_path}")
+
+    eff_verify_by = (verify_by or "human:yapex").strip() or "human:yapex"
+    if verify and not eff_verify_by:
+        raise WritebackError("verify_by 不能为空")
+
+    lock = _get_wiki_lock(wiki_id)
+    async with lock:
+        old_text = target_fs.read_text(encoding="utf-8")
+        try:
+            new_text = patch_frontmatter_metadata(
+                old_text,
+                description=description,
+                add_verified={"by": eff_verify_by, "at": utc_now_rfc3339()} if verify else None,
+                stale_after=stale_after,
+                clear_stale_after=clear_stale_after,
+                default_title=target_fs.stem,
+            )
+        except ValueError as exc:
+            raise WritebackError(str(exc)) from exc
+
+        changed = new_text != old_text
+        committed = False
+        if changed:
+            target_fs.write_text(new_text, encoding="utf-8")
+            is_git = await asyncio.to_thread(_is_git_repo_sync, root)
+            if is_git:
+                rc_diff, out_diff, _ = await _run_cmd(
+                    ["git", "-C", str(root), "status", "--porcelain", "--", norm_rel]
+                )
+                if rc_diff == 0 and out_diff.strip():
+                    rc_add, _, _ = await _run_cmd(
+                        ["git", "-C", str(root), "add", "--", norm_rel]
+                    )
+                    if rc_add == 0:
+                        rc_ci, _, _ = await _run_cmd(
+                            ["git", "-C", str(root), "commit", "-m", f"ai-desk: metadata {norm_rel}"]
+                        )
+                        committed = rc_ci == 0
+
+        index_mgr.invalidate(wiki_id)
+        fm, _ = parse_frontmatter(new_text)
+        okf = extract_okf_metadata(fm)
+        return {
+            "wiki_id": wiki_id,
+            "path": norm_rel,
+            "changed": changed,
+            "committed": committed,
+            **okf,
+        }

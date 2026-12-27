@@ -67,6 +67,7 @@ import type {
   WikiActivityResponse,
   WikiCardsResponse,
   WikiPageData,
+  WikiPageMetadataResponse,
   WikiProfile,
   WikiSearchResponse,
   WikiTreeResponse,
@@ -212,6 +213,26 @@ export const api = {
   getWikiPage: (wikiId: string, path: string) =>
     reqJson<WikiPageData>(
       `/api/wikis/${encodeURIComponent(wikiId)}/page?path=${encodeURIComponent(path)}`
+    ),
+
+  updateWikiPageMetadata: (
+    wikiId: string,
+    payload: {
+      path: string
+      description?: string
+      verify?: boolean
+      verify_by?: string
+      stale_after?: string
+      clear_stale_after?: boolean
+    }
+  ) =>
+    reqJson<WikiPageMetadataResponse>(
+      `/api/wikis/${encodeURIComponent(wikiId)}/page/metadata`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
     ),
 
   getWikiActivity: (wikiId: string, days = 14, refresh = false) =>

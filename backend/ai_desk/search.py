@@ -150,6 +150,7 @@ def search_pages_metadata(
                             "tags": page.tags,
                             "updated": page.updated,
                             "is_archived": page.is_archived,
+                            "description": page.description,
                         },
                     )
                 )
@@ -157,6 +158,7 @@ def search_pages_metadata(
 
         title_l = page.title.lower()
         stem_l = page.stem.lower()
+        desc_l = page.description.lower()
         path_l = rel_path.lower()
         tags_l = [t.lower() for t in page.tags]
 
@@ -167,12 +169,14 @@ def search_pages_metadata(
             score += 90
         elif q_clean in title_l or q_clean in stem_l:
             score += 70
+        elif desc_l and q_clean in desc_l:
+            score += 50
         elif q_clean in path_l:
             score += 45
         elif any(q_clean in t for t in tags_l):
             score += 55
         elif len(tokens) > 1 and all(
-            tok in title_l or tok in stem_l or tok in path_l or any(tok in t for t in tags_l)
+            tok in title_l or tok in stem_l or tok in desc_l or tok in path_l or any(tok in t for t in tags_l)
             for tok in tokens
         ):
             score += 50
@@ -194,6 +198,7 @@ def search_pages_metadata(
                         "tags": page.tags,
                         "updated": page.updated,
                         "is_archived": page.is_archived,
+                        "description": page.description,
                     },
                 )
             )

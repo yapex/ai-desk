@@ -17,6 +17,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from .wiki_metadata import extract_okf_metadata, patch_frontmatter_metadata, utc_now_rfc3339
+
 PAGE_DIRS: dict[str, str] = {
     "entity": "entities",
     "concept": "concepts",
@@ -91,6 +93,12 @@ type: entity | concept | industry | research | people | topic | report | raw
 updated: YYYY-MM-DD
 tags: [tag1, tag2]
 sources: [来源]
+# 可选（渐进吸收 OKF v0.3）：
+# description: 一句话摘要（供索引、检索与卡片优先展示）
+# generated: { by: ai-desk/wiki-engine, at: "YYYY-MM-DDTHH:MM:SSZ" }
+# verified:
+#   - { by: "human:yapex", at: "YYYY-MM-DDTHH:MM:SSZ" }
+# stale_after: "YYYY-MM-DD"
 ---
 ```
 """
@@ -161,6 +169,10 @@ def build_frontmatter(
     tags: list[str] | None = None,
     sources: list[str] | None = None,
     today_iso: str | None = None,
+    description: str = "",
+    generated_by: str = "",
+    generated_at: str = "",
+    stale_after: str = "",
 ) -> str:
     day = today_iso or date.today().isoformat()
     clean_tags = [str(t).strip().replace(",", "") for t in (tags or []) if str(t).strip()]
@@ -169,15 +181,27 @@ def build_frontmatter(
         clean_sources = ["ai-desk"]
     tags_yaml = "[" + ", ".join(clean_tags) + "]" if clean_tags else "[]"
     sources_yaml = "[" + ", ".join(_yaml_scalar(s) for s in clean_sources) + "]"
-    return (
-        "---\n"
-        f"title: {_yaml_scalar(title)}\n"
-        f"type: {ptype}\n"
-        f"updated: {day}\n"
-        f"tags: {tags_yaml}\n"
-        f"sources: {sources_yaml}\n"
-        "---\n\n"
-    )
+    lines = [
+        "---",
+        f"title: {_yaml_scalar(title)}",
+        f"type: {ptype}",
+        f"updated: {day}",
+    ]
+    desc_clean = str(description or "").replace("\n", " ").strip()
+    if desc_clean:
+        lines.append(f"description: {_yaml_scalar(desc_clean)}")
+    lines.append(f"tags: {tags_yaml}")
+    lines.append(f"sources: {sources_yaml}")
+    gen_by = str(generated_by or "").strip()
+    if gen_by:
+        gen_at = str(generated_at or "").strip() or utc_now_rfc3339()
+        by_val = json.dumps(gen_by, ensure_ascii=False) if any(c in gen_by for c in (":", " ", '"')) else _yaml_scalar(gen_by)
+        lines.append(f"generated: {{ by: {by_val}, at: {json.dumps(gen_at, ensure_ascii=False)} }}")
+    stale_clean = str(stale_after or "").strip()
+    if stale_clean:
+        lines.append(f"stale_after: {json.dumps(stale_clean, ensure_ascii=False)}")
+    lines.append("---")
+    return "\n".join(lines) + "\n\n"
 
 
 def unique_path(path: Path) -> Path:
@@ -366,10 +390,16 @@ def write_wiki_page(
     tags: list[str] | None = None,
     sources: list[str] | None = None,
     summary: str = "",
+    description: str = "",
+    generated_by: str = "ai-desk/wiki-engine",
+    generated_at: str = "",
+    stale_after: str = "",
     today_iso: str | None = None,
 ) -> list[str]:
     """Create or update a live page under `{page_dir}/{name}.md`, maintaining index.md & log.md."""
     day = today_iso or date.today().isoformat()
+    eff_desc = (description or "").strip() or (summary or "").strip()
+    eff_gen_at = (generated_at or "").strip() or (utc_now_rfc3339() if generated_by else "")
     root_res = Path(root).expanduser().resolve()
     ptype = page_type if page_type in PAGE_DIRS else "research"
     folder = PAGE_DIRS[ptype]
@@ -382,6 +412,14 @@ def write_wiki_page(
     touched: list[str] = []
     if target.is_file():
         old_text = bump_frontmatter_updated(target.read_text(encoding="utf-8"), day)
+        old_text = patch_frontmatter_metadata(
+            old_text,
+            description=eff_desc if eff_desc else None,
+            generated={"by": generated_by, "at": eff_gen_at} if generated_by else None,
+            stale_after=stale_after.strip() if stale_after.strip() else None,
+            default_title=safe_name,
+            default_type=ptype,
+        )
         updated_text = f"{old_text.rstrip()}\n\n---\n\n## 更新 {day}\n\n{body}\n"
         target.write_text(updated_text, encoding="utf-8")
         action = "update"
@@ -393,6 +431,10 @@ def write_wiki_page(
                 tags=tags,
                 sources=sources,
                 today_iso=day,
+                description=eff_desc,
+                generated_by=generated_by,
+                generated_at=eff_gen_at,
+                stale_after=stale_after,
             )
             + body
             + "\n"
@@ -403,7 +445,7 @@ def write_wiki_page(
     rel = target.relative_to(root_res).as_posix()
     touched.append(rel)
 
-    if _update_index_section(root_res, section=section, entry_rel=rel, title=safe_name, summary=summary):
+    if _update_index_section(root_res, section=section, entry_rel=rel, title=safe_name, summary=summary or eff_desc):
         touched.append("index.md")
     log_rel = _append_log(root_res, action, safe_name, [rel], today_iso=day)
     if log_rel:
@@ -420,6 +462,10 @@ def write_wiki_report(
     tags: list[str] | None = None,
     sources: list[str] | None = None,
     fixed_name: str = "",
+    description: str = "",
+    generated_by: str = "ai-desk/wiki-engine",
+    generated_at: str = "",
+    stale_after: str = "",
     today_iso: str | None = None,
 ) -> list[str]:
     """Write a company report under `raw/reports/{company}/`; rotate fixed-name priors to `_archive/`."""
@@ -460,6 +506,10 @@ def write_wiki_report(
             tags=clean_tags,
             sources=sources,
             today_iso=day,
+            description=description,
+            generated_by=generated_by,
+            generated_at=generated_at,
+            stale_after=stale_after,
         )
         + body
         + "\n"
@@ -482,6 +532,10 @@ def write_wiki_idea(
     markdown: str,
     tags: list[str] | None = None,
     sources: list[str] | None = None,
+    description: str = "",
+    generated_by: str = "ai-desk/wiki-engine",
+    generated_at: str = "",
+    stale_after: str = "",
     today_iso: str | None = None,
 ) -> list[str]:
     day = today_iso or date.today().isoformat()
@@ -492,7 +546,17 @@ def write_wiki_idea(
     target.parent.mkdir(parents=True, exist_ok=True)
     body = strip_frontmatter(markdown)
     content = (
-        build_frontmatter(title=safe_title, ptype="raw", tags=tags or ["idea"], sources=sources, today_iso=day)
+        build_frontmatter(
+            title=safe_title,
+            ptype="raw",
+            tags=tags or ["idea"],
+            sources=sources,
+            today_iso=day,
+            description=description,
+            generated_by=generated_by,
+            generated_at=generated_at,
+            stale_after=stale_after,
+        )
         + body
         + "\n"
     )
@@ -512,6 +576,10 @@ def write_wiki_mp(
     markdown: str,
     tags: list[str] | None = None,
     sources: list[str] | None = None,
+    description: str = "",
+    generated_by: str = "ai-desk/wiki-engine",
+    generated_at: str = "",
+    stale_after: str = "",
     today_iso: str | None = None,
 ) -> list[str]:
     day = today_iso or date.today().isoformat()
@@ -522,7 +590,17 @@ def write_wiki_mp(
     target.parent.mkdir(parents=True, exist_ok=True)
     body = strip_frontmatter(markdown)
     content = (
-        build_frontmatter(title=safe_title, ptype="raw", tags=tags or ["article"], sources=sources, today_iso=day)
+        build_frontmatter(
+            title=safe_title,
+            ptype="raw",
+            tags=tags or ["article"],
+            sources=sources,
+            today_iso=day,
+            description=description,
+            generated_by=generated_by,
+            generated_at=generated_at,
+            stale_after=stale_after,
+        )
         + body
         + "\n"
     )
@@ -582,6 +660,9 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
     p_page.add_argument("--tags", nargs="*", default=[])
     p_page.add_argument("--sources", nargs="*", default=[])
     p_page.add_argument("--summary", default="")
+    p_page.add_argument("--description", default="")
+    p_page.add_argument("--stale-after", default="", dest="stale_after")
+    p_page.add_argument("--generated-by", default="ai-desk/wiki-engine", dest="generated_by")
 
     p_rep = sub.add_parser("report", help="Write a company report with fixed-name archiving")
     p_rep.add_argument("--vault", default=".")
@@ -591,6 +672,9 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--file", default="-")
     p_rep.add_argument("--tags", nargs="*", default=["company"])
     p_rep.add_argument("--sources", nargs="*", default=[])
+    p_rep.add_argument("--description", default="")
+    p_rep.add_argument("--stale-after", default="", dest="stale_after")
+    p_rep.add_argument("--generated-by", default="ai-desk/wiki-engine", dest="generated_by")
 
     p_idea = sub.add_parser("idea", help="Save an idea or Q&A note under raw/ideas/")
     p_idea.add_argument("--vault", default=".")
@@ -599,6 +683,9 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
     p_idea.add_argument("--file", default="-")
     p_idea.add_argument("--tags", nargs="*", default=["idea"])
     p_idea.add_argument("--sources", nargs="*", default=[])
+    p_idea.add_argument("--description", default="")
+    p_idea.add_argument("--stale-after", default="", dest="stale_after")
+    p_idea.add_argument("--generated-by", default="ai-desk/wiki-engine", dest="generated_by")
 
     p_mp = sub.add_parser("mp", help="Save a clipped article under raw/mp/")
     p_mp.add_argument("--vault", default=".")
@@ -606,6 +693,18 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
     p_mp.add_argument("--file", default="-")
     p_mp.add_argument("--tags", nargs="*", default=["article"])
     p_mp.add_argument("--sources", nargs="*", default=[])
+    p_mp.add_argument("--description", default="")
+    p_mp.add_argument("--stale-after", default="", dest="stale_after")
+    p_mp.add_argument("--generated-by", default="ai-desk/wiki-engine", dest="generated_by")
+
+    p_verify = sub.add_parser("verify", help="Record verification / description / stale_after metadata on a page")
+    p_verify.add_argument("--vault", default=".")
+    p_verify.add_argument("--path", required=True)
+    p_verify.add_argument("--by", default="human:yapex")
+    p_verify.add_argument("--description", default=None)
+    p_verify.add_argument("--stale-after", default=None, dest="stale_after")
+    p_verify.add_argument("--clear-stale-after", action="store_true", dest="clear_stale_after")
+    p_verify.add_argument("--json", action="store_true", dest="as_json")
 
     p_asset = sub.add_parser("asset", help="Copy an asset into assets/")
     p_asset.add_argument("--vault", default=".")
@@ -635,6 +734,9 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
             tags=list(args.tags or []),
             sources=list(args.sources or []),
             summary=args.summary,
+            description=args.description,
+            generated_by=args.generated_by,
+            stale_after=args.stale_after,
         )
         print(str(Path(args.vault).resolve() / touched[0]))
         return 0
@@ -648,6 +750,9 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
             tags=list(args.tags or []),
             sources=list(args.sources or []),
             fixed_name=args.name,
+            description=args.description,
+            generated_by=args.generated_by,
+            stale_after=args.stale_after,
         )
         print(str(Path(args.vault).resolve() / touched[0]))
         return 0
@@ -660,6 +765,9 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
             markdown=_read_cli_body(args.file),
             tags=list(args.tags or []),
             sources=list(args.sources or []),
+            description=args.description,
+            generated_by=args.generated_by,
+            stale_after=args.stale_after,
         )
         print(str(Path(args.vault).resolve() / touched[0]))
         return 0
@@ -671,8 +779,38 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
             markdown=_read_cli_body(args.file),
             tags=list(args.tags or []),
             sources=list(args.sources or []),
+            description=args.description,
+            generated_by=args.generated_by,
+            stale_after=args.stale_after,
         )
         print(str(Path(args.vault).resolve() / touched[0]))
+        return 0
+
+    if args.cmd == "verify":
+        from .wiki_index import parse_frontmatter, resolve_safe_relpath
+
+        root = Path(args.vault).expanduser().resolve()
+        target = resolve_safe_relpath(root, args.path)
+        if not target.is_file():
+            raise FileNotFoundError(f"页面不存在：{args.path}")
+        old_text = target.read_text(encoding="utf-8")
+        new_text = patch_frontmatter_metadata(
+            old_text,
+            description=args.description,
+            add_verified={"by": args.by, "at": utc_now_rfc3339()},
+            stale_after=args.stale_after,
+            clear_stale_after=args.clear_stale_after,
+            default_title=target.stem,
+        )
+        if new_text != old_text:
+            target.write_text(new_text, encoding="utf-8")
+        fm, _ = parse_frontmatter(new_text)
+        meta = extract_okf_metadata(fm)
+        payload = {"path": target.relative_to(root).as_posix(), **meta}
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(str(target))
         return 0
 
     if args.cmd == "asset":

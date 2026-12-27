@@ -36,6 +36,7 @@ import { MarkdownArticle } from './MarkdownArticle'
 import { WikiActivityDashboard } from './WikiActivityDashboard'
 import { isEntryPagePath } from '../utils/wikiActivity'
 import { isEventInsideElement, shouldDismissSelectionPopup } from '../utils/selectionPopup'
+import { formatStaleBadge, formatTrustTierBadge } from '../utils/okfMetadata'
 
 interface PageViewProps {
   page: WikiPageData | null
@@ -67,6 +68,7 @@ interface PageViewProps {
   onOpenCrossWikiLink?: (wikiId: string, relPath: string, anchor?: string) => void
   wikiId?: string
   onSwitchToCardView?: () => void
+  onRefreshPage?: () => void
   onNotify?: (msg: string) => void
 }
 
@@ -112,6 +114,7 @@ export function PageView({
   onOpenCrossWikiLink,
   wikiId = '',
   onSwitchToCardView,
+  onRefreshPage,
   onNotify,
 }: PageViewProps) {
   const articleRef = useRef<HTMLDivElement>(null)
@@ -126,6 +129,10 @@ export function PageView({
   const [loopNotes, setLoopNotes] = useState<KnowledgeCardNote[]>([])
   const [loopBusy, setLoopBusy] = useState('')
   const [loopCounter, setLoopCounter] = useState<string | null>(null)
+  const [metaEditOpen, setMetaEditOpen] = useState(false)
+  const [metaDescInput, setMetaDescInput] = useState('')
+  const [metaStaleInput, setMetaStaleInput] = useState('')
+  const [metaBusy, setMetaBusy] = useState('')
   const [desktopPopup, setDesktopPopup] = useState<{
     text: string
     x: number
@@ -143,6 +150,9 @@ export function PageView({
     setLoopNoteOpen(false)
     setLoopCounter(null)
     setLoopNotes([])
+    setMetaEditOpen(false)
+    setMetaDescInput(page?.description || '')
+    setMetaStaleInput((page?.stale_after || '').slice(0, 10))
     scrollRef.current?.scrollTo({ top: 0 })
   }, [page?.rel_path])
 
@@ -405,30 +415,172 @@ export function PageView({
                 className="mb-6 border-b pb-4"
                 style={{ borderColor: 'var(--wd-border)' }}
               >
-                <div className="flex flex-wrap items-center gap-1.5 mb-2">
-                  {page.page_type && (
-                    <span
-                      className="rounded-full px-2.5 py-0.5 text-[11px] font-bold tracking-wide uppercase"
-                      style={{
-                        backgroundColor: 'var(--wd-accent-soft)',
-                        color: 'var(--wd-accent)',
-                      }}
-                    >
-                      {page.page_type}
-                    </span>
-                  )}
-                  {page.is_archived && (
-                    <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
-                      归档快照
-                    </span>
-                  )}
-                  {page.updated && (
-                    <span className="text-xs opacity-60 ml-1">更新：{page.updated}</span>
-                  )}
-                  {page.created && page.created !== page.updated && (
-                    <span className="text-xs opacity-50">· 建于 {page.created}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {page.page_type && (
+                      <span
+                        className="rounded-full px-2.5 py-0.5 text-[11px] font-bold tracking-wide uppercase"
+                        style={{
+                          backgroundColor: 'var(--wd-accent-soft)',
+                          color: 'var(--wd-accent)',
+                        }}
+                      >
+                        {page.page_type}
+                      </span>
+                    )}
+                    {page.is_archived && (
+                      <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                        归档快照
+                      </span>
+                    )}
+                    {(() => {
+                      const tb = formatTrustTierBadge(page)
+                      if (!tb) return null
+                      return (
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${tb.className}`}
+                          title={tb.title}
+                        >
+                          {tb.label}
+                        </span>
+                      )
+                    })()}
+                    {(() => {
+                      const sb = formatStaleBadge(page)
+                      if (!sb) return null
+                      return (
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${sb.className}`}
+                          title={sb.title}
+                        >
+                          {sb.label}
+                        </span>
+                      )
+                    })()}
+                    {page.updated && (
+                      <span className="text-xs opacity-60 ml-1">更新：{page.updated}</span>
+                    )}
+                    {page.created && page.created !== page.updated && (
+                      <span className="text-xs opacity-50">· 建于 {page.created}</span>
+                    )}
+                  </div>
+                  {wikiId && !page.is_archived && (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {page.trust_tier !== 'human-reviewed' && (
+                        <button
+                          type="button"
+                          disabled={metaBusy === 'verify'}
+                          onClick={async () => {
+                            setMetaBusy('verify')
+                            try {
+                              await api.updateWikiPageMetadata(wikiId, {
+                                path: page.rel_path,
+                                verify: true,
+                              })
+                              onRefreshPage?.()
+                              onNotify?.('已标记为人工已核')
+                            } catch (err) {
+                              onNotify?.(err instanceof Error ? err.message : '标记已核失败')
+                            } finally {
+                              setMetaBusy('')
+                            }
+                          }}
+                          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+                        >
+                          {metaBusy === 'verify' ? '核验中…' : '✓ 标记已核'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMetaDescInput(page.description || '')
+                          setMetaStaleInput((page.stale_after || '').slice(0, 10))
+                          setMetaEditOpen((v) => !v)
+                        }}
+                        className="rounded-lg border px-2 py-0.5 text-[11px] font-medium opacity-75 hover:opacity-100 hover:bg-black/5"
+                        style={{ borderColor: 'var(--wd-border)' }}
+                      >
+                        复审/摘要
+                      </button>
+                    </div>
                   )}
                 </div>
+
+                {page.description && !metaEditOpen && (
+                  <p className="mb-2 text-xs leading-relaxed opacity-75">{page.description}</p>
+                )}
+
+                {metaEditOpen && wikiId && !page.is_archived && (
+                  <div
+                    className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border p-2.5 text-xs"
+                    style={{
+                      backgroundColor: 'var(--wd-surface-soft)',
+                      borderColor: 'var(--wd-border)',
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={metaDescInput}
+                      onChange={(e) => setMetaDescInput(e.target.value)}
+                      placeholder="一句话摘要（用于索引、检索与卡片展示）"
+                      className="min-w-[200px] flex-1 rounded-lg border px-2.5 py-1 text-xs outline-none"
+                      style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                    />
+                    <label className="flex items-center gap-1 text-[11px] opacity-80">
+                      <span>复审日</span>
+                      <input
+                        type="date"
+                        value={metaStaleInput}
+                        onChange={(e) => setMetaStaleInput(e.target.value)}
+                        className="rounded-lg border px-2 py-1 text-[11px] outline-none"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      />
+                    </label>
+                    {metaStaleInput && (
+                      <button
+                        type="button"
+                        onClick={() => setMetaStaleInput('')}
+                        className="text-[11px] opacity-65 hover:opacity-100 underline"
+                      >
+                        清除日期
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={metaBusy === 'save'}
+                      onClick={async () => {
+                        setMetaBusy('save')
+                        try {
+                          await api.updateWikiPageMetadata(wikiId, {
+                            path: page.rel_path,
+                            description: metaDescInput.trim(),
+                            ...(metaStaleInput
+                              ? { stale_after: metaStaleInput }
+                              : { clear_stale_after: true }),
+                          })
+                          setMetaEditOpen(false)
+                          onRefreshPage?.()
+                          onNotify?.('已更新摘要与复审元数据')
+                        } catch (err) {
+                          onNotify?.(err instanceof Error ? err.message : '保存元数据失败')
+                        } finally {
+                          setMetaBusy('')
+                        }
+                      }}
+                      className="rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                      style={{ backgroundColor: 'var(--wd-accent)' }}
+                    >
+                      {metaBusy === 'save' ? '保存中…' : '保存'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMetaEditOpen(false)}
+                      className="rounded-lg px-2 py-1 text-[11px] opacity-65 hover:opacity-100"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
 
                 {page.tags.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 mt-2">

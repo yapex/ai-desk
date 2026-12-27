@@ -13,6 +13,7 @@ import type {
   EarningsReminderItem,
   KnowledgeCardItemData,
   RecentResearchItem,
+  StaleWikiPageItem,
   VicCatalogItem,
   VicOpportunityItem,
 } from '../types'
@@ -33,6 +34,7 @@ interface DeskHomeViewProps {
   onConvertVicItem: (item: VicCatalogItem | VicOpportunityItem) => void
   onLaunchEarningsUpdate: (item: EarningsReminderItem) => void
   onOpenLoopCard?: (card: KnowledgeCardItemData) => void
+  onOpenStalePage?: (item: StaleWikiPageItem) => void
   onOpenInboxTab?: () => void
   activeWikiId?: string
 }
@@ -51,6 +53,7 @@ export function DeskHomeView({
   onConvertVicItem,
   onLaunchEarningsUpdate,
   onOpenLoopCard,
+  onOpenStalePage,
   onOpenInboxTab,
   activeWikiId = 'yapex_ob',
 }: DeskHomeViewProps) {
@@ -277,9 +280,12 @@ export function DeskHomeView({
                 style={dockTab === 'relay' ? { backgroundColor: 'var(--wd-sidebar)' } : undefined}
               >
                 🌱 今日接力
-                {(radar?.knowledge_loop?.daily_cards?.length || 0) > 0
-                  ? ` (${radar?.knowledge_loop?.daily_cards?.length})`
-                  : ''}
+                {(() => {
+                  const total =
+                    (radar?.knowledge_loop?.daily_cards?.length || 0) +
+                    (radar?.knowledge_loop?.stale_page_count || 0)
+                  return total > 0 ? ` (${total})` : ''
+                })()}
               </button>
               <button
                 type="button"
@@ -462,6 +468,16 @@ export function DeskHomeView({
                 <span className="opacity-65">
                   未分类存量待清零：{radar?.knowledge_loop?.unclassified_spark_count ?? 0} 条 · 收件箱待审：
                   {radar?.knowledge_loop?.inbox_channel_counts?.all ?? 0} 篇
+                  {(radar?.knowledge_loop?.stale_page_count ?? 0) > 0 && (
+                    <span className="ml-1.5 font-semibold text-rose-700 dark:text-rose-300">
+                      · 到期复审 {radar?.knowledge_loop?.stale_page_count} 页
+                    </span>
+                  )}
+                  {(radar?.knowledge_loop?.reverify_needed_count ?? 0) > 0 && (
+                    <span className="ml-1.5 font-semibold text-amber-700 dark:text-amber-300">
+                      · 改后待复核 {radar?.knowledge_loop?.reverify_needed_count} 页
+                    </span>
+                  )}
                 </span>
                 {onOpenInboxTab && (
                   <button
@@ -474,6 +490,35 @@ export function DeskHomeView({
                   </button>
                 )}
               </div>
+              {(radar?.knowledge_loop?.stale_pages || []).length > 0 && (
+                <div className="rounded-xl border border-amber-400/45 bg-amber-50/70 p-2.5 space-y-1.5 dark:bg-amber-950/25">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                    <span>
+                      ⏰ 到期复审提醒（{radar?.knowledge_loop?.stale_page_count ?? radar?.knowledge_loop?.stale_pages?.length ?? 0} 页）
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                    {(radar?.knowledge_loop?.stale_pages || []).slice(0, 3).map((sp) => (
+                      <button
+                        key={`stale:${sp.wiki_id}:${sp.rel_path}`}
+                        type="button"
+                        onClick={() => onOpenStalePage?.(sp)}
+                        className="rounded-lg border border-amber-400/40 bg-white/80 px-2.5 py-2 text-left transition-colors hover:border-amber-600 dark:bg-black/20"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-[11px] font-bold">{sp.title}</span>
+                          <span className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0 text-[9px] font-semibold text-rose-700 dark:text-rose-300">
+                            {sp.stale_state === 'malformed' ? '日期异常' : sp.stale_after.slice(0, 10)}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate text-[10px] opacity-70">
+                          {sp.description || sp.rel_path}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               {(radar?.knowledge_loop?.daily_cards || []).length === 0 ? (
                 <div
                   className="rounded-xl border px-4 py-6 text-center text-xs opacity-60"

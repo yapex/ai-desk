@@ -163,7 +163,9 @@ from .writeback import (
     generate_writeback_draft,
     quick_save_thread_to_wiki,
     revert_writeback_run,
+    update_wiki_page_metadata,
 )
+from .wiki_metadata import extract_okf_metadata
 from .wiki_index import (
     ALLOWED_ASSET_EXTS,
     HTML_ASSET_EXTS,
@@ -534,8 +536,19 @@ class WritebackApplyRequest(BaseModel):
     tags: list[str] | None = None
     sources: list[str] | None = None
     summary: str = ""
+    description: str = ""
+    stale_after: str = ""
     thread_id: str = ""
     message_id: str = ""
+
+
+class UpdateWikiPageMetadataRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+    description: str | None = None
+    verify: bool = False
+    verify_by: str = "human:yapex"
+    stale_after: str | None = None
+    clear_stale_after: bool = False
 
 
 class QuickSaveThreadRequest(BaseModel):
@@ -1999,6 +2012,7 @@ def create_app(
             }
             for item in page.related_to
         ]
+        okf = extract_okf_metadata(page.frontmatter)
         return {
             "wiki_id": wiki_id,
             "rel_path": page.rel_path,
@@ -2020,7 +2034,27 @@ def create_app(
             "is_archived": page.is_archived,
             "is_raw": page.is_raw,
             "is_entry_page": page.rel_path.lower() == (wiki.get("entry_page") or "index.md").strip().lower(),
+            **okf,
         }
+
+    @app.patch("/api/wikis/{wiki_id}/page/metadata")
+    async def patch_wiki_page_metadata_endpoint(
+        wiki_id: str,
+        req: UpdateWikiPageMetadataRequest,
+    ) -> dict[str, Any]:
+        _require_wiki(wiki_id)
+        return await update_wiki_page_metadata(
+            cfg,
+            store,
+            index_mgr,
+            wiki_id=wiki_id,
+            rel_path=req.path,
+            description=req.description,
+            verify=req.verify,
+            verify_by=req.verify_by,
+            stale_after=req.stale_after,
+            clear_stale_after=req.clear_stale_after,
+        )
 
     @app.get("/api/wikis/{wiki_id}/activity")
     async def get_wiki_activity(
@@ -3757,6 +3791,8 @@ def create_app(
             tags=req.tags,
             sources=req.sources,
             summary=req.summary,
+            description=req.description,
+            stale_after=req.stale_after,
             thread_id=req.thread_id,
             message_id=req.message_id,
         )
