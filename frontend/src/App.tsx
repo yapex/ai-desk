@@ -23,6 +23,7 @@ import {
   shouldAutoExecuteInboxIngest,
 } from './utils/inboxIngest'
 import { isEntryPagePath } from './utils/wikiActivity'
+import { mergeUpdatedInboxDoc } from './utils/knowledgeLoop'
 import { useEdgeSwipeBack } from './utils/useEdgeSwipeBack'
 import { shouldShowOnboarding } from './utils/onboarding'
 import {
@@ -1442,9 +1443,7 @@ export default function App() {
   const handleReviewStatusChange = async (docId: string, status: InboxReviewStatus) => {
     try {
       const updated = await api.updateInboxDoc(docId, { review_status: status })
-      setActiveInboxDoc((prev) =>
-        prev && prev.doc_id === docId ? { ...prev, ...updated } : prev
-      )
+      setActiveInboxDoc((prev) => mergeUpdatedInboxDoc(prev, updated))
       await loadInboxList('', inboxStatusFilter)
     } catch (err) {
       reportError('更新稿件审阅状态失败', err)
@@ -1452,9 +1451,7 @@ export default function App() {
   }
 
   const handleInboxIngested = async (updatedDoc: InboxDoc) => {
-    setActiveInboxDoc((prev) =>
-      prev && prev.doc_id === updatedDoc.doc_id ? { ...prev, ...updatedDoc } : prev
-    )
+    setActiveInboxDoc((prev) => mergeUpdatedInboxDoc(prev, updatedDoc))
     await loadInboxList('', inboxStatusFilter)
   }
 
@@ -2139,7 +2136,12 @@ export default function App() {
             onChangeChannelFilter={(ch) => setInboxChannelFilter(ch)}
             onRefreshList={loadInboxList}
             onSelectDoc={(id) => void openInboxDoc(id)}
-            onActiveDocUpdated={(doc) => setActiveInboxDoc(doc)}
+            onActiveDocUpdated={(doc) => {
+              setActiveInboxDoc((prev) => mergeUpdatedInboxDoc(prev, doc))
+              setInboxDocs((prev) =>
+                prev.map((item) => (item.doc_id === doc.doc_id ? { ...item, ...doc } : item))
+              )
+            }}
             onCloseDoc={handleCloseInboxDoc}
             onToggleSidebar={() => setSidebarOpen((v) => !v)}
             onToggleAi={() =>

@@ -10,6 +10,7 @@ import {
   formatLoopJobLabel,
   formatNoveltyBadge,
   formatRecommendedActionLabel,
+  mergeUpdatedInboxDoc,
 } from '../src/utils/knowledgeLoop.ts'
 import type { InboxDoc, KnowledgeCardItemData } from '../src/types/index.ts'
 
@@ -169,4 +170,77 @@ test('filterAndSortCards and computeClusterSummary exclude dismissed when active
     { name: '商业模式与规模效应', count: 1 },
     { name: '护城河与竞争壁垒', count: 1 },
   ])
+})
+
+test('mergeUpdatedInboxDoc preserves loaded body on metadata-only updates', () => {
+  const loaded = makeDoc({
+    doc_id: 'doc-1',
+    updated_at: 100,
+    markdown_content: '# 原文标题\n\n这是完整正文内容。',
+    context_text: '这是完整上下文文本。',
+    ingest_meta: { source_url: 'https://example.com' },
+  })
+  const triagePatch = makeDoc({
+    doc_id: 'doc-1',
+    updated_at: 200,
+    ingest_meta: {
+      source_url: 'https://example.com',
+      triage: { novelty: 'incremental', topic_cluster: '护城河与竞争壁垒' },
+    },
+  })
+
+  const merged = mergeUpdatedInboxDoc(loaded, triagePatch)
+  assert.ok(merged)
+  assert.equal(merged.updated_at, 200)
+  assert.deepEqual(merged.ingest_meta, triagePatch.ingest_meta)
+  assert.equal(merged.markdown_content, '# 原文标题\n\n这是完整正文内容。')
+  assert.equal(merged.context_text, '这是完整上下文文本。')
+})
+
+test('mergeUpdatedInboxDoc preserves loaded body when patch fields are explicitly null', () => {
+  const loaded = makeDoc({
+    doc_id: 'doc-1',
+    markdown_content: '正文保留',
+    context_text: '上下文保留',
+  })
+  const nullPatch = makeDoc({
+    doc_id: 'doc-1',
+    updated_at: 300,
+    markdown_content: null,
+  })
+  const merged = mergeUpdatedInboxDoc(loaded, nullPatch)
+  assert.ok(merged)
+  assert.equal(merged.updated_at, 300)
+  assert.equal(merged.markdown_content, '正文保留')
+  assert.equal(merged.context_text, '上下文保留')
+})
+
+test('mergeUpdatedInboxDoc replaces body when patch includes a non-null string', () => {
+  const loaded = makeDoc({
+    doc_id: 'doc-1',
+    markdown_content: '旧正文',
+    context_text: '旧上下文',
+  })
+  const fullUpdate = makeDoc({
+    doc_id: 'doc-1',
+    markdown_content: '整理后的新正文',
+    context_text: '整理后的新上下文',
+  })
+  const merged = mergeUpdatedInboxDoc(loaded, fullUpdate)
+  assert.ok(merged)
+  assert.equal(merged.markdown_content, '整理后的新正文')
+  assert.equal(merged.context_text, '整理后的新上下文')
+})
+
+test('mergeUpdatedInboxDoc ignores stale updates when closed or switched to another doc', () => {
+  const other = makeDoc({
+    doc_id: 'doc-2',
+    markdown_content: '另一篇正文',
+  })
+  const stalePatch = makeDoc({
+    doc_id: 'doc-1',
+    updated_at: 999,
+  })
+  assert.equal(mergeUpdatedInboxDoc(null, stalePatch), null)
+  assert.equal(mergeUpdatedInboxDoc(other, stalePatch), other)
 })

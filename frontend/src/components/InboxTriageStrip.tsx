@@ -23,41 +23,56 @@ export function InboxTriageStrip({
 }: InboxTriageStripProps) {
   const meta = (doc.ingest_meta || {}) as Record<string, unknown>
   const triage = (meta.triage || null) as InboxTriageResult | null
-  const [triaging, setTriaging] = useState(false)
+  const [triagingDocId, setTriagingDocId] = useState<string | null>(null)
+  const triaging = triagingDocId === doc.doc_id
   const [counterBusy, setCounterBusy] = useState(false)
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteInput, setNoteInput] = useState('')
   const [notes, setNotes] = useState<KnowledgeCardNote[]>([])
   const [savingNote, setSavingNote] = useState(false)
   const autoTriagedRef = useRef<Set<string>>(new Set())
+  const activeDocIdRef = useRef(doc.doc_id)
+  activeDocIdRef.current = doc.doc_id
 
   useEffect(() => {
+    setNotes([])
     if (!noteOpen) return
-    void api.listInboxDocNotes(doc.doc_id).then((res) => setNotes(res.notes || []))
+    let cancelled = false
+    const targetId = doc.doc_id
+    void api.listInboxDocNotes(targetId).then((res) => {
+      if (!cancelled) setNotes(res.notes || [])
+    })
+    return () => {
+      cancelled = true
+    }
   }, [noteOpen, doc.doc_id])
 
   useEffect(() => {
-    if (compact || triage || doc.review_status !== 'pending' || triaging) return
-    if (autoTriagedRef.current.has(doc.doc_id)) return
-    autoTriagedRef.current.add(doc.doc_id)
-    setTriaging(true)
+    const targetId = doc.doc_id
+    if (compact || triage || doc.review_status !== 'pending' || triagingDocId === targetId) return
+    if (autoTriagedRef.current.has(targetId)) return
+    autoTriagedRef.current.add(targetId)
+    setTriagingDocId(targetId)
     void api
-      .triageInboxDoc(doc.doc_id, wikiId)
+      .triageInboxDoc(targetId, wikiId)
       .then((res) => onDocUpdated?.(res.doc))
       .catch(() => {
         // Silent best-effort auto triage on open
       })
-      .finally(() => setTriaging(false))
-  }, [compact, triage, doc.doc_id, doc.review_status, wikiId, triaging, onDocUpdated])
+      .finally(() => {
+        setTriagingDocId((cur) => (cur === targetId ? null : cur))
+      })
+  }, [compact, triage, doc.doc_id, doc.review_status, wikiId, triagingDocId, onDocUpdated])
 
   const handleRunTriage = async () => {
-    setTriaging(true)
+    const targetId = doc.doc_id
+    setTriagingDocId(targetId)
     try {
-      const res = await api.triageInboxDoc(doc.doc_id, wikiId)
+      const res = await api.triageInboxDoc(targetId, wikiId)
       onDocUpdated?.(res.doc)
       onNotify?.('已完成入口预加工体检')
     } finally {
-      setTriaging(false)
+      setTriagingDocId((cur) => (cur === targetId ? null : cur))
     }
   }
 

@@ -191,3 +191,22 @@ export function computeClusterSummary(cards: KnowledgeCardItemData[]): { name: s
     .map(([name, count]) => ({ name, count }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
 }
+
+export function mergeUpdatedInboxDoc(
+  prev: InboxDoc | null,
+  updated: InboxDoc
+): InboxDoc | null {
+  if (!prev || prev.doc_id !== updated.doc_id) return prev
+  return {
+    ...prev,
+    ...updated,
+    markdown_content:
+      updated.markdown_content !== undefined && updated.markdown_content !== null
+        ? updated.markdown_content
+        : prev.markdown_content,
+    context_text:
+      updated.context_text !== undefined && updated.context_text !== null
+        ? updated.context_text
+        : prev.context_text,
+  }
+}
