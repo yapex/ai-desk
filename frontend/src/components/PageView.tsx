@@ -35,6 +35,7 @@ import type {
 import { MarkdownArticle } from './MarkdownArticle'
 import { WikiActivityDashboard } from './WikiActivityDashboard'
 import { isEntryPagePath } from '../utils/wikiActivity'
+import { isEventInsideElement, shouldDismissSelectionPopup } from '../utils/selectionPopup'
 
 interface PageViewProps {
   page: WikiPageData | null
@@ -115,6 +116,8 @@ export function PageView({
 }: PageViewProps) {
   const articleRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const desktopPopupRef = useRef<HTMLDivElement>(null)
+  const popupInteractingRef = useRef(false)
   const [tocOpen, setTocOpen] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const [materialsOpen, setMaterialsOpen] = useState(false)
@@ -132,6 +135,7 @@ export function PageView({
 
   // Scroll to top when switching pages unless anchored
   useEffect(() => {
+    popupInteractingRef.current = false
     setDesktopPopup(null)
     setTocOpen(false)
     setSourcesOpen(false)
@@ -182,13 +186,29 @@ export function PageView({
       }
     }
 
-    const onMouseUp = () => inspectSelection(true)
+    const onMouseUp = (e: MouseEvent) => {
+      if (isEventInsideElement(desktopPopupRef.current, e.target)) {
+        window.setTimeout(() => {
+          popupInteractingRef.current = false
+        }, 0)
+        return
+      }
+      popupInteractingRef.current = false
+      inspectSelection(true)
+    }
     const onSelectionChange = () => {
       if (isCoarse()) {
         inspectSelection(false)
       } else {
         const sel = window.getSelection()
-        if (!sel || sel.isCollapsed) setDesktopPopup(null)
+        if (
+          shouldDismissSelectionPopup({
+            isCollapsed: !sel || sel.isCollapsed,
+            isInteractingWithPopup: popupInteractingRef.current,
+          })
+        ) {
+          setDesktopPopup(null)
+        }
       }
     }
 
@@ -917,7 +937,15 @@ export function PageView({
       {/* Desktop Selection Floating Capsule */}
       {desktopPopup && (
         <div
-          className="fixed z-40 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border px-2 py-1 shadow-xl"
+          ref={desktopPopupRef}
+          onPointerDown={() => {
+            popupInteractingRef.current = true
+          }}
+          onMouseDown={(e) => {
+            e.preventDefault()
+            popupInteractingRef.current = true
+          }}
+          className="fixed z-40 flex -translate-x-1/2 -translate-y-full select-none items-center gap-1 rounded-full border px-2 py-1 shadow-xl"
           style={{
             left: desktopPopup.x,
             top: desktopPopup.y,
@@ -927,7 +955,9 @@ export function PageView({
         >
           <button
             type="button"
-            onClick={() => {
+            onClick={(e) => {
+              e.stopPropagation()
+              popupInteractingRef.current = false
               const q = desktopPopup.text
               setDesktopPopup(null)
               window.getSelection()?.removeAllRanges()
@@ -941,7 +971,11 @@ export function PageView({
           </button>
           <button
             type="button"
-            onClick={handleCopySelection}
+            onClick={(e) => {
+              e.stopPropagation()
+              popupInteractingRef.current = false
+              void handleCopySelection()
+            }}
             className="flex items-center gap-1 rounded-full px-2 py-1 text-xs hover:bg-black/5"
             style={{ color: 'var(--wd-ink)' }}
           >
