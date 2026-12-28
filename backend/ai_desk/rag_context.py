@@ -9,6 +9,20 @@ from .config import Settings
 from .ir_materials_qa import collect_firsthand_context
 from .search import search_wiki
 from .wiki_index import WikiIndexSnapshot
+from .wiki_metadata import extract_okf_metadata, format_okf_prompt_annotation
+
+_OKF_RISK_RULE = (
+    "注意：若当前页面或引用片段标有「到期」或「日期异常」，"
+    "回答时必须显式提示该页数据可能已过时（建议用最新一期财报/材料重跑更新），不得当作最新定稿。"
+)
+
+
+def _has_okf_risk(items: list[dict[str, Any]]) -> bool:
+    return any(
+        bool(it.get("is_stale"))
+        for it in items
+        if isinstance(it, dict)
+    )
 
 WIKI_PRESETS: dict[str, dict[str, str]] = {
     "distill_core": {
@@ -79,6 +93,8 @@ async def collect_wiki_citations(
             continue
         seen_paths.add(rp)
         p = snapshot.pages[rp]
+        okf = extract_okf_metadata(p.frontmatter)
+        okf_note = format_okf_prompt_annotation(okf)
         citations.append(
             {
                 "rel_path": rp,
@@ -87,6 +103,11 @@ async def collect_wiki_citations(
                 "heading": str(hit.get("heading") or ""),
                 "snippet": _truncate(str(hit.get("snippet") or p.plain_text), snippet_limit),
                 "engine": str(hit.get("engine") or "lexical"),
+                "okf_note": okf_note,
+                "trust_tier": okf["trust_tier"],
+                "is_stale": okf["is_stale"],
+                "verified_stale_after_edit": okf["verified_stale_after_edit"],
+                "stale_after": okf["stale_after"],
             }
         )
         if len(citations) >= limit:
@@ -99,6 +120,8 @@ async def collect_wiki_citations(
                 continue
             seen_paths.add(rp)
             p = snapshot.pages[rp]
+            okf = extract_okf_metadata(p.frontmatter)
+            okf_note = format_okf_prompt_annotation(okf)
             citations.append(
                 {
                     "rel_path": rp,
@@ -107,6 +130,11 @@ async def collect_wiki_citations(
                     "heading": "",
                     "snippet": _truncate(p.plain_text, 600),
                     "engine": "metadata",
+                    "okf_note": okf_note,
+                    "trust_tier": okf["trust_tier"],
+                    "is_stale": okf["is_stale"],
+                    "verified_stale_after_edit": okf["verified_stale_after_edit"],
+                    "stale_after": okf["stale_after"],
                 }
             )
             if len(citations) >= limit:
@@ -120,6 +148,9 @@ async def collect_wiki_citations(
             "heading": c["heading"],
             "snippet": _truncate(c["snippet"], 220),
             "engine": c["engine"],
+            "trust_tier": c["trust_tier"],
+            "is_stale": c["is_stale"],
+            "verified_stale_after_edit": c["verified_stale_after_edit"],
         }
         for c in citations
     ]
@@ -213,9 +244,10 @@ def _append_federated_prompt_sections(
     ref_blocks: list[str] = []
     for idx, c in enumerate(ref_full_all, start=1):
         head_str = f" · 章节：{c['heading']}" if c["heading"] else ""
+        note_str = f" · {c['okf_note']}" if c.get("okf_note") else ""
         ref_blocks.append(
             f"[R{idx}] [[wiki:{c['wiki_id']}/{c['rel_path']}|{c['title']}]]"
-            f"（来源：{c['wiki_name']}{head_str}）\n{c['snippet']}"
+            f"（来源：{c['wiki_name']}{head_str}{note_str}）\n{c['snippet']}"
         )
     ctx_sections.append(
         "【挂载参考库对照片段（跨库参照，非主库判定）】\n" + "\n\n".join(ref_blocks)
@@ -317,9 +349,14 @@ async def build_wiki_qa_context(
         ref_full_all = []
 
     ctx_sections: list[str] = []
+    risk_items: list[dict[str, Any]] = list(citations) + list(ref_full_all)
     if active_page and include_current_page:
+        active_okf = extract_okf_metadata(active_page.frontmatter)
+        active_note = format_okf_prompt_annotation(active_okf)
+        risk_items.append(active_okf)
+        status_line = f"\n状态：{active_note}" if active_note else ""
         ctx_sections.append(
-            f"【当前正在精读的页面】\n路径：{active_page.rel_path}\n标题：{active_page.title}\n"
+            f"【当前正在精读的页面】\n路径：{active_page.rel_path}\n标题：{active_page.title}{status_line}\n"
             f"---\n{_truncate(active_page.raw_markdown, MAX_ACTIVE_PAGE_CHARS)}"
         )
 
@@ -331,8 +368,9 @@ async def build_wiki_qa_context(
         cit_blocks: list[str] = []
         for idx, c in enumerate(citations, start=1):
             head_str = f" · 章节：{c['heading']}" if c["heading"] else ""
+            note_str = f" · {c['okf_note']}" if c.get("okf_note") else ""
             cit_blocks.append(
-                f"[{idx}] [[{c['rel_path']}]]（标题：{c['title']}{head_str}）\n{c['snippet']}"
+                f"[{idx}] [[{c['rel_path']}]]（标题：{c['title']}{head_str}{note_str}）\n{c['snippet']}"
             )
         ctx_sections.append("【全库检索关联片段（Top-6）】\n" + "\n\n".join(cit_blocks))
 
@@ -341,6 +379,8 @@ async def build_wiki_qa_context(
         ctx_sections,
         ref_full_all,
     )
+    if _has_okf_risk(risk_items):
+        system_instruction = system_instruction + "\n\n" + _OKF_RISK_RULE
 
     approved_codes = [str(c).strip() for c in (ir_codes or []) if str(c).strip()][:2]
     if approved_codes:
@@ -419,8 +459,9 @@ def build_inbox_qa_context(
         cit_blocks = []
         for idx, c in enumerate(cits, start=1):
             head_str = f" · {c['heading']}" if c.get("heading") else ""
+            note_str = f" · {c['okf_note']}" if c.get("okf_note") else ""
             cit_blocks.append(
-                f"[{idx}] [[{c['rel_path']}]]（{c.get('title') or c['rel_path']}{head_str}）\n{c.get('snippet') or ''}"
+                f"[{idx}] [[{c['rel_path']}]]（{c.get('title') or c['rel_path']}{head_str}{note_str}）\n{c.get('snippet') or ''}"
             )
         parts.append(f"【知识库（{wiki_name or 'Wiki'}）关联既有笔记对照】\n" + "\n\n".join(cit_blocks))
     if linked_citations:
@@ -429,6 +470,8 @@ def build_inbox_qa_context(
             parts,
             linked_citations,
         )
+    if _has_okf_risk(cits + list(linked_citations or ())):
+        system_instruction = system_instruction + "\n\n" + _OKF_RISK_RULE
     parts.append(f"【用户问题】\n{question.strip()}")
     return system_instruction, "\n\n".join(parts)
 
@@ -552,13 +595,18 @@ async def build_research_qa_context(
             pass
 
     # 3) yapex_ob historical notes
+    risk_cits: list[dict[str, Any]] = []
     if yapex_wiki and yapex_snap:
         try:
             full_c, short_c = await collect_wiki_citations(
                 settings, yapex_wiki, yapex_snap, query=f"{company_name} {question}", limit=3, snippet_limit=700
             )
             if full_c:
-                y_blocks = [f"- [[{c['rel_path']}]]（{c['title']}）：{c['snippet']}" for c in full_c]
+                risk_cits.extend(full_c)
+                y_blocks = [
+                    f"- [[{c['rel_path']}]]（{c['title']}{' · ' + c['okf_note'] if c.get('okf_note') else ''}）：{c['snippet']}"
+                    for c in full_c
+                ]
                 parts.append("【yapex_ob 历史沉淀】\n" + "\n".join(y_blocks))
                 citations.extend(short_c)
         except Exception:
@@ -571,8 +619,10 @@ async def build_research_qa_context(
                 settings, buffett_wiki, buffett_snap, query=question, limit=2, snippet_limit=700
             )
             if full_b:
+                risk_cits.extend(full_b)
                 b_blocks = [
-                    f"- [[wiki:warren_buffett_wiki/{c['rel_path']}|{c['title']}]]：{c['snippet']}"
+                    f"- [[wiki:warren_buffett_wiki/{c['rel_path']}|{c['title']}]]"
+                    f"{'（' + c['okf_note'] + '）' if c.get('okf_note') else ''}：{c['snippet']}"
                     for c in full_b
                 ]
                 parts.append("【巴菲特 Wiki 思想参照】\n" + "\n".join(b_blocks))
@@ -593,4 +643,6 @@ async def build_research_qa_context(
         "2. 引用库内笔记时使用 [[页面名称]] 标注，明确区分「报告结论 / 原件事实 / 巴菲特原则对照」。\n"
         "3. 严禁给出买卖结论，只给判据、区间与可观察证伪条件。"
     )
+    if _has_okf_risk(risk_cits):
+        system_instruction = system_instruction + "\n\n" + _OKF_RISK_RULE
     return system_instruction, "\n\n".join(parts), citations

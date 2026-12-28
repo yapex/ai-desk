@@ -164,6 +164,7 @@ def _extract_workup_metadata(
         "period": period or "最新期",
         "as_of": str(run_manifest.get("as_of") or date.today().isoformat()).strip(),
         "currency": str(run_manifest.get("currency") or "CNY").strip(),
+        "l0_passed": run_manifest.get("l0_passed") is True,
     }
 
 
@@ -550,6 +551,74 @@ def archive_legacy_files_sync(root: Path, legacy_moves: list[dict[str, str]]) ->
     return touched
 
 
+def _resolve_workup_entity_stale_after(
+    store: DeskStore,
+    *,
+    symbol: str,
+    company_dir: str,
+    company: str,
+    period: str,
+    today: date | None = None,
+) -> str:
+    """Resolve next review date from tracked_companies or market earnings window."""
+    from ..desk_radar import estimate_next_earnings_window
+    from ..ir_materials_qa import normalize_symbol_to_canonical
+
+    ref = today or date.today()
+    norm = normalize_symbol_to_canonical(symbol or company_dir or "")
+    target_code = norm[0].lower() if norm else ""
+    market_hint = ""
+
+    if hasattr(store, "list_tracked_companies"):
+        try:
+            rows = store.list_tracked_companies(include_disabled=False)
+        except Exception:
+            rows = []
+        for row in rows:
+            rc = str(row.get("canonical_code") or "").strip().lower()
+            rn = str(row.get("name") or "").strip()
+            if (target_code and rc == target_code) or (company and rn == company):
+                market_hint = str(row.get("market") or "").strip()
+                raw_date = str(row.get("next_report_date") or "").strip()[:10]
+                if raw_date:
+                    try:
+                        if date.fromisoformat(raw_date) > ref:
+                            return raw_date
+                    except ValueError:
+                        pass
+                break
+
+    if not market_hint:
+        low = f"{symbol} {company_dir}".lower()
+        if ".hk" in low or re.search(r"\bhk\d", low):
+            market_hint = "HK"
+        elif any(tok in low for tok in (".sh", ".sz", ".bj")) or re.search(r"\b(?:sh|sz|bj)\d", low):
+            market_hint = "CN"
+        else:
+            market_hint = "US"
+
+    _, est_date = estimate_next_earnings_window(market_hint, last_period=period, today=ref)
+    return est_date
+
+
+def _build_workup_okf_description(company: str, period: str, v_3r: str, v_td: str, v_risk: str) -> str:
+    parts: list[str] = []
+    for txt in (v_3r, v_td, v_risk):
+        clean = re.sub(r"\s+", " ", str(txt or "")).strip()
+        if not clean or clean.startswith("已完成"):
+            continue
+        if clean not in parts:
+            parts.append(clean)
+        if len("；".join(parts)) >= 90:
+            break
+    if not parts:
+        return f"{company}（{period} 三环定稿）" if period else f"{company} 三环定稿"
+    joined = "；".join(parts)
+    if len(joined) > 110:
+        return joined[:109].rstrip("；，, ") + "…"
+    return joined
+
+
 def build_workup_plan_sync(
     settings: Settings,
     store: DeskStore,
@@ -590,6 +659,15 @@ def build_workup_plan_sync(
     v_3r = extract_verdict(md_3r, "3R分析")
     v_risk = extract_verdict(md_risk, "排雷报告")
     v_td = extract_verdict(md_td, "财报拆解")
+    entity_okf_desc = _build_workup_okf_description(company, period, v_3r, v_td, v_risk)
+    entity_stale_after = _resolve_workup_entity_stale_after(
+        store,
+        symbol=workup["symbol"],
+        company_dir=workup["company_dir"],
+        company=company,
+        period=period,
+        today=date.today(),
+    )
 
     if adapter in ("yapex_ob", "native_wiki"):
         to_archive, fixed_specs = scan_workup_archives(
@@ -719,6 +797,9 @@ def build_workup_plan_sync(
             "description": entity_desc,
             "tags": ["company", market_stock_tag(workup["symbol"], workup["company_dir"])],
             "summary": f"活状态页（{workup['symbol'] or company} · {period} 三环定稿）",
+            "okf_description": entity_okf_desc,
+            "stale_after": entity_stale_after,
+            "verified_by": "process:invest-workup-l0" if workup.get("l0_passed") else "",
             "markdown": entity_md,
             "append_allowed": will_append_entity,
             "entity_exists": entity_exists,

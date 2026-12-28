@@ -38,7 +38,7 @@ ai-desk wiki page --vault /path/to/vault --type entity --name "Acme Corp" --file
 ai-desk wiki page --vault /path/to/vault --type entity --name "Acme Corp" --description "One-line summary" --stale-after 2027-03-31 --file note.md
 
 # Surgically record human verification, description, or review deadline without re-serializing unrelated YAML keys
-ai-desk wiki verify --vault /path/to/vault --path entities/Acme\ Corp.md --by human:yapex --stale-after 2027-06-30 --json
+ai-desk wiki verify --vault /path/to/vault --path entities/Acme\ Corp.md --by process:invest-workup-l0 --stale-after 2027-06-30 --json
 
 # Write a dated or fixed-name company report (prior fixed-name reports auto-archive)
 ai-desk wiki report --vault /path/to/vault --company "Acme Corp" --title "2026Q3财报拆解" --file report.md

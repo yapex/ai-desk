@@ -466,30 +466,6 @@ export function PageView({
                   </div>
                   {wikiId && !page.is_archived && (
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {page.trust_tier !== 'human-reviewed' && (
-                        <button
-                          type="button"
-                          disabled={metaBusy === 'verify'}
-                          onClick={async () => {
-                            setMetaBusy('verify')
-                            try {
-                              await api.updateWikiPageMetadata(wikiId, {
-                                path: page.rel_path,
-                                verify: true,
-                              })
-                              onRefreshPage?.()
-                              onNotify?.('已标记为人工已核')
-                            } catch (err) {
-                              onNotify?.(err instanceof Error ? err.message : '标记已核失败')
-                            } finally {
-                              setMetaBusy('')
-                            }
-                          }}
-                          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
-                        >
-                          {metaBusy === 'verify' ? '核验中…' : '✓ 标记已核'}
-                        </button>
-                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -500,7 +476,7 @@ export function PageView({
                         className="rounded-lg border px-2 py-0.5 text-[11px] font-medium opacity-75 hover:opacity-100 hover:bg-black/5"
                         style={{ borderColor: 'var(--wd-border)' }}
                       >
-                        复审/摘要
+                        摘要/到期日
                       </button>
                     </div>
                   )}
@@ -527,7 +503,7 @@ export function PageView({
                       style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
                     />
                     <label className="flex items-center gap-1 text-[11px] opacity-80">
-                      <span>复审日</span>
+                      <span>到期日</span>
                       <input
                         type="date"
                         value={metaStaleInput}
@@ -560,7 +536,7 @@ export function PageView({
                           })
                           setMetaEditOpen(false)
                           onRefreshPage?.()
-                          onNotify?.('已更新摘要与复审元数据')
+                          onNotify?.('已更新摘要与到期日')
                         } catch (err) {
                           onNotify?.(err instanceof Error ? err.message : '保存元数据失败')
                         } finally {

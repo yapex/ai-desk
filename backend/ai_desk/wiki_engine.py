@@ -97,7 +97,7 @@ sources: [来源]
 # description: 一句话摘要（供索引、检索与卡片优先展示）
 # generated: { by: ai-desk/wiki-engine, at: "YYYY-MM-DDTHH:MM:SSZ" }
 # verified:
-#   - { by: "human:yapex", at: "YYYY-MM-DDTHH:MM:SSZ" }
+#   - { by: "process:invest-workup-l0", at: "YYYY-MM-DDTHH:MM:SSZ" }
 # stale_after: "YYYY-MM-DD"
 ---
 ```
@@ -172,6 +172,7 @@ def build_frontmatter(
     description: str = "",
     generated_by: str = "",
     generated_at: str = "",
+    verified_by: str = "",
     stale_after: str = "",
 ) -> str:
     day = today_iso or date.today().isoformat()
@@ -193,10 +194,14 @@ def build_frontmatter(
     lines.append(f"tags: {tags_yaml}")
     lines.append(f"sources: {sources_yaml}")
     gen_by = str(generated_by or "").strip()
+    ver_by = str(verified_by or "").strip()
+    eff_ts = str(generated_at or "").strip() or (utc_now_rfc3339() if (gen_by or ver_by) else "")
     if gen_by:
-        gen_at = str(generated_at or "").strip() or utc_now_rfc3339()
         by_val = json.dumps(gen_by, ensure_ascii=False) if any(c in gen_by for c in (":", " ", '"')) else _yaml_scalar(gen_by)
-        lines.append(f"generated: {{ by: {by_val}, at: {json.dumps(gen_at, ensure_ascii=False)} }}")
+        lines.append(f"generated: {{ by: {by_val}, at: {json.dumps(eff_ts, ensure_ascii=False)} }}")
+    if ver_by:
+        lines.append("verified:")
+        lines.append(f"  - {{ by: {json.dumps(ver_by, ensure_ascii=False)}, at: {json.dumps(eff_ts, ensure_ascii=False)} }}")
     stale_clean = str(stale_after or "").strip()
     if stale_clean:
         lines.append(f"stale_after: {json.dumps(stale_clean, ensure_ascii=False)}")
@@ -393,13 +398,15 @@ def write_wiki_page(
     description: str = "",
     generated_by: str = "ai-desk/wiki-engine",
     generated_at: str = "",
+    verified_by: str = "",
     stale_after: str = "",
     today_iso: str | None = None,
 ) -> list[str]:
     """Create or update a live page under `{page_dir}/{name}.md`, maintaining index.md & log.md."""
     day = today_iso or date.today().isoformat()
     eff_desc = (description or "").strip() or (summary or "").strip()
-    eff_gen_at = (generated_at or "").strip() or (utc_now_rfc3339() if generated_by else "")
+    eff_gen_at = (generated_at or "").strip() or (utc_now_rfc3339() if (generated_by or verified_by) else "")
+    eff_ver_by = (verified_by or "").strip()
     root_res = Path(root).expanduser().resolve()
     ptype = page_type if page_type in PAGE_DIRS else "research"
     folder = PAGE_DIRS[ptype]
@@ -416,6 +423,7 @@ def write_wiki_page(
             old_text,
             description=eff_desc if eff_desc else None,
             generated={"by": generated_by, "at": eff_gen_at} if generated_by else None,
+            add_verified={"by": eff_ver_by, "at": eff_gen_at} if eff_ver_by else None,
             stale_after=stale_after.strip() if stale_after.strip() else None,
             default_title=safe_name,
             default_type=ptype,
@@ -434,6 +442,7 @@ def write_wiki_page(
                 description=eff_desc,
                 generated_by=generated_by,
                 generated_at=eff_gen_at,
+                verified_by=eff_ver_by,
                 stale_after=stale_after,
             )
             + body
@@ -700,7 +709,7 @@ def run_wiki_cli(argv: list[str] | None = None) -> int:
     p_verify = sub.add_parser("verify", help="Record verification / description / stale_after metadata on a page")
     p_verify.add_argument("--vault", default=".")
     p_verify.add_argument("--path", required=True)
-    p_verify.add_argument("--by", default="human:yapex")
+    p_verify.add_argument("--by", default="process:cli")
     p_verify.add_argument("--description", default=None)
     p_verify.add_argument("--stale-after", default=None, dest="stale_after")
     p_verify.add_argument("--clear-stale-after", action="store_true", dest="clear_stale_after")

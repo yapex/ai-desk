@@ -1453,6 +1453,10 @@ async def _apply_yapex_ob_write(
     summary: str,
     markdown: str,
     fixed_name: str = "",
+    description: str = "",
+    stale_after: str = "",
+    generated_by: str = "ai-desk/writeback",
+    verified_by: str = "",
 ) -> list[str]:
     wiki_py = settings.ob_wiki_scripts_dir / "wiki.py"
     if not wiki_py.is_file():
@@ -1574,6 +1578,33 @@ async def _apply_yapex_ob_write(
         if post_meta.get(rel) != pre_meta.get(rel) and (root / rel).is_file():
             if rel not in touched:
                 touched.append(rel)
+
+    # Surgically attach OKF progressive metadata without re-serializing inline sources: [...]
+    main_rel = next(
+        (p for p in touched if p.endswith(".md") and p not in ("index.md", "log.md")),
+        "",
+    )
+    if main_rel and (root / main_rel).is_file():
+        eff_desc = description.strip() or (summary.strip() if intent != "raw" else "")
+        eff_stale = stale_after.strip()
+        eff_ver_by = verified_by.strip()
+        ts = utc_now_rfc3339()
+        try:
+            old_md = (root / main_rel).read_text(encoding="utf-8")
+            new_md = patch_frontmatter_metadata(
+                old_md,
+                description=eff_desc if eff_desc else None,
+                generated={"by": generated_by, "at": ts} if generated_by else None,
+                add_verified={"by": eff_ver_by, "at": ts} if eff_ver_by else None,
+                stale_after=eff_stale if eff_stale else None,
+                default_title=title,
+                default_type=page_type or "note",
+            )
+        except ValueError as exc:
+            raise WritebackError(str(exc)) from exc
+        if new_md != old_md:
+            (root / main_rel).write_text(new_md, encoding="utf-8")
+
     return touched
 
 
@@ -1741,6 +1772,7 @@ def _apply_native_wiki_write_sync(
     fixed_name: str = "",
     description: str = "",
     stale_after: str = "",
+    verified_by: str = "",
 ) -> list[str]:
     eff_desc = (description or "").strip() or (summary or "").strip()
     if intent == "raw":
@@ -1785,6 +1817,7 @@ def _apply_native_wiki_write_sync(
         sources=sources,
         summary=summary,
         description=eff_desc,
+        verified_by=verified_by,
         stale_after=stale_after,
     )
 
@@ -1802,6 +1835,7 @@ def _apply_generic_write_sync(
     markdown: str,
     description: str = "",
     stale_after: str = "",
+    verified_by: str = "",
 ) -> list[str]:
     today_iso = date.today().isoformat()
     body = _strip_frontmatter_clean(markdown)
@@ -1835,10 +1869,12 @@ def _apply_generic_write_sync(
         cand.parent.mkdir(parents=True, exist_ok=True)
         if cand.is_file():
             old_txt = _bump_frontmatter_updated(cand.read_text(encoding="utf-8"), today_iso)
+            ts = utc_now_rfc3339()
             old_txt = patch_frontmatter_metadata(
                 old_txt,
                 description=description.strip() if description.strip() else None,
-                generated={"by": "ai-desk/writeback", "at": utc_now_rfc3339()},
+                generated={"by": "ai-desk/writeback", "at": ts},
+                add_verified={"by": verified_by.strip(), "at": ts} if verified_by.strip() else None,
                 stale_after=stale_after.strip() if stale_after.strip() else None,
                 default_title=safe_target,
                 default_type=page_type or "note",
@@ -2150,6 +2186,8 @@ async def apply_writeback(
                     sources=clean_sources,
                     summary=summary,
                     markdown=clean_body,
+                    description=description,
+                    stale_after=stale_after,
                 )
             elif adapter == "native_wiki":
                 main_touched = await asyncio.to_thread(
@@ -2396,7 +2434,7 @@ async def update_wiki_page_metadata(
     rel_path: str,
     description: str | None = None,
     verify: bool = False,
-    verify_by: str = "human:yapex",
+    verify_by: str = "process:ai-desk",
     stale_after: str | None = None,
     clear_stale_after: bool = False,
 ) -> dict[str, Any]:
@@ -2414,7 +2452,7 @@ async def update_wiki_page_metadata(
     if target_fs.suffix.lower() not in (".md", ".markdown") or not target_fs.is_file():
         raise WikiPageNotFoundError(f"页面不存在：{rel_path}")
 
-    eff_verify_by = (verify_by or "human:yapex").strip() or "human:yapex"
+    eff_verify_by = (verify_by or "process:ai-desk").strip() or "process:ai-desk"
     if verify and not eff_verify_by:
         raise WritebackError("verify_by 不能为空")
 

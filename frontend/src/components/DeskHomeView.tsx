@@ -470,12 +470,7 @@ export function DeskHomeView({
                   {radar?.knowledge_loop?.inbox_channel_counts?.all ?? 0} 篇
                   {(radar?.knowledge_loop?.stale_page_count ?? 0) > 0 && (
                     <span className="ml-1.5 font-semibold text-rose-700 dark:text-rose-300">
-                      · 到期复审 {radar?.knowledge_loop?.stale_page_count} 页
-                    </span>
-                  )}
-                  {(radar?.knowledge_loop?.reverify_needed_count ?? 0) > 0 && (
-                    <span className="ml-1.5 font-semibold text-amber-700 dark:text-amber-300">
-                      · 改后待复核 {radar?.knowledge_loop?.reverify_needed_count} 页
+                      · 数据到期 {radar?.knowledge_loop?.stale_page_count} 页
                     </span>
                   )}
                 </span>
@@ -494,7 +489,7 @@ export function DeskHomeView({
                 <div className="rounded-xl border border-amber-400/45 bg-amber-50/70 p-2.5 space-y-1.5 dark:bg-amber-950/25">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-amber-900 dark:text-amber-200">
                     <span>
-                      ⏰ 到期复审提醒（{radar?.knowledge_loop?.stale_page_count ?? radar?.knowledge_loop?.stale_pages?.length ?? 0} 页）
+                      ⏰ 数据已到期（建议重跑更新 · {radar?.knowledge_loop?.stale_page_count ?? radar?.knowledge_loop?.stale_pages?.length ?? 0} 页）
                     </span>
                   </div>
                   <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">

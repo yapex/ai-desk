@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatStaleBadge, formatTrustTierBadge } from '../src/utils/okfMetadata.ts'
 
-test('formatTrustTierBadge hides badge when page has no trust metadata', () => {
+test('formatTrustTierBadge hides unverified and post-edit noise badges', () => {
   assert.equal(
     formatTrustTierBadge({
       trust_tier: 'unverified',
@@ -11,36 +11,38 @@ test('formatTrustTierBadge hides badge when page has no trust metadata', () => {
     }),
     null
   )
+  assert.equal(
+    formatTrustTierBadge({
+      trust_tier: 'unverified',
+      has_trust_metadata: true,
+      verified_stale_after_edit: false,
+    }),
+    null
+  )
+  assert.equal(
+    formatTrustTierBadge({
+      trust_tier: 'unverified',
+      has_trust_metadata: true,
+      verified_stale_after_edit: true,
+    }),
+    null
+  )
 })
 
-test('formatTrustTierBadge maps human, machine, downgraded, and unverified states', () => {
-  const human = formatTrustTierBadge({
-    trust_tier: 'human-reviewed',
-    has_trust_metadata: true,
-    verified_stale_after_edit: false,
-  })
-  assert.equal(human?.label, '✓ 人工已核')
-
+test('formatTrustTierBadge maps machine-confirmed and human-reviewed badges', () => {
   const machine = formatTrustTierBadge({
     trust_tier: 'machine-confirmed',
     has_trust_metadata: true,
     verified_stale_after_edit: false,
   })
-  assert.equal(machine?.label, '⚙ 机器核验')
+  assert.equal(machine?.label, '⚙ 机器已验')
 
-  const downgraded = formatTrustTierBadge({
-    trust_tier: 'unverified',
-    has_trust_metadata: true,
-    verified_stale_after_edit: true,
-  })
-  assert.equal(downgraded?.label, '⚠ 编辑后待复核')
-
-  const unverified = formatTrustTierBadge({
-    trust_tier: 'unverified',
+  const human = formatTrustTierBadge({
+    trust_tier: 'human-reviewed',
     has_trust_metadata: true,
     verified_stale_after_edit: false,
   })
-  assert.equal(unverified?.label, '待复核')
+  assert.equal(human?.label, '✓ 已核')
 })
 
 test('formatStaleBadge handles unset, malformed, stale, soon, and fresh states', () => {
@@ -54,14 +56,14 @@ test('formatStaleBadge handles unset, malformed, stale, soon, and fresh states',
     stale_after: 'invalid',
     days_until_stale: null,
   })
-  assert.equal(malformed?.label, '⏰ 复审日期异常')
+  assert.equal(malformed?.label, '⏰ 日期异常')
 
   const stale = formatStaleBadge({
     stale_state: 'stale',
     stale_after: '2026-12-20',
     days_until_stale: -7,
   })
-  assert.ok(stale?.label.includes('到期复审'))
+  assert.ok(stale?.label.includes('数据已到期'))
   assert.ok(stale?.label.includes('2026-12-20'))
 
   const soon = formatStaleBadge({
@@ -69,12 +71,12 @@ test('formatStaleBadge handles unset, malformed, stale, soon, and fresh states',
     stale_after: '2026-12-30',
     days_until_stale: 3,
   })
-  assert.ok(soon?.label.includes('临近复审'))
+  assert.ok(soon?.label.includes('临近更新'))
 
   const fresh = formatStaleBadge({
     stale_state: 'fresh',
     stale_after: '2027-06-30',
     days_until_stale: 185,
   })
-  assert.equal(fresh?.label, '复审 2027-06-30')
+  assert.equal(fresh?.label, '更新窗口 2027-06-30')
 })

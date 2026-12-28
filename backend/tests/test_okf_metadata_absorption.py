@@ -153,7 +153,14 @@ def test_patch_frontmatter_preserves_inline_sources_and_body() -> None:
     assert wrapped.endswith("# 无头文档\n\n内容。\n")
 
 
-def test_read_search_cards_radar_and_cli_verify(tmp_path: Path, capsys) -> None:
+def test_read_search_cards_radar_and_cli_verify(
+    tmp_path: Path,
+    capsys,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WIKI_DESK_WIKIS_JSON", "[]")
+    monkeypatch.setenv("AI_DESK_WIKIS_JSON", "[]")
+    monkeypatch.setenv("AI_DESK_AUTO_INIT_PLAYGROUND", "0")
     vault = tmp_path / "vault"
     init_llm_wiki(vault, title="OKF Test", init_git=True, today_iso="2026-12-20")
 

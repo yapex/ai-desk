@@ -426,3 +426,28 @@ def patch_frontmatter_metadata(
     new_fm = "\n".join(fm_lines)
     prefix = "\ufeff" if has_bom else ""
     return f"{prefix}---\n{new_fm}\n---{closing_sep}{body}"
+
+
+def format_okf_prompt_annotation(meta: dict[str, Any] | None) -> str:
+    """Format objective freshness and machine-attestation signals for LLM RAG prompts."""
+    if not isinstance(meta, dict):
+        return ""
+    parts: list[str] = []
+    stale_state = str(meta.get("stale_state") or "unset")
+    stale_after = str(meta.get("stale_after") or "").strip()
+    if stale_state == "malformed":
+        parts.append(f"⏰ 到期日期异常（{stale_after}），时效未确认")
+    elif stale_state == "stale":
+        date_part = stale_after[:10] if stale_after else "未知日期"
+        parts.append(f"⏰ 已于 {date_part} 到期（结论可能过时）")
+
+    if meta.get("trust_tier") == "machine-confirmed":
+        parts.append("⚙ 经程序门禁自动核验")
+    elif meta.get("trust_tier") == "human-reviewed":
+        v_at = str(meta.get("latest_verified_at") or "").strip()[:10]
+        parts.append(f"✓ 已核（{v_at}）" if v_at else "✓ 已核")
+
+    if not parts:
+        return ""
+    return "[" + "；".join(parts) + "]"
+

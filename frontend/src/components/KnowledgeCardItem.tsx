@@ -287,7 +287,15 @@ export function KnowledgeCardItem({
               className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${staleBadge.className}`}
               title={staleBadge.title}
             >
-              {card.stale_state === 'malformed' ? '⏰ 日期异常' : '⏰ 待复审'}
+              {card.stale_state === 'malformed' ? '⏰ 日期异常' : '⏰ 数据到期'}
+            </span>
+          )}
+          {card.trust_tier === 'machine-confirmed' && trustBadge && (
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${trustBadge.className}`}
+              title={trustBadge.title}
+            >
+              ⚙ 机器已验
             </span>
           )}
           {card.trust_tier === 'human-reviewed' && trustBadge && (
@@ -296,14 +304,6 @@ export function KnowledgeCardItem({
               title={trustBadge.title}
             >
               ✓ 已核
-            </span>
-          )}
-          {card.verified_stale_after_edit && trustBadge && (
-            <span
-              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${trustBadge.className}`}
-              title={trustBadge.title}
-            >
-              ⚠ 改后待复核
             </span>
           )}
         </div>

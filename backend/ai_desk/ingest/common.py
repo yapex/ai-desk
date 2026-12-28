@@ -208,6 +208,10 @@ async def write_item_via_adapter(
     summary: str,
     markdown: str,
     fixed_name: str = "",
+    description: str = "",
+    stale_after: str = "",
+    generated_by: str = "ai-desk/writeback",
+    verified_by: str = "",
 ) -> list[str]:
     if adapter == "yapex_ob":
         return await _apply_yapex_ob_write(
@@ -224,6 +228,10 @@ async def write_item_via_adapter(
             summary=summary,
             markdown=markdown,
             fixed_name=fixed_name,
+            description=description,
+            stale_after=stale_after,
+            generated_by=generated_by,
+            verified_by=verified_by,
         )
     if adapter == "native_wiki":
         return await asyncio.to_thread(
@@ -240,6 +248,9 @@ async def write_item_via_adapter(
             summary=summary,
             markdown=markdown,
             fixed_name=fixed_name,
+            description=description,
+            stale_after=stale_after,
+            verified_by=verified_by,
         )
     if adapter == "warren_buffett":
         return await asyncio.to_thread(
@@ -265,4 +276,7 @@ async def write_item_via_adapter(
         tags=tags,
         sources=sources,
         markdown=markdown,
+        description=description,
+        stale_after=stale_after,
+        verified_by=verified_by,
     )

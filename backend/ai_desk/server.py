@@ -506,6 +506,8 @@ class InboxIngestApplyRequest(BaseModel):
     tags: list[str] | None = None
     sources: list[str] | None = None
     summary: str = ""
+    description: str = ""
+    stale_after: str = ""
 
 
 class WritebackDraftRequest(BaseModel):
@@ -546,7 +548,7 @@ class UpdateWikiPageMetadataRequest(BaseModel):
     path: str = Field(..., min_length=1)
     description: str | None = None
     verify: bool = False
-    verify_by: str = "human:yapex"
+    verify_by: str = "process:ai-desk"
     stale_after: str | None = None
     clear_stale_after: bool = False
 
@@ -3768,6 +3770,8 @@ def create_app(
             tags=req.tags,
             sources=eff_sources,
             summary=req.summary,
+            description=req.description,
+            stale_after=req.stale_after,
             thread_id=f"inbox:{doc_id}",
             message_id="",
         )

@@ -139,6 +139,7 @@ export function WritebackModal({
       : '会话:ai-desk'
   )
   const [summary, setSummary] = useState('')
+  const [staleAfter, setStaleAfter] = useState('')
   const [markdown, setMarkdown] = useState(sourceContent || '')
   const [previewPath, setPreviewPath] = useState('')
   const [draftWarnings, setDraftWarnings] = useState<string[]>([])
@@ -225,6 +226,7 @@ export function WritebackModal({
     setTargetWikiId(activeWikiId || wikis[0]?.id || '')
     setErrorMsg(null)
     setConfirmRevertId(null)
+    setStaleAfter('')
     if (initialMode === 'history') {
       void loadRuns(initialRunId || undefined)
     } else if (inboxDoc) {
@@ -374,6 +376,8 @@ export function WritebackModal({
           tags,
           sources,
           summary: summary.trim(),
+          description: summary.trim(),
+          stale_after: staleAfter.trim(),
         })
         run = res.run
         await onInboxIngested?.(res.doc)
@@ -390,6 +394,8 @@ export function WritebackModal({
           tags,
           sources,
           summary: summary.trim(),
+          description: summary.trim(),
+          stale_after: staleAfter.trim(),
           thread_id: threadId,
           message_id: messageId,
         })
@@ -882,14 +888,16 @@ export function WritebackModal({
               </div>
             </div>
 
-            {intent === 'new_topic' && (
-              <div>
-                <label className="mb-1 block text-[11px] font-semibold opacity-65">Index 一句话摘要</label>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-[11px] font-semibold opacity-65">
+                  一句话摘要（description / index 说明，可选）
+                </label>
                 <input
                   type="text"
                   value={summary}
                   onChange={(e) => setSummary(e.target.value)}
-                  placeholder="登记到 index.md 时的一句话说明"
+                  placeholder="供检索预览、卡片摘要与 index.md 使用"
                   className="w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
                   style={{
                     backgroundColor: 'var(--wd-surface-soft)',
@@ -897,7 +905,33 @@ export function WritebackModal({
                   }}
                 />
               </div>
-            )}
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold opacity-65">
+                  数据到期日（stale_after，可选）
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="date"
+                    value={staleAfter}
+                    onChange={(e) => setStaleAfter(e.target.value)}
+                    className="w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
+                    style={{
+                      backgroundColor: 'var(--wd-surface-soft)',
+                      borderColor: 'var(--wd-border)',
+                    }}
+                  />
+                  {staleAfter && (
+                    <button
+                      type="button"
+                      onClick={() => setStaleAfter('')}
+                      className="shrink-0 text-[11px] opacity-60 hover:opacity-100 underline"
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
 
             <div>
               <label className="mb-1 block text-[11px] font-semibold opacity-65">

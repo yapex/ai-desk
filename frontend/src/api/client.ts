@@ -528,6 +528,8 @@ export const api = {
       tags?: string[]
       sources?: string[]
       summary?: string
+      description?: string
+      stale_after?: string
     }
   ) =>
     reqJson<{ doc: InboxDoc; run: WritebackRun }>(
@@ -573,6 +575,8 @@ export const api = {
     tags?: string[]
     sources?: string[]
     summary?: string
+    description?: string
+    stale_after?: string
     thread_id?: string
     message_id?: string
   }) =>

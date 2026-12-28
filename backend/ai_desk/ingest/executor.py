@@ -221,11 +221,30 @@ async def _execute_workup_strategy(
                 sources=ent_sources,
                 summary=ent_item.get("summary", ""),
                 markdown=ent_md,
+                description=ent_item.get("okf_description") or ent_item.get("summary", ""),
+                stale_after=ent_item.get("stale_after", ""),
+                generated_by="ai-desk/workup",
+                verified_by=ent_item.get("verified_by", ""),
             )
             record_paths(touched)
         elif (root / ent_rel).is_file():
+            from ..wiki_metadata import patch_frontmatter_metadata, utc_now_rfc3339
+
             cur_txt = (root / ent_rel).read_text(encoding="utf-8", errors="replace")
             bumped = _bump_frontmatter_updated(cur_txt, today_iso)
+            eff_desc = str(ent_item.get("okf_description") or "").strip()
+            eff_stale = str(ent_item.get("stale_after") or "").strip()
+            eff_ver_by = str(ent_item.get("verified_by") or "").strip()
+            ts = utc_now_rfc3339()
+            bumped = patch_frontmatter_metadata(
+                bumped,
+                description=eff_desc if eff_desc else None,
+                generated={"by": "ai-desk/workup", "at": ts},
+                add_verified={"by": eff_ver_by, "at": ts} if eff_ver_by else None,
+                stale_after=eff_stale if eff_stale else None,
+                default_title=ent_item["title"],
+                default_type="entity",
+            )
             if bumped != cur_txt:
                 (root / ent_rel).write_text(bumped, encoding="utf-8")
             record_paths([ent_rel])
@@ -387,6 +406,8 @@ async def execute_inbox_ingest(
                         summary="",
                         markdown=body,
                         fixed_name=item.get("fixed_name", ""),
+                        description=item.get("okf_description", ""),
+                        stale_after=item.get("stale_after", ""),
                     )
                     _record_paths(touched)
                     for p in touched:
@@ -419,6 +440,8 @@ async def execute_inbox_ingest(
                     sources=sources,
                     summary=full_plan.get("single_defaults", {}).get("summary", ""),
                     markdown=body,
+                    description=item.get("okf_description", ""),
+                    stale_after=item.get("stale_after", ""),
                 )
                 _record_paths(touched)
                 for p in touched:
