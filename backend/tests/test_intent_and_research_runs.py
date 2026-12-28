@@ -840,3 +840,27 @@ def test_hybrid_run_maps_outbound_bundle_and_inbound_host_archive_dir(
     rep_legacy = client.get("/api/research/runs/run-legacy-host-arch/reports")
     assert rep_legacy.status_code == 200
     assert [r["key"] for r in rep_legacy.json()["reports"]] == ["teardown"]
+
+
+def test_intent_router_matches_short_aliases_and_tracked_companies(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=tmp_path / "state")
+    store = DeskStore(cfg)
+
+    fz = classify_desk_intent(cfg, text="对分众重新做一次完整的三件套分析", store=store)
+    assert fz["kind"] == "research_broad"
+    assert fz["draft_plan"]["canonical_code"] == "sz002027"
+    assert fz["draft_plan"]["symbol"] == "002027.SZ"
+
+    hk = classify_desk_intent(cfg, text="帮我排雷一下海康", store=store)
+    assert hk["kind"] == "research_precise"
+    assert hk["draft_plan"]["canonical_code"] == "sz002415"
+
+    store.upsert_tracked_company(
+        canonical_code="usIDXX",
+        symbol="IDXX",
+        name="IDEXX实验室",
+        market="US",
+    )
+    idx = classify_desk_intent(cfg, text="给IDEXX实验室做个三件套分析", store=store)
+    assert idx["kind"] == "research_broad"
+    assert idx["draft_plan"]["canonical_code"] == "usIDXX"

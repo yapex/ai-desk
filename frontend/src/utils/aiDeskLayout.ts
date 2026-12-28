@@ -607,3 +607,83 @@ export function resolveModalViewportBox(input: ModalViewportBoxInput): ModalView
     cardMaxHeightPx: avail,
   }
 }
+
+export type QaErrorActionKind = 'retry_same_route' | 'reauth_pi' | 'switch_web_research' | 'switch_pi'
+
+export interface QaErrorActionDescriptor {
+  kind: QaErrorActionKind
+  label: string
+  mode?: 'qa' | 'research'
+}
+
+const AUTH_EXPIRED_PATTERNS = [
+  'oauth refresh failed',
+  'sign-in is no longer valid',
+  'invalid_grant',
+  'invalid_state',
+  'run /login',
+  '授权已失效',
+  '授权已过期',
+]
+
+export function isAuthExpiredError(msg: {
+  content?: string
+  meta?: {
+    auth_expired?: boolean
+    error_code?: string
+    error?: string
+  }
+}): boolean {
+  if (msg.meta?.auth_expired || msg.meta?.error_code === 'pi_auth_expired') {
+    return true
+  }
+  const combined = `${msg.meta?.error || ''}\n${msg.content || ''}`.toLowerCase()
+  return AUTH_EXPIRED_PATTERNS.some((p) => combined.includes(p))
+}
+
+export function resolveQaErrorActions(
+  msg: {
+    mode?: string
+    content?: string
+    meta?: {
+      protocol?: string
+      auth_expired?: boolean
+      error_code?: string
+      error?: string
+    }
+  },
+  opts: {
+    hasResearchRoute: boolean
+    hasPiProfile: boolean
+  }
+): QaErrorActionDescriptor[] {
+  const actions: QaErrorActionDescriptor[] = []
+  const protocol = (msg.meta?.protocol || '').trim()
+  const retryMode: 'qa' | 'research' = msg.mode === 'research' ? 'research' : 'qa'
+
+  if (isAuthExpiredError(msg)) {
+    actions.push({ kind: 'reauth_pi', label: '去重新授权 Pi' })
+  }
+
+  actions.push({
+    kind: 'retry_same_route',
+    label: '原路由重试',
+    mode: retryMode,
+  })
+
+  if (protocol !== 'gemini_dock' && opts.hasResearchRoute) {
+    actions.push({
+      kind: 'switch_web_research',
+      label: '改用联网深研（GeminiDock）',
+    })
+  }
+
+  if (protocol !== 'pi' && opts.hasPiProfile) {
+    actions.push({
+      kind: 'switch_pi',
+      label: '改用专属 Pi Agent 查证',
+    })
+  }
+
+  return actions
+}

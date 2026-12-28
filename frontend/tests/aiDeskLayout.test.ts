@@ -6,6 +6,7 @@ import {
   formatIrDownloadStage,
   formatResearchStatusLabel,
   getInitialAiDeskOpen,
+  isAuthExpiredError,
   resolveActiveBackgroundSummary,
   resolveAiDeskContext,
   resolveAiDeskPresentation,
@@ -13,6 +14,7 @@ import {
   resolveDeskAutoScrollTarget,
   resolveMobileFabState,
   resolveModalViewportBox,
+  resolveQaErrorActions,
   resolveSearchHitsExpanded,
   resolveUnifiedModalLayout,
 } from '../src/utils/aiDeskLayout.ts'
@@ -697,6 +699,64 @@ test('formatIrDownloadStage returns clear headlines for IR async download stages
 
   const err = formatIrDownloadStage('error', 15)
   assert.match(err.headline, /失败/)
+})
+
+test('isAuthExpiredError and resolveQaErrorActions distinguish same-route retry, reauth, and switch actions', () => {
+  const piAuthMsg = {
+    mode: 'qa' as const,
+    content: '请求失败：Google AI Ultra 授权已失效',
+    meta: { protocol: 'pi', auth_expired: true, error_code: 'pi_auth_expired' },
+  }
+  assert.equal(isAuthExpiredError(piAuthMsg), true)
+  const actionsPiAuth = resolveQaErrorActions(piAuthMsg, {
+    hasResearchRoute: true,
+    hasPiProfile: true,
+  })
+  assert.equal(actionsPiAuth[0].kind, 'reauth_pi')
+  assert.equal(actionsPiAuth[0].label, '去重新授权 Pi')
+  assert.deepEqual(actionsPiAuth[1], {
+    kind: 'retry_same_route',
+    label: '原路由重试',
+    mode: 'qa',
+  })
+  assert.equal(actionsPiAuth.some((a) => a.kind === 'switch_web_research'), true)
+  assert.equal(actionsPiAuth.some((a) => a.kind === 'switch_pi'), false)
+
+  const gdErrMsg = {
+    mode: 'research' as const,
+    content: '请求失败：GeminiDock 执行失败',
+    meta: { protocol: 'gemini_dock', error: 'GeminiDock 执行失败' },
+  }
+  assert.equal(isAuthExpiredError(gdErrMsg), false)
+  const actionsGd = resolveQaErrorActions(gdErrMsg, {
+    hasResearchRoute: true,
+    hasPiProfile: true,
+  })
+  assert.deepEqual(actionsGd[0], {
+    kind: 'retry_same_route',
+    label: '原路由重试',
+    mode: 'research',
+  })
+  assert.equal(actionsGd.some((a) => a.kind === 'switch_pi'), true)
+  assert.equal(actionsGd.some((a) => a.kind === 'reauth_pi'), false)
+
+  const piTimeoutMsg = {
+    mode: 'qa' as const,
+    content: '请求失败：Pi Agent 心跳超时',
+    meta: { protocol: 'pi', error: 'Pi Agent 心跳超时' },
+  }
+  assert.equal(isAuthExpiredError(piTimeoutMsg), false)
+  const actionsPiTimeout = resolveQaErrorActions(piTimeoutMsg, {
+    hasResearchRoute: true,
+    hasPiProfile: true,
+  })
+  assert.deepEqual(actionsPiTimeout[0], {
+    kind: 'retry_same_route',
+    label: '原路由重试',
+    mode: 'qa',
+  })
+  assert.equal(actionsPiTimeout.some((a) => a.kind === 'switch_web_research'), true)
+  assert.equal(actionsPiTimeout.some((a) => a.kind === 'reauth_pi'), false)
 })
 
 test('computeAutoGrowHeight grows within bounds, caps with scroll, and resets when empty', () => {

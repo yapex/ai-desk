@@ -47,6 +47,7 @@ import {
   resolveDeskAutoScrollTarget,
   resolveMobileFabState,
   resolveModalViewportBox,
+  resolveQaErrorActions,
   resolveSearchHitsExpanded,
   resolveUnifiedModalLayout,
   type BackgroundTaskItem,
@@ -116,6 +117,7 @@ interface UnifiedDeskModalProps {
   onQuickSaveThread?: (thread: QAThread) => Promise<{ run: WritebackRun; targetPath: string; title: string } | null>
   onOpenWritebackRun?: (runId: string) => void
   onOpenRoutingSettings: () => void
+  onOpenAuthGuard?: () => void
   onNotifyToast: (msg: string, actionLabel?: string, onAction?: () => void) => void
   onAskSelectionFromFab: (overrideQuote?: string) => void
 }
@@ -207,6 +209,7 @@ export function UnifiedDeskModal({
   onQuickSaveThread,
   onOpenWritebackRun,
   onOpenRoutingSettings,
+  onOpenAuthGuard,
   onNotifyToast,
   onAskSelectionFromFab,
 }: UnifiedDeskModalProps) {
@@ -1060,6 +1063,17 @@ export function UnifiedDeskModal({
     } finally {
       setCancellingIds((prev) => ({ ...prev, [msgId]: false }))
     }
+  }
+
+  const handleRetrySameRoute = (question: string, mode: 'qa' | 'research') => {
+    const q = question.trim()
+    if (!q) return
+    setComposerMode(mode)
+    void sendTurn({
+      question: q,
+      mode,
+      threadId: activeThread?.id || null,
+    })
   }
 
   const handleRetryWithPi = (question: string) => {
@@ -2387,6 +2401,14 @@ export function UnifiedDeskModal({
                                 🔗 参照 {msg.meta.federated_wikis.map((w) => w.name).join('、')}
                               </span>
                             )}
+                            {msg.meta?.used_fallback && (
+                              <span
+                                className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                                title={msg.meta.fallback_reason || undefined}
+                              >
+                                已自动切备用路由
+                              </span>
+                            )}
                           </div>
                           {msg.citations && msg.citations.length > 0 && (
                             <button
@@ -2450,26 +2472,73 @@ export function UnifiedDeskModal({
                               {msg.content || (msg.status === 'cancelled' ? '已取消排队' : '请求失败')}
                             </div>
                             <div className="flex flex-wrap gap-2">
-                              <button
-                                type="button"
-                                onClick={() => handleStartWebResearch()}
-                                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-black/5"
-                                style={{ borderColor: 'var(--wd-border)' }}
-                              >
-                                <RotateCcw className="h-3 w-3" />
-                                一键重试
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const idx = messages.findIndex((m) => m.id === msg.id)
-                                  const prevUser = idx > 0 ? messages[idx - 1] : null
-                                  handleRetryWithPi(prevUser?.content || activeThread?.title || '')
-                                }}
-                                className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700"
-                              >
-                                改用专属 Pi Agent 查证
-                              </button>
+                              {(() => {
+                                const idx = messages.findIndex((m) => m.id === msg.id)
+                                const prevUser = idx > 0 ? messages[idx - 1] : null
+                                const prevQuestion =
+                                  (prevUser?.role === 'user' ? prevUser.content : '') ||
+                                  activeThread?.title ||
+                                  ''
+                                const actions = resolveQaErrorActions(msg, {
+                                  hasResearchRoute: Boolean(
+                                    config?.task_routes?.research ||
+                                      config?.llm_profiles?.some((p) => p.protocol === 'gemini_dock')
+                                  ),
+                                  hasPiProfile: Boolean(
+                                    config?.llm_profiles?.some((p) => p.protocol === 'pi')
+                                  ),
+                                })
+                                return actions.map((act) => {
+                                  if (act.kind === 'reauth_pi') {
+                                    return (
+                                      <button
+                                        key={act.kind}
+                                        type="button"
+                                        onClick={() => (onOpenAuthGuard ? onOpenAuthGuard() : onOpenRoutingSettings())}
+                                        className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                                      >
+                                        {act.label}
+                                      </button>
+                                    )
+                                  }
+                                  if (act.kind === 'retry_same_route') {
+                                    return (
+                                      <button
+                                        key={act.kind}
+                                        type="button"
+                                        onClick={() => handleRetrySameRoute(prevQuestion, act.mode || 'qa')}
+                                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:bg-black/5"
+                                        style={{ borderColor: 'var(--wd-border)' }}
+                                      >
+                                        <RotateCcw className="h-3 w-3" />
+                                        {act.label}
+                                      </button>
+                                    )
+                                  }
+                                  if (act.kind === 'switch_web_research') {
+                                    return (
+                                      <button
+                                        key={act.kind}
+                                        type="button"
+                                        onClick={() => handleStartWebResearch(prevQuestion)}
+                                        className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700"
+                                      >
+                                        {act.label}
+                                      </button>
+                                    )
+                                  }
+                                  return (
+                                    <button
+                                      key={act.kind}
+                                      type="button"
+                                      onClick={() => handleRetryWithPi(prevQuestion)}
+                                      className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700"
+                                    >
+                                      {act.label}
+                                    </button>
+                                  )
+                                })
+                              })()}
                             </div>
                           </div>
                         ) : (

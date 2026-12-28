@@ -240,3 +240,102 @@ def test_qa_stream_uses_pi_and_emits_deltas_and_traces(
             raw = resp.read().decode("utf-8")
         assert "来自专属 Pi Agent 的回答。" in raw
         assert "read: index.md" in raw
+
+
+def test_qa_stream_surfaces_pi_auth_error_and_marks_auth_expired_meta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wiki_dir = tmp_path / "wiki"
+    wiki_dir.mkdir()
+    (wiki_dir / "index.md").write_text("# 首页\n测试知识库。", encoding="utf-8")
+    monkeypatch.setenv(
+        "AI_DESK_WIKIS_JSON",
+        json.dumps([{"id": "demo", "name": "Demo", "root_path": str(wiki_dir), "entry_page": "index.md"}]),
+    )
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        pi_auth_file=tmp_path / "pi-agent" / "auth.json",
+        invest_skills_dir=tmp_path / "invest-skills",
+    )
+
+    from ai_desk.pi_invest_agent import PiBridgeError
+
+    async def failing_pi(**_kwargs: Any) -> dict[str, Any]:
+        raise PiBridgeError("Google AI Ultra 授权已失效：OAuth refresh failed for google-ai-ultra")
+
+    with TestClient(create_app(cfg, pi_ask_fn=failing_pi)) as client:
+        with client.stream(
+            "POST",
+            "/api/qa/ask",
+            json={
+                "wiki_id": "demo",
+                "scope_type": "wiki",
+                "scope_id": "demo",
+                "question": "分众三件套",
+                "mode": "qa",
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            raw = resp.read().decode("utf-8")
+        assert "OAuth refresh failed" in raw
+        assert "模型未返回任何正文内容" not in raw
+        threads = client.get("/api/qa/threads", params={"scope_type": "wiki", "scope_id": "demo"}).json()["threads"]
+        tid = threads[0]["id"]
+        msgs = client.get(f"/api/qa/threads/{tid}").json()["messages"]
+        err_msg = next(m for m in msgs if m["role"] == "assistant")
+        assert err_msg["status"] == "error"
+        assert err_msg["meta"]["auth_expired"] is True
+        assert err_msg["meta"]["error_code"] == "pi_auth_expired"
+
+
+def test_qa_stream_labels_fallback_model_when_pi_used_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wiki_dir = tmp_path / "wiki"
+    wiki_dir.mkdir()
+    (wiki_dir / "index.md").write_text("# 首页\n测试知识库。", encoding="utf-8")
+    monkeypatch.setenv(
+        "AI_DESK_WIKIS_JSON",
+        json.dumps([{"id": "demo", "name": "Demo", "root_path": str(wiki_dir), "entry_page": "index.md"}]),
+    )
+    cfg = Settings(
+        data_dir=tmp_path / "state",
+        pi_auth_file=tmp_path / "pi-agent" / "auth.json",
+        invest_skills_dir=tmp_path / "invest-skills",
+    )
+
+    async def fallback_pi(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "reply": "备用回复",
+            "session_id": kwargs.get("session_id") or "pi-qa-fb",
+            "provider": "magpie",
+            "model": "google/models/gemini-4-helium",
+            "used_fallback": True,
+            "fallback_reason": "OAuth expired",
+            "cancelled": False,
+        }
+
+    with TestClient(create_app(cfg, pi_ask_fn=fallback_pi)) as client:
+        with client.stream(
+            "POST",
+            "/api/qa/ask",
+            json={
+                "wiki_id": "demo",
+                "scope_type": "wiki",
+                "scope_id": "demo",
+                "question": "测试备用路由",
+                "mode": "qa",
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            _ = resp.read()
+        threads = client.get("/api/qa/threads", params={"scope_type": "wiki", "scope_id": "demo"}).json()["threads"]
+        tid = threads[0]["id"]
+        msgs = client.get(f"/api/qa/threads/{tid}").json()["messages"]
+        asst = next(m for m in msgs if m["role"] == "assistant")
+        assert asst["status"] == "done"
+        assert "magpie/google/models/gemini-4-helium" in asst["model_label"]
+        assert "备用路由" in asst["model_label"]
+        assert asst["meta"]["used_fallback"] is True

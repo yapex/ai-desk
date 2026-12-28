@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -63,8 +64,17 @@ def _parse_iso(raw: str | None) -> datetime | None:
 
 def _read_auth_metadata(auth_file: Path, provider: str) -> dict[str, Any]:
     """Read strictly non-secret metadata from auth.json (never exposes tokens, keys, or secrets)."""
+    empty: dict[str, Any] = {
+        "exists": False,
+        "has_provider": False,
+        "mtime_dt": None,
+        "auth_type": "",
+        "expires_dt": None,
+        "access_expired": False,
+        "refresh_fp": "",
+    }
     if not auth_file.is_file():
-        return {"exists": False, "has_provider": False, "mtime_dt": None, "auth_type": ""}
+        return empty
     try:
         st = auth_file.stat()
         mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
@@ -72,15 +82,35 @@ def _read_auth_metadata(auth_file: Path, provider: str) -> dict[str, Any]:
         entry = raw.get(provider) if isinstance(raw, dict) else None
         if isinstance(entry, dict):
             auth_type = str(entry.get("type") or "")
+            raw_exp = entry.get("expires")
+            expires_dt: datetime | None = None
+            if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) and raw_exp > 0:
+                exp_sec = float(raw_exp) / 1000.0 if float(raw_exp) > 1e11 else float(raw_exp)
+                try:
+                    expires_dt = datetime.fromtimestamp(exp_sec, tz=timezone.utc)
+                except (OSError, OverflowError, ValueError):
+                    expires_dt = None
+            access_expired = bool(
+                expires_dt is not None and expires_dt <= _now_utc() + timedelta(minutes=5)
+            )
+            raw_refresh = entry.get("refresh")
+            refresh_fp = (
+                hashlib.sha256(str(raw_refresh).encode("utf-8")).hexdigest()[:16]
+                if isinstance(raw_refresh, str) and raw_refresh.strip()
+                else ""
+            )
             return {
                 "exists": True,
                 "has_provider": True,
                 "mtime_dt": mtime_dt,
                 "auth_type": auth_type,
+                "expires_dt": expires_dt,
+                "access_expired": access_expired,
+                "refresh_fp": refresh_fp,
             }
-        return {"exists": True, "has_provider": False, "mtime_dt": mtime_dt, "auth_type": ""}
+        return {**empty, "exists": True, "mtime_dt": mtime_dt}
     except (OSError, json.JSONDecodeError):
-        return {"exists": True, "has_provider": False, "mtime_dt": None, "auth_type": ""}
+        return {**empty, "exists": True}
 
 
 async def _default_check_runner(
@@ -88,19 +118,25 @@ async def _default_check_runner(
     provider: str,
     *,
     agent_dir: Path | None = None,
+    allow_refresh: bool = False,
 ) -> tuple[int, str, str]:
     env = dict(os.environ)
     if agent_dir is not None:
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+    cmd = [
+        pi_bin,
+        "auth",
+        "check",
+        "--provider",
+        provider,
+        "--json",
+    ]
+    if not allow_refresh:
+        cmd.append("--no-refresh")
+    wait_timeout = 15.0 if allow_refresh else 10.0
     try:
         proc = await asyncio.create_subprocess_exec(
-            pi_bin,
-            "auth",
-            "check",
-            "--provider",
-            provider,
-            "--json",
-            "--no-refresh",
+            *cmd,
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -109,11 +145,11 @@ async def _default_check_runner(
     except OSError as exc:
         return 127, "", f"无法启动 pi CLI ({pi_bin}): {exc}"
     try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=wait_timeout)
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        return 124, "", "pi auth check 超时 (10s)"
+        return 124, "", f"pi auth check 超时 ({wait_timeout:.0f}s)"
     return (
         proc.returncode or 0,
         out_b.decode("utf-8", errors="replace"),
@@ -270,17 +306,44 @@ async def check_pi_google_auth(
 
     meta = _read_auth_metadata(settings.pi_auth_file, target_provider)
     last_reauth_raw = ""
+    saved_refresh_fp = ""
     if store is not None and hasattr(store, "get_setting"):
         val = store.get_setting("pi_google_last_reauth_at")
         if isinstance(val, str):
             last_reauth_raw = val.strip()
         elif isinstance(val, dict):
             last_reauth_raw = str(val.get("at") or "").strip()
+            saved_refresh_fp = str(val.get("refresh_fp") or "").strip()
 
     anchor_dt = _parse_iso(last_reauth_raw)
+    meta_refresh_fp = str(meta.get("refresh_fp") or "")
     if meta["has_provider"] and meta["mtime_dt"] is not None:
-        if anchor_dt is None or meta["mtime_dt"] > anchor_dt:
+        if meta_refresh_fp and saved_refresh_fp and meta_refresh_fp == saved_refresh_fp:
+            # Same refresh token grant: hourly access-token refresh rewrites mtime without extending the 7-day window.
+            if anchor_dt is None:
+                anchor_dt = meta["mtime_dt"]
+        elif meta_refresh_fp and saved_refresh_fp and meta_refresh_fp != saved_refresh_fp:
+            # Refresh token changed (new /login outside UI): reset anchor to file mtime and store new fingerprint.
             anchor_dt = meta["mtime_dt"]
+            if store is not None and hasattr(store, "set_setting"):
+                store.set_setting(
+                    "pi_google_last_reauth_at",
+                    {
+                        "at": anchor_dt.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        "refresh_fp": meta_refresh_fp,
+                    },
+                )
+        else:
+            if anchor_dt is None or meta["mtime_dt"] > anchor_dt:
+                anchor_dt = meta["mtime_dt"]
+            if meta_refresh_fp and anchor_dt is not None and store is not None and hasattr(store, "set_setting"):
+                store.set_setting(
+                    "pi_google_last_reauth_at",
+                    {
+                        "at": anchor_dt.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        "refresh_fp": meta_refresh_fp,
+                    },
+                )
 
     remaining_hours: float | None = None
     expires_at: str | None = None
@@ -299,22 +362,26 @@ async def check_pi_google_auth(
             settings.pi_bin,
             target_provider,
             agent_dir=settings.pi_auth_file.parent,
+            allow_refresh=bool(meta.get("access_expired")),
         )
     cli_status = ""
+    cli_reason = ""
     try:
         parsed = json.loads(stdout.strip()) if stdout.strip().startswith("{") else {}
         if isinstance(parsed, dict):
             cli_status = str(parsed.get("status") or "").strip().lower()
+            cli_reason = str(parsed.get("reason") or "").strip()
     except json.JSONDecodeError:
         cli_status = ""
     base["cli_status"] = cli_status or ("ready" if rc == 0 else "invalid")
 
     if rc != 0 or cli_status in ("not_ready", "invalid", "error"):
-        if not meta["has_provider"] and runner_fn is None and rc in (1, 127):
-            base["status"] = "unconfigured" if rc == 127 or not meta["exists"] else "expired"
+        if not meta["has_provider"] and runner_fn is None and rc in (1, 127) and (rc == 127 or not meta["exists"]):
+            base["status"] = "unconfigured"
         else:
             base["status"] = "expired"
-        detail = (stderr or "").strip()[:160]
+            base["remaining_hours"] = 0.0
+        detail = (stderr or cli_reason or "").strip()[:160]
         base["message"] = (
             f"Google AI Ultra 授权已失效（已前置拦截，避免卡顿 55s）{('：' + detail) if detail else ''}"
         )
@@ -342,6 +409,49 @@ async def check_pi_google_auth(
     return base
 
 
+def resolve_pi_fallback_route(
+    settings: Settings,
+    store: Any | None = None,
+    pi_cfg: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve fallback (provider, model) using configured Pi fallback or an API-key LLM profile."""
+    cfg_dict = pi_cfg
+    if cfg_dict is None:
+        cfg_dict = {}
+        if store is not None and hasattr(store, "get_pi_agent_config"):
+            try:
+                raw_cfg = store.get_pi_agent_config()
+                if isinstance(raw_cfg, dict):
+                    cfg_dict = raw_cfg
+            except Exception:
+                cfg_dict = {}
+    fb_prov = str(cfg_dict.get("fallback_provider") or settings.pi_fallback_provider).strip()
+    fb_mod = str(cfg_dict.get("fallback_model") or settings.pi_fallback_model).strip()
+    if fb_prov == "magpie" and not settings.magpie_enabled and store is not None and hasattr(store, "get_runtime_ai_config"):
+        # Fall back to any configured API-key LLM profile when Magpie is disabled
+        try:
+            for prof in store.get_runtime_ai_config().get("llm_profiles") or []:
+                if not isinstance(prof, dict) or not str(prof.get("api_key") or "").strip():
+                    continue
+                proto = str(prof.get("protocol") or "").strip()
+                tpl = str(prof.get("template_id") or "").strip()
+                cand_model = str(prof.get("model") or "").strip()
+                if not cand_model:
+                    continue
+                if proto == "gemini":
+                    fb_prov, fb_mod = "google", cand_model
+                    break
+                if proto == "anthropic":
+                    fb_prov, fb_mod = "anthropic", cand_model
+                    break
+                if tpl in ("openai", "deepseek", "openrouter"):
+                    fb_prov, fb_mod = tpl, cand_model
+                    break
+        except Exception:
+            pass
+    return fb_prov, fb_mod
+
+
 async def ensure_pi_route_ready(
     settings: Settings,
     store: Any | None = None,
@@ -362,8 +472,6 @@ async def ensure_pi_route_ready(
             pi_cfg = {}
     eff_provider = (provider or pi_cfg.get("provider") or settings.pi_provider or "google-ai-ultra").strip()
     eff_model = (model or pi_cfg.get("model") or settings.pi_model or "gemini-helium").strip()
-    eff_fb_provider = str(pi_cfg.get("fallback_provider") or settings.pi_fallback_provider).strip()
-    eff_fb_model = str(pi_cfg.get("fallback_model") or settings.pi_fallback_model).strip()
 
     if eff_provider != "google-ai-ultra":
         return {
@@ -388,30 +496,7 @@ async def ensure_pi_route_ready(
         }
 
     if allow_fallback:
-        fb_prov = eff_fb_provider
-        fb_mod = eff_fb_model
-        if fb_prov == "magpie" and not settings.magpie_enabled and store is not None and hasattr(store, "get_runtime_ai_config"):
-            # Fall back to any configured API-key LLM profile when Magpie is disabled
-            try:
-                for prof in store.get_runtime_ai_config().get("llm_profiles") or []:
-                    if not isinstance(prof, dict) or not str(prof.get("api_key") or "").strip():
-                        continue
-                    proto = str(prof.get("protocol") or "").strip()
-                    tpl = str(prof.get("template_id") or "").strip()
-                    cand_model = str(prof.get("model") or "").strip()
-                    if not cand_model:
-                        continue
-                    if proto == "gemini":
-                        fb_prov, fb_mod = "google", cand_model
-                        break
-                    if proto == "anthropic":
-                        fb_prov, fb_mod = "anthropic", cand_model
-                        break
-                    if tpl in ("openai", "deepseek", "openrouter"):
-                        fb_prov, fb_mod = tpl, cand_model
-                        break
-            except Exception:
-                pass
+        fb_prov, fb_mod = resolve_pi_fallback_route(settings, store=store, pi_cfg=pi_cfg)
         return {
             "provider": fb_prov,
             "model": fb_mod,
@@ -456,7 +541,14 @@ class PiAuthManager:
 
     def _record_reauth_success(self) -> None:
         if self._store is not None and hasattr(self._store, "set_setting"):
-            self._store.set_setting("pi_google_last_reauth_at", {"at": _now_iso()})
+            meta = _read_auth_metadata(self._settings.pi_auth_file, "google-ai-ultra")
+            self._store.set_setting(
+                "pi_google_last_reauth_at",
+                {
+                    "at": _now_iso(),
+                    "refresh_fp": str(meta.get("refresh_fp") or ""),
+                },
+            )
 
     async def start_reauth(self, *, remote: bool = False) -> dict[str, Any]:
         mode = "remote_url" if remote else "local_browser"

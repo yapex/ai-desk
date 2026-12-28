@@ -47,7 +47,7 @@ _CURATED_ALIASES: list[tuple[str, str, tuple[str, ...]]] = [
     ("hk09992", "泡泡玛特 (09992.HK)", ("泡泡玛特", "pop mart", "09992")),
     ("hk00388", "香港交易所 (00388.HK)", ("香港交易所", "港交所", "hkex", "00388")),
     ("hk09961", "携程集团 (09961.HK)", ("携程", "trip.com", "09961")),
-    ("hk09987", "百胜中国 (09987.HK)", ("百胜中国", "yum china", "09987")),
+    ("hk09987", "百胜中国 (09987.HK)", ("百胜中国", "百胜", "yum china", "09987")),
     ("hk09633", "农夫山泉 (09633.HK)", ("农夫山泉", "09633")),
     ("hk02020", "安踏体育 (02020.HK)", ("安踏", "anta", "02020")),
     ("hk01211", "比亚迪股份 (01211.HK)", ("比亚迪", "byd", "01211")),
@@ -56,16 +56,16 @@ _CURATED_ALIASES: list[tuple[str, str, tuple[str, ...]]] = [
     ("sz300750", "宁德时代 (300750.SZ)", ("宁德时代", "catl", "300750")),
     ("sz000333", "美的集团 (000333.SZ)", ("美的集团", "美的", "000333")),
     ("sz000858", "五粮液 (000858.SZ)", ("五粮液", "000858")),
-    ("sz000568", "泸州老窖 (000568.SZ)", ("泸州老窖", "000568")),
-    ("sz002415", "海康威视 (002415.SZ)", ("海康威视", "002415")),
-    ("sz002027", "分众传媒 (002027.SZ)", ("分众传媒", "002027")),
+    ("sz000568", "泸州老窖 (000568.SZ)", ("泸州老窖", "老窖", "000568")),
+    ("sz002415", "海康威视 (002415.SZ)", ("海康威视", "海康", "002415")),
+    ("sz002027", "分众传媒 (002027.SZ)", ("分众传媒", "分众", "002027")),
     ("sz300274", "阳光电源 (300274.SZ)", ("阳光电源", "300274")),
     ("sh600900", "长江电力 (600900.SH)", ("长江电力", "600900")),
-    ("sh603288", "海天味业 (603288.SH)", ("海天味业", "603288")),
-    ("sh600660", "福耀玻璃 (600660.SH)", ("福耀玻璃", "600660")),
+    ("sh603288", "海天味业 (603288.SH)", ("海天味业", "海天", "603288")),
+    ("sh600660", "福耀玻璃 (600660.SH)", ("福耀玻璃", "福耀", "600660")),
     ("sh600887", "伊利股份 (600887.SH)", ("伊利", "600887")),
-    ("sh600298", "安琪酵母 (600298.SH)", ("安琪酵母", "600298")),
-    ("sh600036", "招商银行 (600036.SH)", ("招商银行", "600036")),
+    ("sh600298", "安琪酵母 (600298.SH)", ("安琪酵母", "安琪", "600298")),
+    ("sh600036", "招商银行 (600036.SH)", ("招商银行", "招行", "600036")),
     ("sh601318", "中国平安 (601318.SH)", ("中国平安", "601318")),
 ]
 
@@ -230,7 +230,58 @@ def detect_requested_periods(query: str) -> dict[str, Any]:
     }
 
 
-def _match_code_in_text(settings: Settings, text: str) -> tuple[str, str] | None:
+_TRACKED_SUFFIX_RE = re.compile(
+    r"(?:传媒|集团|股份|控股|科技|实验室|银行|味业|玻璃|酵母|体育|旅行|动力|时代|电力|中国|有限公司)$"
+)
+_GENERIC_ALIAS_STOPWORDS = frozenset(
+    {"中国", "香港", "美国", "科技", "银行", "集团", "传媒", "能源", "医药", "国际", "金融", "投资", "资本"}
+)
+
+
+def _match_alias_score(alias: str, low_text: str) -> int | None:
+    al_low = (alias or "").strip().lower()
+    if not al_low:
+        return None
+    if al_low.isascii() and len(al_low) <= 4:
+        if not re.search(rf"(?<![a-z0-9]){re.escape(al_low)}(?![a-z0-9])", low_text):
+            return None
+    elif al_low not in low_text:
+        return None
+    return len(al_low)
+
+
+def _tracked_company_aliases(row: dict[str, Any]) -> tuple[str, str, tuple[str, ...]] | None:
+    raw_canon = str(row.get("canonical_code") or "").strip()
+    raw_sym = str(row.get("symbol") or "").strip()
+    raw_name = str(row.get("name") or "").strip()
+    norm = normalize_symbol_to_canonical(raw_canon) or normalize_symbol_to_canonical(raw_sym)
+    if not norm:
+        return None
+    canon, cli_sym, _mkt = norm
+    disp = f"{raw_name} ({cli_sym})" if raw_name else _display_name_for_code(canon)
+    aliases: list[str] = []
+    for cand in (raw_name, cli_sym, raw_sym, canon):
+        if cand and cand not in aliases:
+            aliases.append(cand)
+    if raw_name:
+        short = _TRACKED_SUFFIX_RE.sub("", raw_name).strip()
+        if (
+            short
+            and short != raw_name
+            and short not in _GENERIC_ALIAS_STOPWORDS
+            and len(re.findall(r"[\u4e00-\u9fff]", short)) >= 2
+            and short not in aliases
+        ):
+            aliases.append(short)
+    return canon, disp, tuple(aliases)
+
+
+def _match_code_in_text(
+    settings: Settings,
+    text: str,
+    *,
+    store: Any | None = None,
+) -> tuple[str, str] | None:
     if not (text or "").strip():
         return None
     low = text.lower()
@@ -250,17 +301,24 @@ def _match_code_in_text(settings: Settings, text: str) -> tuple[str, str] | None
             if norm:
                 return norm[0], _display_name_for_code(norm[0])
 
-    # 2) Curated CN/HK/US aliases (prefer longer matches)
+    # 2) Curated CN/HK/US aliases + tracked companies from store (prefer longer matches)
     best: tuple[int, str, str] | None = None
-    for code, label, aliases in _CURATED_ALIASES:
-        for al in aliases:
-            al_low = al.lower()
-            if al_low.isascii() and len(al_low) <= 4:
-                if not re.search(rf"(?<![a-z0-9]){re.escape(al_low)}(?![a-z0-9])", low):
+    candidates: list[tuple[str, str, tuple[str, ...]]] = list(_CURATED_ALIASES)
+    if store is not None and hasattr(store, "list_tracked_companies"):
+        try:
+            for row in store.list_tracked_companies(include_disabled=True) or []:
+                if not isinstance(row, dict):
                     continue
-            elif al_low not in low:
+                entry = _tracked_company_aliases(row)
+                if entry is not None:
+                    candidates.append(entry)
+        except Exception:
+            pass
+    for code, label, aliases in candidates:
+        for al in aliases:
+            score = _match_alias_score(al, low)
+            if score is None:
                 continue
-            score = len(al_low)
             if best is None or score > best[0]:
                 best = (score, code, label)
     if best:
@@ -473,11 +531,12 @@ def detect_ir_suggestion(
     query: str,
     *,
     page: WikiPageRecord | None = None,
+    store: Any | None = None,
 ) -> dict[str, Any]:
-    hit = _match_code_in_text(settings, query)
+    hit = _match_code_in_text(settings, query, store=store)
     if not hit and page is not None:
         probe = f"{page.title}\n{page.stem}\n{' '.join(page.sources[:4])}\n{page.raw_markdown[:800]}"
-        hit = _match_code_in_text(settings, probe)
+        hit = _match_code_in_text(settings, probe, store=store)
     if not hit:
         return {"detected": False}
     code, disp = hit

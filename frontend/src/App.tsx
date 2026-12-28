@@ -2231,6 +2231,7 @@ export default function App() {
           setSettingsTab('routing')
           setSettingsOpen(true)
         }}
+        onOpenAuthGuard={() => setAuthModalOpen(true)}
         onNotifyToast={notifyToast}
         onAskSelectionFromFab={(overrideQuote) =>
           handleAskSelection(overrideQuote || coarseSelection)

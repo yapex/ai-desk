@@ -283,3 +283,91 @@ def test_build_pi_command_defaults_to_helium_xhigh_thinking(tmp_path: Path) -> N
     assert cfg.pi_thinking == "xhigh"
     assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "gemini-helium"
     assert "--thinking" in cmd and cmd[cmd.index("--thinking") + 1] == "xhigh"
+
+
+@pytest.mark.asyncio
+async def test_run_pi_json_turn_surfaces_stop_reason_error_even_on_rc_zero(tmp_path: Path) -> None:
+    err_msg = "OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again."
+    fake_pi = tmp_path / "fake_pi_oauth_err.py"
+    fake_pi.write_text(
+        f"""#!{sys.executable}
+import json
+msg = {{"role": "assistant", "content": [], "stopReason": "error", "errorMessage": {err_msg!r}}}
+for ev in [
+    {{"type": "message_start", "message": msg}},
+    {{"type": "message_end", "message": msg}},
+    {{"type": "turn_end", "message": msg, "toolResults": []}},
+    {{"type": "agent_end", "messages": [msg], "willRetry": False}},
+    {{"type": "agent_settled", "aborted": False}},
+]:
+    print(json.dumps(ev), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_pi.chmod(0o755)
+    cfg = Settings(data_dir=tmp_path / "state", pi_bin=str(fake_pi))
+
+    async def ok_runner(_bin: str, _prov: str) -> tuple[int, str, str]:
+        return 0, json.dumps({"status": "ready", "provider": "google-ai-ultra", "authType": "oauth"}), ""
+
+    res = await run_pi_json_turn(
+        cfg,
+        prompt="test",
+        cwd=tmp_path / "work",
+        provider="google-ai-ultra",
+        model="gemini-helium",
+        allow_fallback=False,
+        check_runner_fn=ok_runner,
+    )
+    assert res["ok"] is False
+    assert res["auth_error"] is True
+    assert "OAuth refresh failed" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_run_pi_json_turn_auto_falls_back_on_runtime_oauth_error(tmp_path: Path) -> None:
+    err_msg = "OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again."
+    fake_pi = tmp_path / "fake_pi_fb.py"
+    fake_pi.write_text(
+        f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+prov = args[args.index("--provider") + 1] if "--provider" in args else ""
+if prov == "google-ai-ultra":
+    msg = {{"role": "assistant", "content": [], "stopReason": "error", "errorMessage": {err_msg!r}}}
+    print(json.dumps({{"type": "message_end", "message": msg}}), flush=True)
+    print(json.dumps({{"type": "agent_end", "messages": [msg], "willRetry": False}}), flush=True)
+else:
+    print(json.dumps({{"type": "message_update", "assistantMessageEvent": {{"type": "text_delta", "delta": "备用路由回复成功"}}}}, ensure_ascii=False), flush=True)
+    print(json.dumps({{"type": "agent_settled", "aborted": False}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_pi.chmod(0o755)
+    cfg = Settings(data_dir=tmp_path / "state", pi_bin=str(fake_pi))
+
+    async def ok_runner(_bin: str, _prov: str) -> tuple[int, str, str]:
+        return 0, json.dumps({"status": "ready", "provider": "google-ai-ultra", "authType": "oauth"}), ""
+
+    traces: list[str] = []
+
+    async def on_trace(line: str) -> None:
+        traces.append(line)
+
+    res = await run_pi_json_turn(
+        cfg,
+        prompt="test",
+        cwd=tmp_path / "work",
+        provider="google-ai-ultra",
+        model="gemini-helium",
+        allow_fallback=True,
+        on_tool_trace=on_trace,
+        check_runner_fn=ok_runner,
+    )
+    assert res["ok"] is True
+    assert res["used_fallback"] is True
+    assert res["provider"] == cfg.pi_fallback_provider
+    assert res["model"] == cfg.pi_fallback_model
+    assert res["reply"] == "备用路由回复成功"
+    assert "OAuth refresh failed" in res["fallback_reason"]
+    assert any("备用路由" in t for t in traces)

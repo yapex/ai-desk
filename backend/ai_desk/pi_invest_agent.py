@@ -18,11 +18,35 @@ from .config import (
     Settings,
     load_pi_model_catalog,
 )
-from .pi_auth import ensure_pi_route_ready, resolve_pi_provider_api_key
+from .pi_auth import ensure_pi_route_ready, resolve_pi_fallback_route, resolve_pi_provider_api_key
+
+
+_PI_AUTH_ERROR_MARKERS = (
+    "oauth refresh failed",
+    "sign-in is no longer valid",
+    "invalid_grant",
+    "invalid_state",
+    "run /login",
+    "unauthorized",
+    "token expired",
+    "授权已失效",
+    "授权已过期",
+)
+
+
+def is_pi_auth_error(err_text: str) -> bool:
+    """Return True if an error string indicates expired/invalid Pi OAuth credentials."""
+    low = (err_text or "").lower()
+    return any(marker in low for marker in _PI_AUTH_ERROR_MARKERS)
 
 
 class PiBridgeError(RuntimeError):
     """Raised when an isolated Pi Agent turn fails or cannot start."""
+
+    def __init__(self, message: str, *, auth_error: bool = False) -> None:
+        super().__init__(message)
+        self.message = message
+        self.auth_error = auth_error
 
 STEP_SKILL_MAP: dict[str, tuple[str, ...]] = {
     "prep": ("invest-shared", "data-pipeline"),
@@ -252,6 +276,37 @@ def build_pi_command(
     return cmd
 
 
+def _extract_pi_event_error(ev: dict[str, Any]) -> str:
+    """Extract error message from a Pi JSON event line (including stopReason == 'error')."""
+    etype = str(ev.get("type") or "").lower()
+    if etype in ("error", "agent_error", "turn_error"):
+        return str(ev.get("errorMessage") or ev.get("error") or ev.get("message") or "").strip()
+    if etype in ("message_start", "message_end", "turn_end", "result"):
+        msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        if str(msg.get("stopReason") or "").lower() == "error" or msg.get("errorMessage"):
+            return str(msg.get("errorMessage") or msg.get("error") or "Pi 模型调用出错").strip()
+    if etype == "agent_end":
+        msgs = ev.get("messages")
+        if isinstance(msgs, list):
+            for msg in reversed(msgs):
+                if isinstance(msg, dict) and str(msg.get("role") or "").lower() == "assistant":
+                    if str(msg.get("stopReason") or "").lower() == "error" or msg.get("errorMessage"):
+                        return str(msg.get("errorMessage") or msg.get("error") or "Pi 模型调用出错").strip()
+                    break
+    return ""
+
+
+def _is_assistant_success_event(ev: dict[str, Any]) -> bool:
+    etype = str(ev.get("type") or "").lower()
+    if etype not in ("message_end", "turn_end"):
+        return False
+    msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+    if str(msg.get("role") or "").lower() != "assistant":
+        return False
+    stop_reason = str(msg.get("stopReason") or "").lower()
+    return bool(stop_reason and stop_reason != "error" and not msg.get("errorMessage"))
+
+
 def _extract_pi_event_text(ev: dict[str, Any]) -> tuple[str, str]:
     """Extract (text_delta, tool_trace_line) from a Pi JSON event line."""
     etype = str(ev.get("type") or "").lower()
@@ -363,6 +418,201 @@ async def _read_stdout_line(
             return line
 
 
+async def _exec_pi_subprocess(
+    settings: Settings,
+    *,
+    prompt: str,
+    cwd: Path,
+    store: Any | None,
+    session_id: str,
+    provider: str,
+    model: str,
+    thinking: str | None,
+    base_url: str,
+    api_key: str,
+    api_style: str,
+    skills: tuple[str, ...],
+    read_only_tools: bool,
+    no_tools: bool,
+    no_session: bool,
+    system_prompt: str,
+    include_invest_redlines: bool,
+    used_fallback: bool,
+    fallback_reason: str,
+    hb_timeout: float,
+    on_text_delta: Callable[[str], Awaitable[None]] | None,
+    on_tool_trace: Callable[[str], Awaitable[None]] | None,
+    on_proc_started: Callable[[asyncio.subprocess.Process], None] | None,
+    cancel_event: asyncio.Event | None,
+) -> dict[str, Any]:
+    cmd = build_pi_command(
+        settings,
+        prompt=prompt,
+        session_id=session_id,
+        provider=provider,
+        model=model,
+        thinking=thinking,
+        base_url=base_url,
+        api_key=api_key,
+        api_style=api_style,
+        skills=skills,
+        read_only_tools=read_only_tools,
+        no_tools=no_tools,
+        no_session=no_session,
+        system_prompt=system_prompt,
+        include_invest_redlines=include_invest_redlines,
+    )
+    cwd.mkdir(parents=True, exist_ok=True)
+    env = build_pi_env(
+        settings,
+        store=store,
+        provider=provider,
+        api_key=api_key,
+    )
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(cwd),
+            env=env,
+            start_new_session=True,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"无法启动 pi CLI ({settings.pi_bin}): {exc}") from exc
+
+    if on_proc_started is not None:
+        on_proc_started(proc)
+
+    text_parts: list[str] = []
+    tool_traces: list[str] = []
+    stdout_buf = bytearray()
+    last_heartbeat = time.monotonic()
+    last_stream_error = ""
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                await _terminate_proc(proc)
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "session_id": session_id,
+                    "provider": provider,
+                    "model": model,
+                    "used_fallback": used_fallback,
+                    "fallback_reason": fallback_reason,
+                    "auth_error": False,
+                    "reply": "".join(text_parts).strip(),
+                    "tool_traces": tool_traces,
+                    "error": "cancelled",
+                }
+            wait_slice = min(1.0, max(0.05, hb_timeout - (time.monotonic() - last_heartbeat)))
+            if time.monotonic() - last_heartbeat >= hb_timeout:
+                await _terminate_proc(proc)
+                return {
+                    "ok": False,
+                    "cancelled": False,
+                    "session_id": session_id,
+                    "provider": provider,
+                    "model": model,
+                    "used_fallback": used_fallback,
+                    "fallback_reason": fallback_reason,
+                    "auth_error": False,
+                    "reply": "".join(text_parts).strip(),
+                    "tool_traces": tool_traces,
+                    "error": f"Pi Agent 心跳超时（{hb_timeout:.0f}s 无输出，已终止防止假死）",
+                }
+            line_b = await _read_stdout_line(proc.stdout, stdout_buf, wait_slice)
+            if line_b is None:
+                continue
+            if not line_b:
+                break
+            last_heartbeat = time.monotonic()
+            raw_line = line_b.decode("utf-8", errors="replace").strip()
+            if not raw_line:
+                continue
+            if raw_line.startswith("{"):
+                try:
+                    ev = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(ev, dict):
+                    ev_err = _extract_pi_event_error(ev)
+                    if ev_err:
+                        last_stream_error = ev_err
+                    elif _is_assistant_success_event(ev):
+                        last_stream_error = ""
+                    delta, trace = _extract_pi_event_text(ev)
+                    if delta:
+                        text_parts.append(delta)
+                        if on_text_delta is not None:
+                            await on_text_delta(delta)
+                    if trace:
+                        tool_traces.append(trace)
+                        if on_tool_trace is not None:
+                            await on_tool_trace(trace)
+            else:
+                text_parts.append(raw_line + "\n")
+                if on_text_delta is not None:
+                    await on_text_delta(raw_line + "\n")
+
+        stderr_b = await proc.stderr.read() if proc.stderr is not None else b""
+        rc = await proc.wait()
+        stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
+        if rc != 0:
+            err_raw = (last_stream_error or stderr_txt or f"Pi Agent 退出码 {rc}")[:400]
+            return {
+                "ok": False,
+                "cancelled": False,
+                "session_id": session_id,
+                "provider": provider,
+                "model": model,
+                "used_fallback": used_fallback,
+                "fallback_reason": fallback_reason,
+                "auth_error": is_pi_auth_error(last_stream_error or stderr_txt),
+                "reply": "".join(text_parts).strip(),
+                "tool_traces": tool_traces,
+                "error": err_raw,
+            }
+        if last_stream_error:
+            return {
+                "ok": False,
+                "cancelled": False,
+                "session_id": session_id,
+                "provider": provider,
+                "model": model,
+                "used_fallback": used_fallback,
+                "fallback_reason": fallback_reason,
+                "auth_error": is_pi_auth_error(last_stream_error),
+                "reply": "".join(text_parts).strip(),
+                "tool_traces": tool_traces,
+                "error": last_stream_error[:400],
+            }
+        return {
+            "ok": True,
+            "cancelled": False,
+            "session_id": session_id,
+            "provider": provider,
+            "model": model,
+            "used_fallback": used_fallback,
+            "fallback_reason": fallback_reason,
+            "auth_error": False,
+            "reply": "".join(text_parts).strip(),
+            "tool_traces": tool_traces,
+            "error": "",
+        }
+    except asyncio.CancelledError:
+        await _terminate_proc(proc)
+        raise
+    except Exception:
+        await _terminate_proc(proc)
+        raise
+
+
 async def run_pi_json_turn(
     settings: Settings,
     *,
@@ -390,7 +640,7 @@ async def run_pi_json_turn(
     check_runner_fn: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
     cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
-    """Run an isolated Pi agent turn with OAuth fail-fast gate and heartbeat watchdog."""
+    """Run an isolated Pi agent turn with OAuth fail-fast gate, runtime error surfacing, and heartbeat watchdog."""
     route = await ensure_pi_route_ready(
         settings,
         store,
@@ -401,6 +651,8 @@ async def run_pi_json_turn(
     )
     eff_provider = route["provider"]
     eff_model = route["model"]
+    used_fb = bool(route.get("used_fallback", False))
+    fb_reason = str(route.get("fallback_reason") or "")
 
     pi_cfg: dict[str, Any] = {}
     if store is not None and hasattr(store, "get_pi_agent_config"):
@@ -427,9 +679,14 @@ async def run_pi_json_turn(
     eff_api_style = (api_style or str(pi_cfg.get("api_style") or settings.pi_api_style or DEFAULT_PI_API_STYLE)).strip()
 
     sid = session_id or f"pi-{uuid.uuid4().hex[:10]}"
-    cmd = build_pi_command(
+    hb_timeout = float(
+        heartbeat_timeout_sec if heartbeat_timeout_sec is not None else settings.pi_heartbeat_timeout_sec
+    )
+    res = await _exec_pi_subprocess(
         settings,
         prompt=prompt,
+        cwd=cwd,
+        store=store,
         session_id=sid,
         provider=eff_provider,
         model=eff_model,
@@ -443,130 +700,77 @@ async def run_pi_json_turn(
         no_session=no_session,
         system_prompt=system_prompt,
         include_invest_redlines=include_invest_redlines,
-    )
-    hb_timeout = float(
-        heartbeat_timeout_sec if heartbeat_timeout_sec is not None else settings.pi_heartbeat_timeout_sec
-    )
-    cwd.mkdir(parents=True, exist_ok=True)
-    env = build_pi_env(
-        settings,
-        store=store,
-        provider=eff_provider,
-        api_key=eff_api_key,
+        used_fallback=used_fb,
+        fallback_reason=fb_reason,
+        hb_timeout=hb_timeout,
+        on_text_delta=on_text_delta,
+        on_tool_trace=on_tool_trace,
+        on_proc_started=on_proc_started,
+        cancel_event=cancel_event,
     )
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(cwd),
-            env=env,
-            start_new_session=True,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise RuntimeError(f"无法启动 pi CLI ({settings.pi_bin}): {exc}") from exc
-
-    if on_proc_started is not None:
-        on_proc_started(proc)
-
-    text_parts: list[str] = []
-    tool_traces: list[str] = []
-    stdout_buf = bytearray()
-    last_heartbeat = time.monotonic()
-
-    try:
-        assert proc.stdout is not None
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                await _terminate_proc(proc)
-                return {
-                    "ok": False,
-                    "cancelled": True,
-                    "session_id": sid,
-                    "provider": eff_provider,
-                    "model": eff_model,
-                    "used_fallback": route["used_fallback"],
-                    "reply": "".join(text_parts).strip(),
-                    "tool_traces": tool_traces,
-                    "error": "cancelled",
-                }
-            wait_slice = min(1.0, max(0.05, hb_timeout - (time.monotonic() - last_heartbeat)))
-            if time.monotonic() - last_heartbeat >= hb_timeout:
-                await _terminate_proc(proc)
-                return {
-                    "ok": False,
-                    "cancelled": False,
-                    "session_id": sid,
-                    "provider": eff_provider,
-                    "model": eff_model,
-                    "used_fallback": route["used_fallback"],
-                    "reply": "".join(text_parts).strip(),
-                    "tool_traces": tool_traces,
-                    "error": f"Pi Agent 心跳超时（{hb_timeout:.0f}s 无输出，已终止防止假死）",
-                }
-            line_b = await _read_stdout_line(proc.stdout, stdout_buf, wait_slice)
-            if line_b is None:
-                continue
-            if not line_b:
-                break
-            last_heartbeat = time.monotonic()
-            raw_line = line_b.decode("utf-8", errors="replace").strip()
-            if not raw_line:
-                continue
-            if raw_line.startswith("{"):
-                try:
-                    ev = json.loads(raw_line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(ev, dict):
-                    delta, trace = _extract_pi_event_text(ev)
-                    if delta:
-                        text_parts.append(delta)
-                        if on_text_delta is not None:
-                            await on_text_delta(delta)
-                    if trace:
-                        tool_traces.append(trace)
-                        if on_tool_trace is not None:
-                            await on_tool_trace(trace)
-            else:
-                text_parts.append(raw_line + "\n")
-                if on_text_delta is not None:
-                    await on_text_delta(raw_line + "\n")
-
-        stderr_b = await proc.stderr.read() if proc.stderr is not None else b""
-        rc = await proc.wait()
-        stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
-        if rc != 0:
+    if (
+        not res["ok"]
+        and not res["cancelled"]
+        and not used_fb
+        and allow_fallback
+        and not res["reply"]
+        and (res.get("auth_error") or eff_provider == "google-ai-ultra")
+    ):
+        primary_err = str(res.get("error") or "")
+        fb_provider, fb_model = resolve_pi_fallback_route(settings, store=store, pi_cfg=pi_cfg)
+        if fb_provider and fb_model and (fb_provider, fb_model) != (eff_provider, eff_model):
+            switch_trace = f"主路由 {eff_provider}/{eff_model} 失败，已自动切换备用路由 {fb_provider}/{fb_model}"
+            if on_tool_trace is not None:
+                await on_tool_trace(switch_trace)
+            fb_api_key = resolve_pi_provider_api_key(settings, store=store, provider=fb_provider)
+            fb_base_url = settings.ollama_base_url if fb_provider == "ollama" else ""
+            fb_sid = f"{sid}-fb"
+            fb_res = await _exec_pi_subprocess(
+                settings,
+                prompt=prompt,
+                cwd=cwd,
+                store=store,
+                session_id=fb_sid,
+                provider=fb_provider,
+                model=fb_model,
+                thinking=thinking,
+                base_url=fb_base_url,
+                api_key=fb_api_key,
+                api_style=eff_api_style,
+                skills=skills,
+                read_only_tools=read_only_tools,
+                no_tools=no_tools,
+                no_session=no_session,
+                system_prompt=system_prompt,
+                include_invest_redlines=include_invest_redlines,
+                used_fallback=True,
+                fallback_reason=primary_err,
+                hb_timeout=hb_timeout,
+                on_text_delta=on_text_delta,
+                on_tool_trace=on_tool_trace,
+                on_proc_started=on_proc_started,
+                cancel_event=cancel_event,
+            )
+            fb_res["tool_traces"] = [*res["tool_traces"], switch_trace, *fb_res["tool_traces"]]
+            if fb_res["ok"]:
+                return fb_res
+            formatted_primary = (
+                f"Google AI Ultra 授权已失效，请重新登录后重试（{primary_err}）"
+                if res.get("auth_error") and "授权已失效" not in primary_err
+                else primary_err
+            )
             return {
-                "ok": False,
-                "cancelled": False,
-                "session_id": sid,
-                "provider": eff_provider,
-                "model": eff_model,
-                "used_fallback": route["used_fallback"],
-                "reply": "".join(text_parts).strip(),
-                "tool_traces": tool_traces,
-                "error": (stderr_txt or f"Pi Agent 退出码 {rc}")[:400],
+                **fb_res,
+                "auth_error": bool(res.get("auth_error")),
+                "error": f"{formatted_primary}；备用路由 {fb_provider}/{fb_model} 亦失败：{fb_res['error']}"[:400],
             }
-        return {
-            "ok": True,
-            "cancelled": False,
-            "session_id": sid,
-            "provider": eff_provider,
-            "model": eff_model,
-            "used_fallback": route["used_fallback"],
-            "reply": "".join(text_parts).strip(),
-            "tool_traces": tool_traces,
-            "error": "",
-        }
-    except asyncio.CancelledError:
-        await _terminate_proc(proc)
-        raise
-    except Exception:
-        await _terminate_proc(proc)
-        raise
+
+    if not res["ok"] and not res["cancelled"] and res.get("auth_error"):
+        raw_err = str(res.get("error") or "")
+        if "授权已失效" not in raw_err:
+            res["error"] = f"Google AI Ultra 授权已失效，请重新登录后重试（{raw_err}）"[:400]
+    return res
 
 
 async def run_l0_report_gate(
@@ -739,13 +943,17 @@ async def ask_via_pi(
         cancel_event=cancel_event,
     )
     if not res.get("ok") and not res.get("cancelled"):
-        raise PiBridgeError(str(res.get("error") or "Pi Agent 执行失败"))
+        raise PiBridgeError(
+            str(res.get("error") or "Pi Agent 执行失败"),
+            auth_error=bool(res.get("auth_error", False)),
+        )
     return {
         "reply": str(res.get("reply") or ""),
         "session_id": str(res.get("session_id") or session_id or ""),
         "provider": str(res.get("provider") or eff_provider),
         "model": str(res.get("model") or eff_model),
         "used_fallback": bool(res.get("used_fallback", False)),
+        "fallback_reason": str(res.get("fallback_reason") or ""),
         "tool_traces": list(res.get("tool_traces") or []),
         "cancelled": bool(res.get("cancelled", False)),
     }

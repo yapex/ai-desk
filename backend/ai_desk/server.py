@@ -129,7 +129,7 @@ from .intent_router import classify_desk_intent
 from .llm import is_loopback_url
 from .nightly_curator import run_nightly_curation
 from .pi_auth import PiAuthExpiredError, PiAuthManager
-from .pi_invest_agent import PiBridgeError, ask_via_pi
+from .pi_invest_agent import PiBridgeError, ask_via_pi, is_pi_auth_error
 from .research_orchestrator import ResearchOrchestrator
 from .vic_catalog import build_vic_catalog, read_vic_item_detail
 from .vic_screener import VicScreenLlmFn, VicScreenManager
@@ -2735,6 +2735,8 @@ def create_app(
 
         async def _run_qa_turn() -> None:
             full_parts: list[str] = []
+            eff_model_label = model_label
+            pi_fallback_meta: dict[str, Any] = {}
             t3_tid = thread.get("t3_thread_id")
             t3_link = thread.get("t3_thread_link")
             t3_captured_visuals: list[dict[str, Any]] = []
@@ -2887,6 +2889,16 @@ def create_app(
                                 t3_thread_link=t3_link,
                                 backend_id=profile["id"],
                             )
+                        if (res or {}).get("used_fallback"):
+                            fb_prov = str((res or {}).get("provider") or "")
+                            fb_mod = str((res or {}).get("model") or "")
+                            eff_model_label = f"{profile['name']} · {fb_prov}/{fb_mod}（已自动切备用路由）"
+                            pi_fallback_meta = {
+                                "used_fallback": True,
+                                "provider": fb_prov,
+                                "model": fb_mod,
+                                "fallback_reason": str((res or {}).get("fallback_reason") or "")[:240],
+                            }
                         reply_text = str((res or {}).get("reply") or "").strip()
                         if reply_text and not full_parts:
                             full_parts.append(reply_text)
@@ -3167,6 +3179,7 @@ def create_app(
                     "stage": "done",
                     "finished_at": utc_now_iso(),
                     "answered_fast_override": answered_fast_override,
+                    **pi_fallback_meta,
                 }
                 if tool_traces:
                     done_meta["tool_trace"] = tool_traces[-10:]
@@ -3179,7 +3192,7 @@ def create_app(
                     msg_id_str,
                     content=final_reply,
                     citations=citations,
-                    model_label=model_label,
+                    model_label=eff_model_label,
                     status="done",
                     meta=done_meta,
                 )
@@ -3190,7 +3203,7 @@ def create_app(
                             "thread_id": tid_str,
                             "message": saved_msg,
                             "citations": citations,
-                            "model_label": model_label,
+                            "model_label": eff_model_label,
                             "t3_thread_id": t3_tid,
                             "t3_thread_link": t3_link,
                         },
@@ -3200,21 +3213,44 @@ def create_app(
                 store.update_qa_message(
                     msg_id_str,
                     content="服务重启或请求已中止，请重新发送",
-                    model_label=model_label,
+                    model_label=eff_model_label,
                     status="error",
                     meta={"stage": "failed", "finished_at": utc_now_iso()},
                 )
                 raise
             except (T3BridgeError, GeminiDockError, LLMAPIError, Exception) as exc:
                 err_msg = getattr(exc, "message", None) or str(exc) or "问答请求失败"
+                is_auth_err = (
+                    isinstance(exc, PiAuthExpiredError)
+                    or bool(getattr(exc, "auth_error", False))
+                    or is_pi_auth_error(err_msg)
+                )
+                err_meta: dict[str, Any] = {
+                    "stage": "failed",
+                    "finished_at": utc_now_iso(),
+                    "error": err_msg,
+                }
+                if is_auth_err:
+                    err_meta["auth_expired"] = True
+                    err_meta["error_code"] = "pi_auth_expired"
                 store.update_qa_message(
                     msg_id_str,
                     content=f"请求失败：{err_msg}",
-                    model_label=model_label,
+                    model_label=eff_model_label,
                     status="error",
-                    meta={"stage": "failed", "finished_at": utc_now_iso(), "error": err_msg},
+                    meta=err_meta,
                 )
-                await event_q.put(("error", {"detail": err_msg, "thread_id": tid_str}))
+                await event_q.put(
+                    (
+                        "error",
+                        {
+                            "detail": err_msg,
+                            "thread_id": tid_str,
+                            "auth_expired": is_auth_err,
+                            "error_code": "pi_auth_expired" if is_auth_err else "",
+                        },
+                    )
+                )
             finally:
                 inflight_qa_controls.pop(msg_id_str, None)
                 rem = inflight_qa_counts.get(tid_str, 1) - 1
@@ -3882,7 +3918,7 @@ def create_app(
                     page_rec = snap.pages.get(page_path.strip())
                 except WikiPageNotFoundError:
                     page_rec = None
-        return detect_ir_suggestion(cfg, query, page=page_rec)
+        return detect_ir_suggestion(cfg, query, page=page_rec, store=store)
 
     @app.post("/api/ir/download")
     async def start_ir_download(req: IrDownloadRequest) -> dict[str, Any]:

@@ -273,3 +273,146 @@ echo '{{"status":"ready","provider":"google-ai-ultra","authType":"oauth"}}'
     res = await check_pi_google_auth(cfg)
     assert res["status"] == "ok"
     assert res["cli_status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_pi_google_auth_hourly_access_refresh_does_not_reset_7d_countdown(tmp_path: Path) -> None:
+    data_dir = tmp_path / "state"
+    auth_file = tmp_path / "auth.json"
+    now_dt = datetime.now(timezone.utc)
+    old_grant_dt = now_dt - timedelta(days=6, hours=10)
+    future_exp_ms = int((now_dt + timedelta(minutes=50)).timestamp() * 1000)
+
+    auth_file.write_text(
+        json.dumps(
+            {
+                "google-ai-ultra": {
+                    "type": "oauth",
+                    "access": "tok1",
+                    "refresh": "REF_SAME_123",
+                    "expires": future_exp_ms,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(auth_file, (old_grant_dt.timestamp(), old_grant_dt.timestamp()))
+
+    cfg = Settings(data_dir=data_dir, pi_auth_file=auth_file)
+    store = DeskStore(cfg)
+
+    async def ok_runner(_bin: str, _prov: str) -> tuple[int, str, str]:
+        return 0, json.dumps({"status": "ready", "provider": "google-ai-ultra", "authType": "oauth"}), ""
+
+    s1 = await check_pi_google_auth(cfg, store=store, runner_fn=ok_runner)
+    assert s1["status"] == "expiring_soon"
+    assert s1["remaining_hours"] is not None and s1["remaining_hours"] <= 24.0
+
+    # Simulate Pi hourly access-token refresh: new access/expires/mtime, SAME refresh token
+    auth_file.write_text(
+        json.dumps(
+            {
+                "google-ai-ultra": {
+                    "type": "oauth",
+                    "access": "tok2",
+                    "refresh": "REF_SAME_123",
+                    "expires": int((now_dt + timedelta(minutes=60)).timestamp() * 1000),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(auth_file, (now_dt.timestamp(), now_dt.timestamp()))
+
+    s2 = await check_pi_google_auth(cfg, store=store, runner_fn=ok_runner)
+    assert s2["status"] == "expiring_soon"
+    assert s2["remaining_hours"] is not None and s2["remaining_hours"] <= 24.0
+    assert "REF_SAME_123" not in json.dumps(s2)
+
+    # Simulate real /login: NEW refresh token resets 7-day countdown
+    auth_file.write_text(
+        json.dumps(
+            {
+                "google-ai-ultra": {
+                    "type": "oauth",
+                    "access": "tok3",
+                    "refresh": "REF_NEW_456",
+                    "expires": int((now_dt + timedelta(minutes=60)).timestamp() * 1000),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(auth_file, (now_dt.timestamp(), now_dt.timestamp()))
+
+    s3 = await check_pi_google_auth(cfg, store=store, runner_fn=ok_runner)
+    assert s3["status"] == "ok"
+    assert s3["remaining_hours"] is not None and s3["remaining_hours"] > 160.0
+    assert "REF_NEW_456" not in json.dumps(s3)
+
+
+@pytest.mark.asyncio
+async def test_default_check_runner_omits_no_refresh_when_access_expired(tmp_path: Path) -> None:
+    auth_dir = tmp_path / "custom_auth"
+    auth_dir.mkdir(parents=True)
+    args_log = tmp_path / "pi_args.log"
+    fake_pi = tmp_path / "fake_pi.sh"
+    fake_pi.write_text(
+        f"""#!/bin/sh
+echo "$*" >> "{args_log}"
+for arg in "$@"; do
+  if [ "$arg" = "--no-refresh" ]; then
+    echo '{{"status":"ready","provider":"google-ai-ultra","authType":"oauth"}}'
+    exit 0
+  fi
+done
+echo '{{"status":"invalid","provider":"google-ai-ultra","reason":"invalid_state"}}'
+exit 2
+""",
+        encoding="utf-8",
+    )
+    fake_pi.chmod(0o755)
+    auth_file = auth_dir / "auth.json"
+    past_exp_ms = int((datetime.now(timezone.utc) - timedelta(hours=2)).timestamp() * 1000)
+    auth_file.write_text(
+        json.dumps(
+            {
+                "google-ai-ultra": {
+                    "type": "oauth",
+                    "access": "tok",
+                    "refresh": "ref",
+                    "expires": past_exp_ms,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = Settings(data_dir=tmp_path / "state", pi_bin=str(fake_pi), pi_auth_file=auth_file)
+    res_exp = await check_pi_google_auth(cfg)
+    assert res_exp["status"] == "expired"
+    assert res_exp["cli_status"] == "invalid"
+    assert res_exp["remaining_hours"] == 0.0
+    assert "invalid_state" in res_exp["message"]
+    first_call_args = args_log.read_text(encoding="utf-8").splitlines()[-1]
+    assert "--no-refresh" not in first_call_args
+
+    # Fresh access token (30m remaining) keeps --no-refresh
+    future_exp_ms = int((datetime.now(timezone.utc) + timedelta(minutes=30)).timestamp() * 1000)
+    auth_file.write_text(
+        json.dumps(
+            {
+                "google-ai-ultra": {
+                    "type": "oauth",
+                    "access": "tok2",
+                    "refresh": "ref",
+                    "expires": future_exp_ms,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ok = await check_pi_google_auth(cfg)
+    assert res_ok["status"] == "ok"
+    second_call_args = args_log.read_text(encoding="utf-8").splitlines()[-1]
+    assert "--no-refresh" in second_call_args

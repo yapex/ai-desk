@@ -173,7 +173,7 @@ def classify_desk_intent(
         if norm:
             canon, cli_sym, _mkt = norm
         else:
-            hit = _match_code_in_text(settings, f"{raw_name} {raw_sym}")
+            hit = _match_code_in_text(settings, f"{raw_name} {raw_sym}", store=store)
             if hit:
                 canon = hit[0]
                 norm2 = normalize_symbol_to_canonical(canon)
@@ -222,7 +222,7 @@ def classify_desk_intent(
     wants_broad = any(k in low for k in _BROAD_ACTION_KW)
     looks_qa_only = any(k in low for k in _QA_ONLY_KW) or query.endswith(("?", "？", "吗", "呢"))
 
-    matched = _match_code_in_text(settings, query)
+    matched = _match_code_in_text(settings, query, store=store)
     # Also check bare uppercase ticker like "FICO" or "SPGI" when paired with research action words
     if not matched and (wants_full or wants_tear or wants_risk or wants_3r or wants_broad):
         m_tk = re.search(r"\b([A-Z]{2,5})\b", query)

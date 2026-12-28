@@ -661,6 +661,10 @@ export interface QAMessageMeta {
   can_answer_now?: boolean
   tool_trace?: string[]
   answered_fast_override?: boolean
+  used_fallback?: boolean
+  fallback_reason?: string
+  auth_expired?: boolean
+  error_code?: string
   error?: string
   [key: string]: unknown
 }
