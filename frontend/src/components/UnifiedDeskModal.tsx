@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   Bell,
   BookOpen,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
   ExternalLink,
   FilePlus2,
@@ -55,6 +57,14 @@ import {
 } from '../utils/aiDeskLayout'
 import { linkifyAiWikilinks } from '../utils/markdown'
 import { extractMessageVisuals } from '../utils/qaVisuals'
+import {
+  formatModalSelectionActionLabel,
+  isEditableSelectionNode,
+  isEventInsideElement,
+  normalizeSelectionQuote,
+  resolveTapSelectionQuote,
+  shouldDismissSelectionPopup,
+} from '../utils/selectionPopup'
 import { MarkdownArticle } from './MarkdownArticle'
 import { QaVisualCard } from './QaVisualCard'
 
@@ -214,6 +224,17 @@ export function UnifiedDeskModal({
   onAskSelectionFromFab,
 }: UnifiedDeskModalProps) {
   const tapSelectionRef = useRef<{ text: string; ts: number } | null>(null)
+  const modalSelectionBarRef = useRef<HTMLDivElement>(null)
+  const modalPopupInteractingRef = useRef(false)
+  const modalPopupResetTimerRef = useRef<number | null>(null)
+  const modalTapSelectionRef = useRef<{ text: string; ts: number } | null>(null)
+  const [modalTouchSelection, setModalTouchSelection] = useState('')
+  const [modalDesktopPopup, setModalDesktopPopup] = useState<{
+    text: string
+    x: number
+    y: number
+  } | null>(null)
+  const [modalCopied, setModalCopied] = useState(false)
   const [composerInput, setComposerInput] = useState('')
   const [searchMode, setSearchMode] = useState<'auto' | 'zg' | 'lexical'>('auto')
   const [searchLoading, setSearchLoading] = useState(false)
@@ -335,20 +356,67 @@ export function UnifiedDeskModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialQueryCounter])
 
+  const clearModalSelectionUi = useCallback(() => {
+    if (modalPopupResetTimerRef.current !== null) {
+      window.clearTimeout(modalPopupResetTimerRef.current)
+      modalPopupResetTimerRef.current = null
+    }
+    modalPopupInteractingRef.current = false
+    modalTapSelectionRef.current = null
+    setModalTouchSelection('')
+    setModalDesktopPopup(null)
+  }, [])
+
+  const handleDismissModalSelection = useCallback(() => {
+    clearModalSelectionUi()
+    window.getSelection()?.removeAllRanges()
+  }, [clearModalSelectionUi])
+
+  const handleApplyModalSelectionQuote = useCallback(
+    (rawQuote: string) => {
+      clearModalSelectionUi()
+      const clipped = normalizeSelectionQuote(rawQuote)
+      if (!clipped) return
+      window.getSelection()?.removeAllRanges()
+      onAskSelectionFromFab(clipped)
+      composerInputRef.current?.focus()
+    },
+    [clearModalSelectionUi, onAskSelectionFromFab]
+  )
+
+  const handleCopyModalSelection = useCallback(async () => {
+    if (!modalDesktopPopup?.text) return
+    try {
+      await navigator.clipboard.writeText(modalDesktopPopup.text)
+      setModalCopied(true)
+      window.setTimeout(() => setModalCopied(false), 1200)
+    } catch {
+      // ignore clipboard errors
+    }
+  }, [modalDesktopPopup?.text])
+
   // Clear unread badge and reset transient popovers when modal opens/closes
   useEffect(() => {
     if (!isOpen) {
       setMobileHistoryOpen(false)
+      clearModalSelectionUi()
       return
     }
     setMultiListOpen(false)
+    clearModalSelectionUi()
     if (activeThread?.id) {
       setUnreadDone((prev) => prev.filter((item) => item.threadId !== activeThread.id))
     }
     window.setTimeout(() => {
       composerInputRef.current?.focus({ preventScroll: true })
     }, 60)
-  }, [isOpen, activeThread?.id])
+  }, [isOpen, activeThread?.id, clearModalSelectionUi])
+
+  useEffect(() => {
+    if (mobileHistoryOpen) {
+      clearModalSelectionUi()
+    }
+  }, [mobileHistoryOpen, clearModalSelectionUi])
 
   // Reactive viewport width and coarse pointer detection (supports iPad rotation & split view)
   useEffect(() => {
@@ -611,6 +679,7 @@ export function UnifiedDeskModal({
       if (!scopeId) return
 
       setWebRouteError(null)
+      clearModalSelectionUi()
       const usedQuote = (opts.quote ?? pendingQuote).trim()
       const targetThreadId = opts.newThread ? null : (opts.threadId ?? activeThread?.id ?? null)
       const displayQ = qText || presets.find((p) => p.id === opts.presetId)?.label || '执行分析'
@@ -793,6 +862,7 @@ export function UnifiedDeskModal({
       effectiveFederated,
       filingContext,
       onClearQuote,
+      clearModalSelectionUi,
       onSelectThread,
       onThreadUpdated,
       onActiveTasksChange,
@@ -1148,6 +1218,140 @@ export function UnifiedDeskModal({
     isCoarsePointer,
     modalMode,
   })
+
+  // Watch text selection inside the modal scroll stream so users can quote & follow up on mobile and desktop
+  useEffect(() => {
+    if (!isOpen) {
+      clearModalSelectionUi()
+      return
+    }
+
+    const scheduleInteractionReset = (delayMs: number) => {
+      if (modalPopupResetTimerRef.current !== null) {
+        window.clearTimeout(modalPopupResetTimerRef.current)
+      }
+      modalPopupResetTimerRef.current = window.setTimeout(() => {
+        modalPopupResetTimerRef.current = null
+        modalPopupInteractingRef.current = false
+      }, delayMs)
+    }
+
+    const clearIfNotInteracting = () => {
+      if (
+        shouldDismissSelectionPopup({
+          isCollapsed: true,
+          isInteractingWithPopup: modalPopupInteractingRef.current,
+        })
+      ) {
+        setModalTouchSelection('')
+        setModalDesktopPopup(null)
+      }
+    }
+
+    const inspectModalSelection = (showDesktopPopup: boolean) => {
+      const container = scrollBodyRef.current
+      if (!container) return
+      const sel = window.getSelection()
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        clearIfNotInteracting()
+        return
+      }
+      const range = sel.getRangeAt(0)
+      if (!container.contains(range.commonAncestorContainer)) {
+        clearIfNotInteracting()
+        return
+      }
+      const activeEditableInsideContainer = Boolean(
+        document.activeElement &&
+          container.contains(document.activeElement) &&
+          isEditableSelectionNode(document.activeElement)
+      )
+      if (
+        activeEditableInsideContainer ||
+        isEditableSelectionNode(range.commonAncestorContainer) ||
+        isEditableSelectionNode(range.startContainer) ||
+        isEditableSelectionNode(range.endContainer)
+      ) {
+        clearIfNotInteracting()
+        return
+      }
+      const text = normalizeSelectionQuote(sel.toString())
+      if (!text) {
+        clearIfNotInteracting()
+        return
+      }
+      if (modalLayout.useTouchFab) {
+        setModalDesktopPopup(null)
+        setModalTouchSelection(text)
+      } else if (showDesktopPopup) {
+        const rect = range.getBoundingClientRect()
+        if (rect.width > 0 || rect.height > 0) {
+          setModalTouchSelection('')
+          setModalDesktopPopup({
+            text,
+            x: Math.min(window.innerWidth - 110, Math.max(90, rect.left + rect.width / 2)),
+            y: Math.max(62, rect.top - 10),
+          })
+        }
+      }
+    }
+
+    const onSelectionChange = () => {
+      if (modalLayout.useTouchFab) {
+        inspectModalSelection(false)
+      } else {
+        const sel = window.getSelection()
+        if (
+          shouldDismissSelectionPopup({
+            isCollapsed: !sel || sel.isCollapsed,
+            isInteractingWithPopup: modalPopupInteractingRef.current,
+          })
+        ) {
+          setModalDesktopPopup(null)
+        }
+      }
+    }
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (isEventInsideElement(modalSelectionBarRef.current, e.target)) {
+        scheduleInteractionReset(0)
+        return
+      }
+      modalPopupInteractingRef.current = false
+      inspectModalSelection(true)
+    }
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (isEventInsideElement(modalSelectionBarRef.current, e.target)) {
+        scheduleInteractionReset(450)
+        return
+      }
+      modalPopupInteractingRef.current = false
+      if (modalLayout.useTouchFab) {
+        inspectModalSelection(false)
+      }
+    }
+
+    const scroller = scrollBodyRef.current
+    const onScroll = () => {
+      setModalDesktopPopup(null)
+    }
+
+    document.addEventListener('selectionchange', onSelectionChange)
+    document.addEventListener('mouseup', onMouseUp)
+    document.addEventListener('touchend', onTouchEnd)
+    scroller?.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      if (modalPopupResetTimerRef.current !== null) {
+        window.clearTimeout(modalPopupResetTimerRef.current)
+        modalPopupResetTimerRef.current = null
+      }
+      document.removeEventListener('selectionchange', onSelectionChange)
+      document.removeEventListener('mouseup', onMouseUp)
+      document.removeEventListener('touchend', onTouchEnd)
+      scroller?.removeEventListener('scroll', onScroll)
+    }
+  }, [isOpen, modalLayout.useTouchFab, clearModalSelectionUi])
   const isMobileSheet = modalLayout.isMobileSheet
   const canWritebackThread = Boolean(
     activeThread && messages.some((m) => m.role === 'assistant' && m.status === 'done')
@@ -1837,6 +2041,7 @@ export function UnifiedDeskModal({
 
               {/* Right Main Single-Flow Stream */}
               <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <div
                   ref={scrollBodyRef}
                   className="min-h-0 flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5"
@@ -2872,6 +3077,61 @@ export function UnifiedDeskModal({
                   })()}
                 </div>
 
+                {modalLayout.useTouchFab && modalTouchSelection && !mobileHistoryOpen && (
+                  <div
+                    ref={modalSelectionBarRef}
+                    className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-end"
+                  >
+                    <div
+                      onPointerDown={() => {
+                        modalPopupInteractingRef.current = true
+                        modalTapSelectionRef.current = { text: modalTouchSelection, ts: Date.now() }
+                      }}
+                      onPointerCancel={() => {
+                        modalPopupInteractingRef.current = false
+                        modalTapSelectionRef.current = null
+                      }}
+                      onMouseDown={(e) => {
+                        e.preventDefault()
+                        modalPopupInteractingRef.current = true
+                      }}
+                      className="pointer-events-auto flex max-w-full select-none items-center gap-1 rounded-full p-1 shadow-xl"
+                      style={{ backgroundColor: '#D97706' }}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          const activeQuote = resolveTapSelectionQuote({
+                            liveSelection: modalTouchSelection,
+                            saved: modalTapSelectionRef.current,
+                            nowMs: Date.now(),
+                          })
+                          handleApplyModalSelectionQuote(activeQuote)
+                        }}
+                        className="flex min-w-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold text-white transition-transform active:scale-95"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">
+                          {formatModalSelectionActionLabel(modalTouchSelection)}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="取消引用选中"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleDismissModalSelection()
+                        }}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/85 hover:bg-black/15 hover:text-white"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                </div>
+
                 {/* Single Unified Bottom Composer Dock */}
                 <div
                   className="shrink-0 border-t p-2.5 space-y-1.5"
@@ -2976,6 +3236,52 @@ export function UnifiedDeskModal({
               </div>
             </div>
           </div>
+
+          {!modalLayout.useTouchFab && modalDesktopPopup && (
+            <div
+              ref={modalSelectionBarRef}
+              onPointerDown={() => {
+                modalPopupInteractingRef.current = true
+              }}
+              onMouseDown={(e) => {
+                e.preventDefault()
+                modalPopupInteractingRef.current = true
+              }}
+              className="fixed z-[60] flex -translate-x-1/2 -translate-y-full select-none items-center gap-1 rounded-full border px-2 py-1 shadow-xl"
+              style={{
+                left: modalDesktopPopup.x,
+                top: modalDesktopPopup.y,
+                backgroundColor: 'var(--wd-surface)',
+                borderColor: 'var(--wd-border)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  handleApplyModalSelectionQuote(modalDesktopPopup.text)
+                }}
+                className="flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold text-white"
+                style={{ backgroundColor: 'var(--wd-accent)' }}
+              >
+                <Sparkles className="h-3 w-3" />
+                引用追问
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  modalPopupInteractingRef.current = false
+                  void handleCopyModalSelection()
+                }}
+                className="flex items-center gap-1 rounded-full px-2 py-1 text-xs hover:bg-black/5"
+                style={{ color: 'var(--wd-ink)' }}
+              >
+                {modalCopied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                {modalCopied ? '已复制' : '复制'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
