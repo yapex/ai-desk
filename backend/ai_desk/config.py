@@ -159,7 +159,6 @@ _INVEST_SKILL_LABELS: dict[str, str] = {
     "earnings-teardown": "季报/年报拆解",
     "analysis-principles": "投资分析共通原则",
     "company-primary-sourcing": "一手材料与电话会溯源",
-    "earnings-call-transcript": "财报电话会纪要",
     "retail-store-economics": "零售单店经济模型",
     "drawdown-triage": "历史回撤王子落难筛查",
     "portfolio-tracker": "长期跟踪清单与假设/价格线台账（portfolio-tracker）",
