@@ -40,6 +40,12 @@ from .config import (
     load_pi_model_catalog,
 )
 from .db import DeskStore, utc_now_iso
+from .desk_logger import (
+    MonotonicTimer,
+    emit_service_event,
+    make_request_id,
+    query_recent_logs,
+)
 from .filing_annotator import FilingAnnotationManager
 from .filings import (
     convert_deferred_filing_section,
@@ -878,9 +884,66 @@ def create_app(
 
     @app.middleware("http")
     async def _cache_control_mw(request: Request, call_next):
-        response = await call_next(request)
+        req_id = (request.headers.get("X-Request-Id") or "").strip() or make_request_id()
+        timer = MonotonicTimer()
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            emit_service_event(
+                cfg.data_dir,
+                component="http",
+                event="http.error",
+                level="ERROR",
+                status="error",
+                reason_code="UNHANDLED_EXCEPTION",
+                duration_ms=timer.elapsed_ms(),
+                request_id=req_id,
+                detail={
+                    "method": request.method,
+                    "path": request.url.path,
+                    "exc_type": type(exc).__name__,
+                    "exc": str(exc)[:300],
+                },
+            )
+            raise
+        elapsed_ms = timer.elapsed_ms()
+        response.headers["X-Request-Id"] = req_id
         if request.url.path.startswith("/api/"):
             response.headers.update(_NO_STORE_HEADERS)
+            if response.status_code >= 500:
+                emit_service_event(
+                    cfg.data_dir,
+                    component="http",
+                    event="http.error",
+                    level="ERROR",
+                    status="error",
+                    reason_code="UNHANDLED_EXCEPTION",
+                    duration_ms=elapsed_ms,
+                    request_id=req_id,
+                    detail={"method": request.method, "path": request.url.path, "status_code": response.status_code},
+                )
+            elif response.status_code >= 400:
+                emit_service_event(
+                    cfg.data_dir,
+                    component="http",
+                    event="http.client_error",
+                    level="WARN",
+                    status="fail",
+                    duration_ms=elapsed_ms,
+                    request_id=req_id,
+                    detail={"method": request.method, "path": request.url.path, "status_code": response.status_code},
+                )
+            elif elapsed_ms >= 2000.0:
+                emit_service_event(
+                    cfg.data_dir,
+                    component="http",
+                    event="http.slow",
+                    level="WARN",
+                    status="ok",
+                    duration_ms=elapsed_ms,
+                    request_id=req_id,
+                    detail={"method": request.method, "path": request.url.path, "status_code": response.status_code},
+                )
         elif request.url.path.startswith("/assets/") and response.status_code == 200:
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         elif request.url.path.startswith("/pdfjs/") and response.status_code == 200:
@@ -1175,6 +1238,55 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
         return data
 
+    @app.get("/api/research/runs/{run_id}/events")
+    async def get_research_run_events(
+        run_id: str,
+        level: str = Query(default=""),
+        layer: str = Query(default=""),
+        limit: int = Query(default=500, ge=1, le=5000),
+    ) -> dict[str, Any]:
+        data = research_orch.read_run_events(run_id, level=level, layer=layer, limit=limit)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
+        return data
+
+    @app.get("/api/research/runs/{run_id}/steps/{step_key}/log")
+    async def get_research_run_step_log(
+        run_id: str,
+        step_key: str,
+        tail_lines: int = Query(default=400, ge=1, le=10000),
+        max_bytes: int = Query(default=131072, ge=1024, le=2097152),
+    ) -> dict[str, Any]:
+        try:
+            data = research_orch.read_run_step_log(
+                run_id,
+                step_key,
+                tail_lines=tail_lines,
+                max_bytes=max_bytes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
+        return data
+
+    @app.get("/api/logs/recent")
+    async def get_recent_logs(
+        source: Literal["service", "runs"] = Query(default="service"),
+        level: str = Query(default=""),
+        reason_code: str = Query(default=""),
+        since: str = Query(default=""),
+        limit: int = Query(default=100, ge=1, le=2000),
+    ) -> dict[str, Any]:
+        return query_recent_logs(
+            cfg.data_dir,
+            source=source,
+            level=level,
+            reason_code=reason_code,
+            since=since,
+            limit=limit,
+        )
+
     @app.post("/api/research/runs/{run_id}/publish")
     async def publish_research_run(run_id: str, req: PublishResearchRunRequest) -> dict[str, Any]:
         bundle = research_orch.read_run_reports(run_id) or read_archive_reports(cfg, run_id)
@@ -1225,6 +1337,12 @@ def create_app(
                 summary=f"{company} {period} {rep.get('label') or key} 正式验收归档",
             )
             published_runs.append(wb)
+            emit_service_event(
+                cfg.data_dir,
+                component="writeback",
+                event="writeback.apply",
+                detail={"wiki_id": target_wid, "run_id": run_id, "key": key, "status": wb.get("status")},
+            )
         return {"ok": True, "runs": published_runs}
 
     # ---------- Nightly Curator (M4) ----------
@@ -1503,6 +1621,15 @@ def create_app(
                 resp = await client.get(probe_url)
             latency_ms = max(0, int((time.monotonic() - t0) * 1000))
             ok = 200 <= resp.status_code < 300
+            emit_service_event(
+                cfg.data_dir,
+                component="extensions",
+                event="extension.probe",
+                level="INFO" if ok else "WARN",
+                status="ok" if ok else "fail",
+                duration_ms=float(latency_ms),
+                detail={"service": req.service, "url": raw_url, "status_code": resp.status_code},
+            )
             return {
                 "ok": ok,
                 "service": req.service,
@@ -1513,6 +1640,16 @@ def create_app(
             }
         except httpx.HTTPError as exc:
             latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+            emit_service_event(
+                cfg.data_dir,
+                component="extensions",
+                event="extension.probe",
+                level="WARN",
+                status="fail",
+                reason_code="PROVIDER_ERROR",
+                duration_ms=float(latency_ms),
+                detail={"service": req.service, "url": raw_url, "error": str(exc)[:200]},
+            )
             return {
                 "ok": False,
                 "service": req.service,
@@ -3816,7 +3953,7 @@ def create_app(
     @app.post("/api/writeback/apply")
     async def apply_writeback_endpoint(req: WritebackApplyRequest) -> dict[str, Any]:
         _require_wiki(req.wiki_id)
-        return await apply_writeback(
+        wb = await apply_writeback(
             cfg,
             store,
             index_mgr,
@@ -3836,6 +3973,13 @@ def create_app(
             thread_id=req.thread_id,
             message_id=req.message_id,
         )
+        emit_service_event(
+            cfg.data_dir,
+            component="writeback",
+            event="writeback.apply",
+            detail={"wiki_id": req.wiki_id, "title": req.title, "intent": req.intent, "status": wb.get("status")},
+        )
+        return wb
 
     @app.post("/api/writeback/thread-quick-save")
     async def quick_save_thread_endpoint(req: QuickSaveThreadRequest) -> dict[str, Any]:
@@ -3883,6 +4027,14 @@ def create_app(
         )
         if rev.get("status") == "reverted":
             inbox.mark_reverted_by_run_id(run_id)
+        emit_service_event(
+            cfg.data_dir,
+            component="writeback",
+            event="writeback.revert",
+            level="INFO" if rev.get("status") == "reverted" else "WARN",
+            status=str(rev.get("status") or "unknown"),
+            detail={"run_id": run_id},
+        )
         return rev
 
     # ---------- Phase 3: ir-materials Filings + Sliding-Window AI Annotations ----------
@@ -4412,7 +4564,7 @@ def main() -> None:
     if len(_sys.argv) >= 2 and _sys.argv[1] == "wiki":
         raise SystemExit(run_wiki_cli(_sys.argv[2:]))
 
-    if len(_sys.argv) >= 2 and _sys.argv[1] in ("research", "inbox", "data", "track", "loop"):
+    if len(_sys.argv) >= 2 and _sys.argv[1] in ("research", "inbox", "data", "track", "loop", "logs"):
         from .cli_client import run_service_cli
 
         raise SystemExit(run_service_cli(_sys.argv[1:]))
@@ -4435,6 +4587,16 @@ def main() -> None:
                 trigger="cron",
                 mode_override=cargs.mode,
             )
+        )
+        emit_service_event(
+            cfg.data_dir,
+            component="curator",
+            event="curator.run",
+            detail={
+                "mode": rec.get("mode"),
+                "scanned_threads": rec.get("scanned_threads"),
+                "extracted_count": rec.get("extracted_count"),
+            },
         )
         if cargs.as_json:
             print(json.dumps(rec, ensure_ascii=False, indent=2))

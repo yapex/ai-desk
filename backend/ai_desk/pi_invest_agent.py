@@ -188,10 +188,15 @@ def build_pi_env(
     store: Any | None = None,
     provider: str,
     api_key: str = "",
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Build subprocess env for isolated Pi CLI, injecting provider API key via env (never CLI args)."""
     env = dict(os.environ)
     env["NO_COLOR"] = "1"
+    if extra_env:
+        for k, v in extra_env.items():
+            if k and v is not None and str(v) != "":
+                env[str(k)] = str(v)
     resolved_key = resolve_pi_provider_api_key(
         settings,
         store=store,
@@ -444,6 +449,7 @@ async def _exec_pi_subprocess(
     on_tool_trace: Callable[[str], Awaitable[None]] | None,
     on_proc_started: Callable[[asyncio.subprocess.Process], None] | None,
     cancel_event: asyncio.Event | None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     cmd = build_pi_command(
         settings,
@@ -468,6 +474,7 @@ async def _exec_pi_subprocess(
         store=store,
         provider=provider,
         api_key=api_key,
+        extra_env=extra_env,
     )
 
     try:
@@ -639,6 +646,7 @@ async def run_pi_json_turn(
     on_proc_started: Callable[[asyncio.subprocess.Process], None] | None = None,
     check_runner_fn: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
     cancel_event: asyncio.Event | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run an isolated Pi agent turn with OAuth fail-fast gate, runtime error surfacing, and heartbeat watchdog."""
     route = await ensure_pi_route_ready(
@@ -707,6 +715,7 @@ async def run_pi_json_turn(
         on_tool_trace=on_tool_trace,
         on_proc_started=on_proc_started,
         cancel_event=cancel_event,
+        extra_env=extra_env,
     )
 
     if (
@@ -751,6 +760,7 @@ async def run_pi_json_turn(
                 on_tool_trace=on_tool_trace,
                 on_proc_started=on_proc_started,
                 cancel_event=cancel_event,
+                extra_env=extra_env,
             )
             fb_res["tool_traces"] = [*res["tool_traces"], switch_trace, *fb_res["tool_traces"]]
             if fb_res["ok"]:
@@ -779,6 +789,8 @@ async def run_l0_report_gate(
     report_path: Path,
     *,
     canonical_code: str = "",
+    extra_env: dict[str, str] | None = None,
+    full_log_path: Path | None = None,
 ) -> dict[str, Any]:
     """Programmatically run skill L0 gate scripts (accept_report / lint_report / check_report)."""
     if not report_path.is_file():
@@ -822,6 +834,11 @@ async def run_l0_report_gate(
 
     name, script, extra_args = candidates[0]
     proc: asyncio.subprocess.Process | None = None
+    gate_env = dict(os.environ)
+    if extra_env:
+        for k, v in extra_env.items():
+            if k and v is not None and str(v) != "":
+                gate_env[str(k)] = str(v)
     try:
         proc = await asyncio.create_subprocess_exec(
             settings.uv_bin,
@@ -829,6 +846,7 @@ async def run_l0_report_gate(
             "python",
             str(script),
             *extra_args,
+            env=gate_env,
             start_new_session=True,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -836,7 +854,14 @@ async def run_l0_report_gate(
         )
         out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=60.0)
         rc = proc.returncode or 0
-        out = out_b.decode("utf-8", errors="replace").strip()[-1200:]
+        full_out = out_b.decode("utf-8", errors="replace")
+        if full_log_path is not None:
+            try:
+                full_log_path.parent.mkdir(parents=True, exist_ok=True)
+                full_log_path.write_text(full_out, encoding="utf-8")
+            except OSError:
+                pass
+        out = full_out.strip()[-1200:]
         return {
             "passed": rc == 0,
             "exit_code": rc,
@@ -883,6 +908,7 @@ async def ask_via_pi(
     on_proc_started: Callable[[asyncio.subprocess.Process], None] | None = None,
     check_runner_fn: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
     cancel_event: asyncio.Event | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """High-level bridge invoking the isolated Pi Agent with saved config defaults."""
     pi_cfg: dict[str, Any] = {}

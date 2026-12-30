@@ -378,10 +378,103 @@ def _handle_loop(args: argparse.Namespace, *, http_client: Any | None = None) ->
             client.close()
 
 
+def _format_event_line(ev: dict[str, Any]) -> str:
+    ts = str(ev.get("ts") or "")
+    lvl = str(ev.get("level") or "INFO")
+    lyr = str(ev.get("layer") or "")
+    evt = str(ev.get("event") or "")
+    st = str(ev.get("status") or "")
+    rc = str(ev.get("reason_code") or "")
+    dur = ev.get("duration_ms")
+    dur_s = f" {dur:.0f}ms" if isinstance(dur, (int, float)) else ""
+    rc_s = f" [{rc}]" if rc else ""
+    return f"{ts} {lvl:<5} {lyr:<12} {evt} status={st}{rc_s}{dur_s}"
+
+
+def _handle_logs(args: argparse.Namespace, *, http_client: Any | None = None) -> int:
+    server = _resolve_server_url(getattr(args, "server", None))
+    client, owns_client = _open_client(server, http_client=http_client)
+    try:
+        cmd = args.subcmd
+        if cmd == "tail":
+            if getattr(args, "step", ""):
+                params = {
+                    "tail_lines": int(getattr(args, "limit", 400)),
+                }
+                data = _check_resp(client.get(f"/api/research/runs/{args.run_id}/steps/{args.step}/log", params=params))
+                _emit(
+                    data,
+                    as_json=args.as_json,
+                    summary=str(data.get("content") or f"（步骤 {args.step} 暂无日志）"),
+                )
+                return 0
+            params = {"limit": int(args.limit)}
+            if args.level:
+                params["level"] = args.level
+            if args.layer:
+                params["layer"] = args.layer
+            data = _check_resp(client.get(f"/api/research/runs/{args.run_id}/events", params=params))
+            events = data.get("events") or []
+            if args.as_json:
+                _emit(data, as_json=True)
+            else:
+                lines = [_format_event_line(ev) for ev in events if isinstance(ev, dict)]
+                s = data.get("summary") or {}
+                hdr = f"run={args.run_id} events={data.get('filtered_count', len(events))}/{data.get('total_events', len(events))} warn={s.get('warn_count', 0)} err={s.get('error_count', 0)}"
+                _emit(data, as_json=False, summary="\n".join([hdr, *lines]))
+            return 0
+
+        if cmd == "failures":
+            params = {"source": "runs", "level": "WARN", "since": args.since, "limit": int(args.limit)}
+            if args.reason_code:
+                params["reason_code"] = args.reason_code
+            data = _check_resp(client.get("/api/logs/recent", params=params))
+            items = data.get("items") or []
+            if args.as_json:
+                _emit(data, as_json=True)
+            else:
+                lines = [
+                    f"{r.get('ts','')} {r.get('run_id','')} {r.get('symbol','')} status={r.get('status','')} warn={r.get('warn_count',0)} err={r.get('error_count',0)} codes={','.join(r.get('reason_codes') or [])}"
+                    for r in items
+                    if isinstance(r, dict)
+                ]
+                _emit(data, as_json=False, summary="\n".join([f"异常/告警运行记录 {len(items)} 条（since={args.since}）", *lines]))
+            return 0
+
+        if cmd == "recent":
+            params = {"source": args.source, "limit": int(args.limit)}
+            if args.level:
+                params["level"] = args.level
+            if args.reason_code:
+                params["reason_code"] = args.reason_code
+            if args.since:
+                params["since"] = args.since
+            data = _check_resp(client.get("/api/logs/recent", params=params))
+            items = data.get("items") or []
+            if args.as_json:
+                _emit(data, as_json=True)
+            else:
+                if args.source == "runs":
+                    lines = [
+                        f"{r.get('ts','')} {r.get('run_id','')} {r.get('symbol','')} status={r.get('status','')} warn={r.get('warn_count',0)} err={r.get('error_count',0)}"
+                        for r in items
+                        if isinstance(r, dict)
+                    ]
+                else:
+                    lines = [_format_event_line(r) for r in items if isinstance(r, dict)]
+                _emit(data, as_json=False, summary="\n".join([f"source={args.source} count={len(items)}", *lines]))
+            return 0
+
+        raise RuntimeError(f"未知 logs 子命令：{cmd}")
+    finally:
+        if owns_client:
+            client.close()
+
+
 def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
-    """Entry point for `ai-desk {research,inbox,data,track,loop} ...`."""
+    """Entry point for `ai-desk {research,inbox,data,track,loop,logs} ...`."""
     if not argv:
-        print("Usage: ai-desk {research|inbox|data|track|loop|wiki|curate-sessions} ...", file=sys.stderr)
+        print("Usage: ai-desk {research|inbox|data|track|loop|logs|wiki|curate-sessions} ...", file=sys.stderr)
         return 2
 
     domain = argv[0]
@@ -512,6 +605,38 @@ def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
             p_val.add_argument("bundle")
             args, extra = p.parse_known_args(rest)
             return _handle_data(args, extra)
+
+        if domain == "logs":
+            p = argparse.ArgumentParser(prog="ai-desk logs", description="AI Desk observability logs CLI")
+            sub = p.add_subparsers(dest="subcmd", required=True)
+
+            sp_tail = sub.add_parser("tail", help="Inspect events or step log for a research run")
+            sp_tail.add_argument("run_id")
+            sp_tail.add_argument("--level", default="")
+            sp_tail.add_argument("--layer", default="")
+            sp_tail.add_argument("--step", default="", help="Read full raw step log instead of events.jsonl")
+            sp_tail.add_argument("--limit", type=int, default=500)
+            sp_tail.add_argument("--server", default=None)
+            sp_tail.add_argument("--json", action="store_true", dest="as_json")
+
+            sp_fail = sub.add_parser("failures", help="List failed/warned runs from runs_index.jsonl")
+            sp_fail.add_argument("--since", default="7d")
+            sp_fail.add_argument("--reason-code", default="")
+            sp_fail.add_argument("--limit", type=int, default=50)
+            sp_fail.add_argument("--server", default=None)
+            sp_fail.add_argument("--json", action="store_true", dest="as_json")
+
+            sp_rec = sub.add_parser("recent", help="Query recent service or run logs")
+            sp_rec.add_argument("--source", choices=["service", "runs"], default="service")
+            sp_rec.add_argument("--level", default="")
+            sp_rec.add_argument("--reason-code", default="")
+            sp_rec.add_argument("--since", default="")
+            sp_rec.add_argument("--limit", type=int, default=50)
+            sp_rec.add_argument("--server", default=None)
+            sp_rec.add_argument("--json", action="store_true", dest="as_json")
+
+            args = p.parse_args(rest)
+            return _handle_logs(args, http_client=http_client)
 
         raise RuntimeError(f"未知服务域：{domain}")
     except Exception as exc:

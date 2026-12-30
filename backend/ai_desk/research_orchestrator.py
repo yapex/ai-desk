@@ -17,6 +17,19 @@ import httpx
 
 from .config import Settings, resolve_geminidock_archive_dir
 from .db import DeskStore, utc_now_iso
+from .desk_logger import (
+    MonotonicTimer,
+    append_runs_index,
+    append_step_log,
+    child_trace_env,
+    emit_run_event,
+    list_step_logs,
+    read_run_events as _read_run_events_file,
+    read_step_log as _read_step_log_file,
+    run_events_path,
+    runs_index_path,
+    step_log_path,
+)
 from .desk_radar import read_archive_reports, read_current_skill_versions
 from .gemini_dock_bridge import (
     cancel_gemini_dock_job,
@@ -105,6 +118,46 @@ class ResearchOrchestrator:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
 
+    def _trace_env(self, run_id: str, work_dir: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
+        return child_trace_env(
+            run_id,
+            run_events_path(work_dir),
+            runs_index_path(self._settings.data_dir),
+            base_env=base_env,
+        )
+
+    def _emit_ev(
+        self,
+        work_dir: Path,
+        run_id: str,
+        event: str,
+        *,
+        level: str = "INFO",
+        status: str = "ok",
+        reason_code: str = "",
+        duration_ms: float | None = None,
+        symbol: str = "",
+        period: str = "",
+        metrics: dict[str, Any] | None = None,
+        detail: dict[str, Any] | None = None,
+        component: str = "research_orchestrator",
+    ) -> None:
+        emit_run_event(
+            run_events_path(work_dir),
+            run_id=run_id,
+            layer="orchestrator",
+            component=component,
+            event=event,
+            level=level,
+            status=status,
+            reason_code=reason_code,
+            duration_ms=duration_ms,
+            symbol=symbol,
+            period=period,
+            metrics=metrics,
+            detail=detail,
+        )
+
     def reconcile_interrupted_runs(self) -> int:
         """Mark stale `running` runs/steps left by a crash or restart as `error`."""
         now = utc_now_iso()
@@ -133,6 +186,35 @@ class ResearchOrchestrator:
                 error="服务重启中断，可重新发起或查看已有报告",
                 finished_at=now,
             )
+            raw_wd = str(run.get("work_dir") or "").strip()
+            if raw_wd:
+                wd = Path(raw_wd)
+                if wd.is_dir():
+                    ep = run_events_path(wd)
+                    emit_run_event(
+                        ep,
+                        run_id=rid,
+                        layer="orchestrator",
+                        component="research_orchestrator",
+                        event="run.interrupted",
+                        level="WARN",
+                        status="interrupted",
+                        reason_code="RUN_INTERRUPTED",
+                        symbol=str(run.get("symbol") or ""),
+                        period=str(run.get("period") or ""),
+                        detail={"message": "服务重启中断，任务已自动收口"},
+                    )
+                    append_runs_index(
+                        self._settings.data_dir,
+                        run_id=rid,
+                        symbol=str(run.get("symbol") or ""),
+                        period=str(run.get("period") or ""),
+                        engine=str(run.get("engine") or ""),
+                        status="interrupted",
+                        duration_ms=None,
+                        events_path=ep,
+                        archive_dir=str(run.get("archive_dir") or ""),
+                    )
             reconciled += 1
         return reconciled
 
@@ -268,13 +350,23 @@ class ResearchOrchestrator:
         workup_options: dict[str, Any] | None = None,
     ) -> None:
         opts = dict(workup_options or {})
+        timer = MonotonicTimer()
+        terminal_emitted = False
+        self._emit_ev(
+            work_dir,
+            run_id,
+            "run.start",
+            symbol=symbol,
+            period=period,
+            detail={"engine": engine, "steps": list(steps), "company_name": company_name},
+        )
         try:
             if engine == "hybrid":
                 await self._execute_hybrid_pipeline(
                     run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev, opts
                 )
             elif engine == "geminidock":
-                await self._execute_geminidock(run_id, symbol, company_name, period, user_prompt, steps, cancel_ev, opts)
+                await self._execute_geminidock(run_id, symbol, company_name, period, user_prompt, steps, work_dir, cancel_ev, opts)
             else:
                 await self._execute_pi_pipeline(
                     run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev, opts
@@ -294,6 +386,18 @@ class ResearchOrchestrator:
                             finished_at=now,
                         )
             self._store.update_research_run(run_id, status="cancelled", finished_at=now, error="已取消")
+            self._emit_ev(
+                work_dir,
+                run_id,
+                "run.cancelled",
+                level="WARN",
+                status="cancelled",
+                reason_code="RUN_CANCELLED",
+                duration_ms=timer.elapsed_ms(),
+                symbol=symbol,
+                period=period,
+            )
+            terminal_emitted = True
             raise
         except Exception as exc:
             now = utc_now_iso()
@@ -318,7 +422,48 @@ class ResearchOrchestrator:
                 finished_at=now,
                 error=err_msg,
             )
+            self._emit_ev(
+                work_dir,
+                run_id,
+                "run.error",
+                level="ERROR",
+                status="error",
+                reason_code="UNHANDLED_EXCEPTION",
+                duration_ms=timer.elapsed_ms(),
+                symbol=symbol,
+                period=period,
+                detail={"exc_type": type(exc).__name__, "exc": err_msg},
+            )
+            terminal_emitted = True
         finally:
+            cur_fin = self._store.get_research_run(run_id) or {}
+            fin_status = str(cur_fin.get("status") or "unknown")
+            if not terminal_emitted:
+                ev_lvl = "ERROR" if fin_status == "error" else ("WARN" if fin_status == "cancelled" else "INFO")
+                ev_rc = "RUN_CANCELLED" if fin_status == "cancelled" else ""
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "run.end",
+                    level=ev_lvl,
+                    status=fin_status,
+                    reason_code=ev_rc,
+                    duration_ms=timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"error": str(cur_fin.get("error") or "")} if cur_fin.get("error") else {},
+                )
+            append_runs_index(
+                self._settings.data_dir,
+                run_id=run_id,
+                symbol=symbol,
+                period=period,
+                engine=engine,
+                status=fin_status,
+                duration_ms=timer.elapsed_ms(),
+                events_path=run_events_path(work_dir),
+                archive_dir=str(cur_fin.get("archive_dir") or ""),
+            )
             self._tasks.pop(run_id, None)
             self._cancel_events.pop(run_id, None)
 
@@ -330,6 +475,7 @@ class ResearchOrchestrator:
         period: str,
         focus: str,
         steps: list[str],
+        work_dir: Path,
         cancel_ev: asyncio.Event,
         workup_options: dict[str, Any] | None = None,
     ) -> None:
@@ -378,18 +524,52 @@ class ResearchOrchestrator:
                     started_at=utc_now_iso(),
                 )
 
+        gd_timer = MonotonicTimer()
+        self._emit_ev(
+            work_dir,
+            run_id,
+            "step.start",
+            symbol=symbol,
+            period=period,
+            detail={"step_key": "geminidock", "gd_job_id": gd_job_id, "rings": gd_rings},
+        )
+        last_poll_key: tuple[str, str] | None = None
         while True:
             if cancel_ev.is_set():
                 try:
                     await cancel_gemini_dock_job(self._settings, gd_job_id, transport=self._gd_transport)
                 except Exception:
                     pass
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    level="WARN",
+                    status="cancelled",
+                    reason_code="RUN_CANCELLED",
+                    duration_ms=gd_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": "geminidock", "gd_job_id": gd_job_id},
+                )
                 self._store.update_research_run(run_id, status="cancelled", finished_at=utc_now_iso(), error="已取消")
                 return
 
             info = await get_gemini_dock_job(self._settings, gd_job_id, transport=self._gd_transport)
             st = info["status"]
             stage = info.get("stage") or st
+            poll_key = (str(st), str(stage))
+            if poll_key != last_poll_key:
+                last_poll_key = poll_key
+                append_step_log(work_dir, "gd", f"[{utc_now_iso()}] status={st} stage={stage}")
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "gd.poll",
+                    symbol=symbol,
+                    period=period,
+                    detail={"gd_job_id": gd_job_id, "status": st, "stage": stage},
+                )
             self._store.update_research_run(run_id, current_step=f"geminidock:{stage}")
             if st == "done":
                 res = info.get("result") or {}
@@ -397,6 +577,18 @@ class ResearchOrchestrator:
                 raw_export = str(opts.get("export_audit_dir") or "").strip()
                 arch_dir = resolve_geminidock_archive_dir(self._settings, raw_export or raw_arch)
                 l0_ok = bool(res.get("l0_passed", True))
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    level="INFO" if l0_ok else "WARN",
+                    status="ok",
+                    reason_code="" if l0_ok else "GATE_FAIL",
+                    duration_ms=gd_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": "geminidock", "gd_job_id": gd_job_id, "l0_passed": l0_ok, "archive_dir": arch_dir},
+                )
                 now = utc_now_iso()
                 for sk in EXEC_ORDER:
                     if sk in steps and sk != "auto_notify":
@@ -445,6 +637,18 @@ class ResearchOrchestrator:
             if st in ("failed", "cancelled"):
                 now = utc_now_iso()
                 err = str(info.get("error") or ("任务已取消" if st == "cancelled" else "GeminiDock 执行失败"))
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    level="WARN" if st == "cancelled" else "ERROR",
+                    status=st,
+                    reason_code="RUN_CANCELLED" if st == "cancelled" else "SUBPROCESS_FAILED",
+                    duration_ms=gd_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": "geminidock", "gd_job_id": gd_job_id, "error": err[:300]},
+                )
                 self._store.update_research_run(
                     run_id,
                     status="cancelled" if st == "cancelled" else "error",
@@ -563,6 +767,7 @@ class ResearchOrchestrator:
             if not line:
                 return
             trace_lines.append(line)
+            append_step_log(work_dir, "prep", line)
             now_m = time.monotonic()
             if now_m - last_flush >= 1.5:
                 last_flush = now_m
@@ -611,6 +816,19 @@ class ResearchOrchestrator:
                 on_tool_trace=_on_trace,
                 cancel_event=cancel_ev,
                 check_runner_fn=self._pi_auth_check_runner,
+                extra_env=self._trace_env(run_id, work_dir),
+            )
+        if pi_res.get("auth_error"):
+            self._emit_ev(
+                work_dir,
+                run_id,
+                "pi.auth_error",
+                level="ERROR",
+                status="error",
+                reason_code="PI_AUTH_ERROR",
+                symbol=symbol,
+                period=period,
+                detail={"step_key": "prep", "error": str(pi_res.get("error") or "")[:300]},
             )
         if pi_res.get("cancelled"):
             return {
@@ -686,6 +904,8 @@ class ResearchOrchestrator:
                 status="running",
                 started_at=utc_now_iso(),
             )
+            prep_timer = MonotonicTimer()
+            self._emit_ev(work_dir, run_id, "step.start", symbol=symbol, period=period, detail={"step_key": "prep", "mode": "pi"})
             prep = await self._run_pi_prep_step(
                 run_id,
                 symbol,
@@ -698,6 +918,18 @@ class ResearchOrchestrator:
                 cancel_ev=cancel_ev,
             )
             if prep.get("cancelled"):
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    level="WARN",
+                    status="cancelled",
+                    reason_code="RUN_CANCELLED",
+                    duration_ms=prep_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": "prep"},
+                )
                 self._store.upsert_research_step(
                     run_id=run_id,
                     step_key="prep",
@@ -710,6 +942,18 @@ class ResearchOrchestrator:
                 return
             if not prep.get("ok"):
                 err = str(prep.get("error") or "Pi 数据备料失败")
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    level="ERROR",
+                    status="error",
+                    reason_code="SUBPROCESS_FAILED",
+                    duration_ms=prep_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": "prep", "error": err[:300]},
+                )
                 self._store.upsert_research_step(
                     run_id=run_id,
                     step_key="prep",
@@ -722,6 +966,15 @@ class ResearchOrchestrator:
                 return
             bundle_path = str(prep.get("bundle_path") or "")
             manifest_path = str(prep.get("manifest_path") or "")
+            self._emit_ev(
+                work_dir,
+                run_id,
+                "step.end",
+                duration_ms=prep_timer.elapsed_ms(),
+                symbol=symbol,
+                period=period,
+                detail={"step_key": "prep", "bundle_path": bundle_path},
+            )
             self._store.upsert_research_step(
                 run_id=run_id,
                 step_key="prep",
@@ -778,12 +1031,34 @@ class ResearchOrchestrator:
                     status="running",
                     started_at=utc_now_iso(),
                 )
+            gd_timer = MonotonicTimer()
+            self._emit_ev(
+                work_dir,
+                run_id,
+                "step.start",
+                symbol=symbol,
+                period=period,
+                detail={"step_key": "geminidock", "gd_job_id": gd_job_id, "rings": gd_rings},
+            )
+            last_poll_key: tuple[str, str] | None = None
             while True:
                 if cancel_ev.is_set():
                     try:
                         await cancel_gemini_dock_job(self._settings, gd_job_id, transport=self._gd_transport)
                     except Exception:
                         pass
+                    self._emit_ev(
+                        work_dir,
+                        run_id,
+                        "step.end",
+                        level="WARN",
+                        status="cancelled",
+                        reason_code="RUN_CANCELLED",
+                        duration_ms=gd_timer.elapsed_ms(),
+                        symbol=symbol,
+                        period=period,
+                        detail={"step_key": "geminidock", "gd_job_id": gd_job_id},
+                    )
                     now = utc_now_iso()
                     for sk in analysis_steps:
                         self._store.upsert_research_step(
@@ -794,6 +1069,18 @@ class ResearchOrchestrator:
                 info = await get_gemini_dock_job(self._settings, gd_job_id, transport=self._gd_transport)
                 st = info["status"]
                 stage = info.get("stage") or st
+                poll_key = (str(st), str(stage))
+                if poll_key != last_poll_key:
+                    last_poll_key = poll_key
+                    append_step_log(work_dir, "gd", f"[{utc_now_iso()}] status={st} stage={stage}")
+                    self._emit_ev(
+                        work_dir,
+                        run_id,
+                        "gd.poll",
+                        symbol=symbol,
+                        period=period,
+                        detail={"gd_job_id": gd_job_id, "status": st, "stage": stage},
+                    )
                 elapsed_s = int(time.monotonic() - gd_started)
                 self._store.update_research_run(run_id, current_step=f"geminidock:{stage}")
                 if st == "done":
@@ -801,6 +1088,18 @@ class ResearchOrchestrator:
                     raw_arch = str(res.get("archive_dir") or "").strip()
                     archive_dir = resolve_geminidock_archive_dir(self._settings, raw_arch) if raw_arch else str(work_dir)
                     l0_ok = bool(res.get("l0_passed", True))
+                    self._emit_ev(
+                        work_dir,
+                        run_id,
+                        "step.end",
+                        level="INFO" if l0_ok else "WARN",
+                        status="ok",
+                        reason_code="" if l0_ok else "GATE_FAIL",
+                        duration_ms=gd_timer.elapsed_ms(),
+                        symbol=symbol,
+                        period=period,
+                        detail={"step_key": "geminidock", "gd_job_id": gd_job_id, "l0_passed": l0_ok, "archive_dir": archive_dir},
+                    )
                     now = utc_now_iso()
                     for sk in analysis_steps:
                         self._store.upsert_research_step(
@@ -818,6 +1117,18 @@ class ResearchOrchestrator:
                     now = utc_now_iso()
                     err = str(info.get("error") or ("任务已取消" if st == "cancelled" else "GeminiDock 执行失败"))
                     final_st = "cancelled" if st == "cancelled" else "error"
+                    self._emit_ev(
+                        work_dir,
+                        run_id,
+                        "step.end",
+                        level="WARN" if final_st == "cancelled" else "ERROR",
+                        status=final_st,
+                        reason_code="RUN_CANCELLED" if final_st == "cancelled" else "SUBPROCESS_FAILED",
+                        duration_ms=gd_timer.elapsed_ms(),
+                        symbol=symbol,
+                        period=period,
+                        detail={"step_key": "geminidock", "gd_job_id": gd_job_id, "error": err[:300]},
+                    )
                     for sk in analysis_steps:
                         self._store.upsert_research_step(
                             run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status=final_st, log_tail=err[:2000], finished_at=now
@@ -862,6 +1173,19 @@ class ResearchOrchestrator:
                     heartbeat_timeout_sec=float(pi_cfg.get("heartbeat_timeout_sec") or self._settings.pi_heartbeat_timeout_sec),
                     cancel_event=cancel_ev,
                     check_runner_fn=self._pi_auth_check_runner,
+                    extra_env=self._trace_env(run_id, work_dir),
+                )
+            if res.get("auth_error"):
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "pi.auth_error",
+                    level="ERROR",
+                    status="error",
+                    reason_code="PI_AUTH_ERROR",
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": sk, "error": str(res.get("error") or "")[:300]},
                 )
             if res.get("ok"):
                 if not report_file.is_file() and res.get("reply"):
@@ -929,7 +1253,7 @@ class ResearchOrchestrator:
         script = self._settings.data_pipeline_dir / "scripts" / "data_pipeline.py"
         if not script.is_file():
             return {"ok": False, "cancelled": False, "error": f"未找到 data-pipeline 脚本：{script}"}
-        env = dict(os.environ)
+        env = self._trace_env(run_id, work_dir)
         env["IR_MATERIALS"] = str(self._settings.ir_materials_dir)
         env["INVEST_DB_ROOT"] = str(self._settings.invest_db_dir)
         env["PYTHONUNBUFFERED"] = "1"
@@ -987,6 +1311,7 @@ class ResearchOrchestrator:
                     break
                 line = line_b.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line:
+                    append_step_log(work_dir, "prep", line)
                     log_buf = (log_buf + "\n" + line if log_buf else line)[-2000:]
                     now_m = time.monotonic()
                     if now_m - last_flush >= 1.0:
@@ -1045,6 +1370,8 @@ class ResearchOrchestrator:
                 started_at=utc_now_iso(),
             )
 
+            step_timer = MonotonicTimer()
+            self._emit_ev(work_dir, run_id, "step.start", symbol=symbol, period=period, detail={"step_key": sk})
             if sk == "prep":
                 prep = await self._run_prep_step(
                     run_id,
@@ -1055,6 +1382,18 @@ class ResearchOrchestrator:
                     cancel_ev=cancel_ev,
                 )
                 if prep.get("cancelled"):
+                    self._emit_ev(
+                        work_dir,
+                        run_id,
+                        "step.end",
+                        level="WARN",
+                        status="cancelled",
+                        reason_code="RUN_CANCELLED",
+                        duration_ms=step_timer.elapsed_ms(),
+                        symbol=symbol,
+                        period=period,
+                        detail={"step_key": sk},
+                    )
                     self._store.upsert_research_step(
                         run_id=run_id,
                         step_key=sk,
@@ -1067,6 +1406,18 @@ class ResearchOrchestrator:
                     return
                 if not prep.get("ok"):
                     err = str(prep.get("error") or "数据备料失败")
+                    self._emit_ev(
+                        work_dir,
+                        run_id,
+                        "step.end",
+                        level="ERROR",
+                        status="error",
+                        reason_code="SUBPROCESS_FAILED",
+                        duration_ms=step_timer.elapsed_ms(),
+                        symbol=symbol,
+                        period=period,
+                        detail={"step_key": sk, "error": err[:300]},
+                    )
                     self._store.upsert_research_step(
                         run_id=run_id,
                         step_key=sk,
@@ -1078,6 +1429,15 @@ class ResearchOrchestrator:
                     self._store.update_research_run(run_id, status="error", error=err, finished_at=utc_now_iso())
                     return
                 bundle_path = str(prep.get("bundle_path") or "")
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    duration_ms=step_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": sk, "bundle_path": bundle_path},
+                )
                 self._store.upsert_research_step(
                     run_id=run_id,
                     step_key=sk,
@@ -1097,6 +1457,15 @@ class ResearchOrchestrator:
                     period,
                     bool(l0_results) and all(bool(v.get("passed")) for v in l0_results.values()),
                     str(work_dir),
+                )
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    duration_ms=step_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": sk},
                 )
                 continue
 
@@ -1122,6 +1491,10 @@ class ResearchOrchestrator:
                     allow_fallback=allow_fallback,
                     cancel_event=cancel_ev,
                 )
+                for _tl in res.get("tool_traces") or []:
+                    append_step_log(work_dir, sk, str(_tl))
+                if not res.get("ok") and res.get("error"):
+                    append_step_log(work_dir, sk, str(res["error"]))
             else:
                 step_trace_lines: list[str] = []
                 last_trace_flush = 0.0
@@ -1131,6 +1504,7 @@ class ResearchOrchestrator:
                     if not trace_line:
                         return
                     step_trace_lines.append(trace_line)
+                    append_step_log(work_dir, _step_key, trace_line)
                     now_m = time.monotonic()
                     if now_m - last_trace_flush >= 1.5:
                         last_trace_flush = now_m
@@ -1159,15 +1533,53 @@ class ResearchOrchestrator:
                     on_tool_trace=_on_pi_trace,
                     cancel_event=cancel_ev,
                     check_runner_fn=self._pi_auth_check_runner,
+                    extra_env=self._trace_env(run_id, work_dir),
+                )
+
+            if res.get("auth_error"):
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "pi.auth_error",
+                    level="ERROR",
+                    status="error",
+                    reason_code="PI_AUTH_ERROR",
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": sk, "error": str(res.get("error") or "")[:300]},
                 )
 
             if res.get("cancelled"):
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    level="WARN",
+                    status="cancelled",
+                    reason_code="RUN_CANCELLED",
+                    duration_ms=step_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": sk},
+                )
                 self._store.upsert_research_step(run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status="cancelled", finished_at=utc_now_iso())
                 self._store.update_research_run(run_id, status="cancelled", finished_at=utc_now_iso(), error="已取消")
                 return
 
             if not res.get("ok"):
                 err = str(res.get("error") or f"{STEP_LABELS[sk]} 执行失败")
+                self._emit_ev(
+                    work_dir,
+                    run_id,
+                    "step.end",
+                    level="ERROR",
+                    status="error",
+                    reason_code="PI_AUTH_ERROR" if res.get("auth_error") else "SUBPROCESS_FAILED",
+                    duration_ms=step_timer.elapsed_ms(),
+                    symbol=symbol,
+                    period=period,
+                    detail={"step_key": sk, "error": err[:300]},
+                )
                 self._store.upsert_research_step(
                     run_id=run_id, step_key=sk, label=STEP_LABELS[sk], status="error", log_tail=err, finished_at=utc_now_iso()
                 )
@@ -1177,16 +1589,32 @@ class ResearchOrchestrator:
             if not report_file.is_file() and res.get("reply"):
                 report_file.write_text(str(res["reply"]), encoding="utf-8")
 
+            l0_log_fp = step_log_path(work_dir, f"{sk}_l0")
             if self._l0_gate_fn is not None:
                 gate = await self._l0_gate_fn(self._settings, sk, report_file)
+                if gate.get("output"):
+                    append_step_log(work_dir, f"{sk}_l0", str(gate["output"]))
             else:
                 gate = await run_l0_report_gate(
                     self._settings,
                     sk,
                     report_file,
                     canonical_code=canonical_code,
+                    extra_env=self._trace_env(run_id, work_dir),
+                    full_log_path=l0_log_fp,
                 )
             l0_ok = bool(gate.get("passed", False))
+            self._emit_ev(
+                work_dir,
+                run_id,
+                "l0.gate",
+                level="INFO" if l0_ok else "WARN",
+                status="ok" if l0_ok else "fail",
+                reason_code="" if l0_ok else "GATE_FAIL",
+                symbol=symbol,
+                period=period,
+                detail={"step_key": sk, "engine": gate.get("engine"), "exit_code": gate.get("exit_code")},
+            )
             l0_results[sk] = gate
             prior_reports.append(str(report_file))
             self._store.update_research_run(run_id, pi_session_id=str(res.get("session_id") or ""))
@@ -1200,6 +1628,18 @@ class ResearchOrchestrator:
                 l0_report=gate,
                 log_tail="\n".join(res.get("tool_traces") or [])[-1200:] or str(gate.get("output") or "")[-1200:],
                 finished_at=utc_now_iso(),
+            )
+            self._emit_ev(
+                work_dir,
+                run_id,
+                "step.end",
+                level="INFO" if l0_ok else "WARN",
+                status="ok",
+                reason_code="" if l0_ok else "GATE_FAIL",
+                duration_ms=step_timer.elapsed_ms(),
+                symbol=symbol,
+                period=period,
+                detail={"step_key": sk, "l0_passed": l0_ok, "report_path": str(report_file)},
             )
 
         opts = dict(workup_options or {})
@@ -1354,6 +1794,50 @@ class ResearchOrchestrator:
             "archive_dir": arch,
             "reports": [],
         }
+
+    def read_run_events(
+        self,
+        run_id: str,
+        *,
+        level: str = "",
+        layer: str = "",
+        limit: int = 500,
+    ) -> dict[str, Any] | None:
+        run = self._store.get_research_run(run_id)
+        if run is None:
+            return None
+        raw_wd = str(run.get("work_dir") or "").strip()
+        raw_arch = str(run.get("archive_dir") or "").strip()
+        arch = resolve_geminidock_archive_dir(self._settings, raw_arch) if raw_arch else ""
+        wd = Path(raw_wd) if raw_wd else Path()
+        events_fp = run_events_path(wd) if raw_wd else Path()
+        if (not raw_wd or not events_fp.is_file()) and arch:
+            alt_fp = Path(arch) / "logs" / "events.jsonl"
+            if alt_fp.is_file():
+                events_fp = alt_fp
+        payload = _read_run_events_file(events_fp, level=level, layer=layer, limit=limit)
+        payload["run_id"] = run_id
+        payload["symbol"] = str(run.get("symbol") or "")
+        payload["status"] = str(run.get("status") or "")
+        payload["step_logs"] = list_step_logs(wd) if raw_wd and wd.is_dir() else []
+        return payload
+
+    def read_run_step_log(
+        self,
+        run_id: str,
+        step_key: str,
+        *,
+        tail_lines: int = 400,
+        max_bytes: int = 131072,
+    ) -> dict[str, Any] | None:
+        run = self._store.get_research_run(run_id)
+        if run is None:
+            return None
+        raw_wd = str(run.get("work_dir") or "").strip()
+        wd = Path(raw_wd) if raw_wd else (self._settings.research_runs_dir / run_id)
+        payload = _read_step_log_file(wd, step_key, tail_lines=tail_lines, max_bytes=max_bytes)
+        payload["run_id"] = run_id
+        return payload
 
     async def shutdown(self) -> None:
         for rid in list(self._tasks.keys()):
