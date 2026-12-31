@@ -1,4 +1,4 @@
-"""Unified service CLI for AI Desk: `ai-desk research`, `ai-desk inbox`, and `ai-desk data`."""
+"""Unified service CLI for AI Desk: `ai-desk {research,inbox,data,track,loop,logs}`."""
 
 from __future__ import annotations
 

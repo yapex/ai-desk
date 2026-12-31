@@ -9,14 +9,15 @@ AI Desk 是一个 **1 容器 + 1 个大模型** 即可运行的最小内核：
 - 零挂载冷启动自动初始化 `/data/wikis/workspace` 标准 LLM Wiki（Playground 模式）；
 - 挂载单一宿主机根目录 `${AI_DESK_DATA_ROOT}` → `/data` 后平滑扩容为完整多知识库投研工作台；
 - 外部能力放大器（`mineru` / `gemini_dock` / `magpie`）默认全关，可通过 API/UI 热开关启用，无需重启容器；
-- 内置原生 `ai-desk wiki` 引擎与 `builtin-skills/llm-wiki`，即使外挂宿主机 `invest-skills` 仓库覆盖 `/opt/ai-desk/invest-skills` 也不会遮挡 `llm-wiki`。
+- 内置原生 `ai-desk wiki` 引擎与 `builtin-skills`（`llm-wiki`、`portfolio-tracker`），即使外挂宿主机 `invest-skills` 仓库覆盖 `/opt/ai-desk/invest-skills` 也不会遮挡内置 Skill；镜像同时预装 `westock-data-skillhub`（`WESTOCK_CMD=/usr/local/bin/westock-data-skillhub`）。
 
 | 容器内路径 | 环境变量 | 用途 |
 | --- | --- | --- |
 | `/app` | — | 源码（`pip install -e /app`）与构建后的 `frontend/dist` |
 | `/opt/ai-desk/invest-skills` | `AI_DESK_INVEST_SKILLS_DIR` | 投研 Skill 快照（远端拉取 `yapex/invest-skills`）或宿主机 Live-Mount |
-| `/opt/ai-desk/builtin-skills/llm-wiki` | `AI_DESK_BUILTIN_SKILLS_DIR` | 内置开源 `llm-wiki` Skill，与外部 `invest-skills` 物理隔离 |
-| `/data/state` | `AI_DESK_DATA_DIR` | `ai_desk.sqlite`、收件箱稿件、研究工作区与缓存 `cache/invest_data` |
+| `/opt/ai-desk/builtin-skills` | `AI_DESK_BUILTIN_SKILLS_DIR` | 内置开源 Skill（`llm-wiki`、`portfolio-tracker`），与外部 `invest-skills` 物理隔离 |
+| `/usr/local/bin/westock-data-skillhub` | `WESTOCK_CMD` | 镜像预装行情/财务数据 CLI（`westock-data-skillhub@1.0.5`） |
+| `/data/state` | `AI_DESK_DATA_DIR` | `ai_desk.sqlite`、收件箱稿件、研究工作区、缓存 `cache/invest_data` 与统一日志 `logs/`（`ai_desk.jsonl`、`runs_index.jsonl`） |
 | `/data/wikis` | `AI_DESK_WIKIS_ROOT` | 多座本地 LLM Wiki 根目录（空目录且 `AI_DESK_AUTO_INIT_PLAYGROUND=1` 时自动建 `workspace`） |
 | `/data/ir-materials` | `AI_DESK_IR_MATERIALS_DIR` / `IR_MATERIALS` | 财报与电话会原件库 |
 | `/data/invest-db` | `AI_DESK_INVEST_DB_DIR` / `INVEST_DB_ROOT` | 财报结构化沉淀库（`bundle.json` / `manifest.json`） |
@@ -77,7 +78,7 @@ services:
 
 说明：
 - 容器内 `/usr/local/bin/uv` 是轻量转发脚本（`docker/uv-shim.sh`），会直接调用容器系统 `/usr/local/bin/python3`，**不会碰宿主机 `data-pipeline/.venv`**（macOS 虚拟环境无冲突）；
-- 内置 `llm-wiki` 位于 `/opt/ai-desk/builtin-skills/llm-wiki`，不会被 `/opt/ai-desk/invest-skills` 挂载遮挡；
+- 内置 `llm-wiki` 与 `portfolio-tracker` 位于 `/opt/ai-desk/builtin-skills`，不会被 `/opt/ai-desk/invest-skills` 挂载遮挡；
 - 修改后执行 `docker compose up -d --force-recreate` 生效（之后改 SKILL 文件本身无需重启）。
 
 ### 路径 D：源码本地开发
@@ -101,7 +102,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
   curl -fsS "$BASE/api/health"
 # 期望: {"status":"ok","service":"ai-desk","wiki_count":>=1,...}
 
-# 2. 引导状态、放大器能力标志与可用 Skill（含 builtin llm-wiki）
+# 2. 引导状态、放大器能力标志与可用 Skill（含 builtin llm-wiki / portfolio-tracker）
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
   curl -fsS "$BASE/api/settings"
 # 检查字段: needs_onboarding, default_profile_id, capabilities, extensions, pi_available_skills
@@ -117,9 +118,11 @@ done
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
   curl -fsS "$BASE/api/agent/auth/status"
 
-# 5. 容器内数据管线与内置 LLM Wiki 校验
-docker exec ai-desk ls -la /opt/ai-desk/builtin-skills/llm-wiki/SKILL.md
+# 5. 容器内内置 Skill、数据工具、日志与 LLM Wiki 校验
+docker exec ai-desk ls -la /opt/ai-desk/builtin-skills/llm-wiki/SKILL.md /opt/ai-desk/builtin-skills/portfolio-tracker/SKILL.md
+docker exec ai-desk westock-data-skillhub --help >/dev/null
 docker exec ai-desk ai-desk data doctor
+docker exec ai-desk ai-desk logs recent --limit 5
 docker exec ai-desk ai-desk wiki lint /data/wikis/workspace --json  # 若存在 workspace
 ```
 
@@ -148,9 +151,12 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsS "$BASE/o
 ai-desk research --help && ai-desk research run --help
 ai-desk inbox --help && ai-desk inbox submit --help
 ai-desk data --help
+ai-desk track --help
+ai-desk loop --help
+ai-desk logs --help
 
 # 内置 LLM Wiki 引擎（参数以 argparse 为准，勿凭记忆猜 flag 名）
-ai-desk wiki --help && ai-desk wiki page --help && ai-desk wiki report --help
+ai-desk wiki --help && ai-desk wiki page --help && ai-desk wiki report --help && ai-desk wiki verify --help
 
 # 夜间会话自动萃取
 ai-desk curate-sessions --help
@@ -161,12 +167,17 @@ ai-desk curate-sessions --help
 | 接口 / 能力域 | 唯一事实源（源码入口 & 关键符号） | 运行时自省方式 |
 | --- | --- | --- |
 | **HTTP API 全量路由与请求/响应 Schema** | `backend/ai_desk/server.py`（`*Request` Pydantic 模型、`create_app`） | `GET /openapi.json` 或 `/docs` |
-| **统一服务 CLI（`research` / `inbox` / `data`）** | `backend/ai_desk/cli_client.py`（`run_service_cli`）、`backend/ai_desk/server.py`（`main`） | `ai-desk {research,inbox,data} --help` 及各子命令 `--help` |
+| **统一服务 CLI（`research` / `inbox` / `data` / `track` / `loop` / `logs`）** | `backend/ai_desk/cli_client.py`（`run_service_cli`）、`backend/ai_desk/server.py`（`main`） | `ai-desk {research,inbox,data,track,loop,logs} --help` 及各子命令 `--help` |
 | **原生 LLM Wiki CLI（`ai-desk wiki`）** | `backend/ai_desk/wiki_engine.py`（`run_wiki_cli`）、`skills/llm-wiki/SKILL.md` | `ai-desk wiki --help` 及各子命令 `--help` |
 | **全部环境变量、默认值与容器↔宿主机路径映射** | `backend/ai_desk/config.py`（`Settings`、`parse_host_path_map`、`map_container_to_host_path`、`resolve_geminidock_archive_dir`）、`.env.example` | `GET /api/settings` |
 | **投研编排与隔离透传（Pi / GeminiDock / Hybrid / `as_of`）** | `backend/ai_desk/research_orchestrator.py`（`ResearchOrchestrator`）、`backend/ai_desk/gemini_dock_bridge.py`（`enqueue_invest_workup_job`） | `POST /api/desk/intent`、`GET /api/research/runs/{id}` |
 | **意图分流、雷达与自维护财报日历** | `backend/ai_desk/intent_router.py`（`classify_desk_intent`）、`backend/ai_desk/desk_radar.py`、`backend/ai_desk/db.py` | `GET /api/desk/radar`、`GET /api/desk/tracked` |
 | **收件箱投递、入库规划与原子回滚** | `backend/ai_desk/inbox_store.py`、`backend/ai_desk/inbox_ingest.py`、`backend/ai_desk/writeback.py` | `GET /api/docs`、`GET /api/writeback/runs` |
+| **长期跟踪台账（`portfolio-tracker`）** | `backend/ai_desk/portfolio_tracker.py`（`run_track_cli`、`build_tracking_radar_summary`、`run_price_watch`、`run_earnings_sentinel`）、`skills/portfolio-tracker/SKILL.md` | `ai-desk track --help`、`GET /api/desk/tracking/summary` |
+| **知识闭环与调度器** | `backend/ai_desk/knowledge_cards.py`（`build_wiki_cards`）、`backend/ai_desk/inbox_triage.py`（`triage_inbox_document`）、`backend/ai_desk/loop_scheduler.py`（`LoopSchedulerManager`） | `ai-desk loop --help`、`GET /api/loop/scheduler`、`GET /api/wiki/{id}/cards` |
+| **统一可观测日志** | `backend/ai_desk/desk_logger.py`（`emit_service_event`、`emit_run_event`、`read_step_log`、`append_runs_index`） | `ai-desk logs --help`、`GET /api/logs/recent`、`GET /api/research/runs/{id}/events` |
+| **OKF 元数据与 Wiki 活跃度** | `backend/ai_desk/wiki_metadata.py`（`compute_trust_tier`、`compute_freshness`）、`backend/ai_desk/wiki_activity.py`（`collect_wiki_activity`） | `ai-desk wiki verify --help`、`GET /api/wikis/{id}/activity` |
+| **独立 PIT 回测子包（`packages/pit-backtest`）** | `packages/pit-backtest/README.md`、`packages/pit-backtest/src/pit_backtest/__init__.py` | `uv run --project packages/pit-backtest --frozen pit-backtest --help` |
 | **容器镜像、代理改写与部署脚本** | `Dockerfile`、`docker-compose.yml`、`docker/entrypoint.sh`、`docker/uv-shim.sh`、`scripts/deploy_mac.sh`、`scripts/build_docker_image.sh`、`scripts/migrate_to_invest_data.sh` | 各脚本 `--help`、`docker compose config` |
 | **可执行契约与回归用例（权威行为示例）** | `backend/tests/`（重点：`test_cli_service_interface.py`、`test_intent_and_research_runs.py`、`test_extensions_and_tracked_calendar.py`、`test_wiki_engine_and_playground.py`、`test_docker_packaging_scripts.py`） | `uv run pytest -q` |
 
@@ -179,4 +190,5 @@ ai-desk curate-sessions --help
 3. **环境变量优先级**：`Dockerfile` 默认设 `MINERU_SERVICE_ENABLED=0`；如在 `.env` 显式提供 `AI_DESK_MINERU_URL`，`config.py` 会优先生效。使用非默认 auth 目录时确保 `PI_CODING_AGENT_DIR` 与 `AI_DESK_PI_AUTH_FILE` 父目录一致（容器已默认设为 `/data/auth`）。
 4. **OrbStack 局域网暴露**：若 `0.0.0.0:8786->8785/tcp` 在局域网无法访问，先检查 `orb config show` 中 `docker.expose_ports_to_lan` 是否为 `false`。
 5. **敏感资产与确认边界**：严禁提交 `.env`、`docker-compose.override.yml`、`invest_data/`、`auth.json` 或 API Key；修改生产配置、停启宿主机服务或运行 `migrate_to_invest_data.sh --apply` 前必须确认。
-6. **源码修改验证**：后端统一用 `uv run pytest -q`，前端用 `pnpm test && pnpm build`；容器化变更需实跑 `docker compose config -q` 与零挂载 `docker run` 冒烟。
+6. **源码修改验证**：后端统一用 `uv run pytest -q`，前端用 `pnpm test && pnpm build`，独立回测子包用 `uv run --directory packages/pit-backtest --frozen pytest -q`；容器化变更需实跑 `docker compose config -q` 与零挂载 `docker run` 冒烟。
+7. **夜间调度器防双开**：启用进程内 `LoopScheduler` 的 `nightly_curate` 任务时，保持 `AI_DESK_CURATE_CRON_ENABLED=0`，避免与 `docker/entrypoint.sh` 定时循环重复触发夜间萃取。

@@ -9,7 +9,7 @@
 - **1 容器 + 1 大模型最小内核**：零挂载冷启动自动初始化 `/data/wikis/workspace` 标准 LLM Wiki（Playground 模式），在首启引导中配置任意 1 个可用大模型即可跑通问答与隔离 Pi Agent。
 - **单根数据持久化**：状态库、收件箱、研究工作区、知识库、财报原件、沉淀库、认证凭据与插件数据统一收口到宿主机 `${AI_DESK_DATA_ROOT:-~/invest_data}` → 容器 `/data`。
 - **外部放大器热开关**：**MinerU**（PDF 深度解析）、**GeminiDock**（本机 Gemini.app 浏览器执行）、**Magpie**（本机免 Key 代理）默认全关，可在 Web 设置或 API 中热切换，无需重启容器。
-- **内置 Skill 与外部投研库物理隔离**：内置原生 `ai-desk wiki` 与 `skills/llm-wiki/SKILL.md`（容器内位于 `/opt/ai-desk/builtin-skills/llm-wiki`），独立于远端拉取或宿主机 live-mount 的 [`yapex/invest-skills`](https://github.com/yapex/invest-skills)（含 `invest-rehearsal`）。
+- **内置 Skill 与外部投研库物理隔离**：内置原生 `ai-desk wiki`、`skills/llm-wiki/SKILL.md` 与 `skills/portfolio-tracker/SKILL.md`（容器内位于 `/opt/ai-desk/builtin-skills`），独立于远端拉取或宿主机 live-mount 的 [`yapex/invest-skills`](https://github.com/yapex/invest-skills)（含 `invest-rehearsal`）。
 - **容器 ↔ 宿主机双向路径映射**：跨边界调用宿主机服务时统一依据配置自动完成路径前缀互转，避免容器内存储或读取到不可访问的宿主机绝对路径。
 
 ## 给 Agent：代码即文档（唯一事实源导航）
@@ -19,12 +19,17 @@
 | 接口 / 能力域 | 唯一事实源（源码入口 & 关键符号） | 运行时自省方式 |
 | --- | --- | --- |
 | **HTTP API 全量路由与请求/响应 Schema** | `backend/ai_desk/server.py`（`*Request` Pydantic 模型、`create_app`） | `GET /openapi.json` 或 `/docs` |
-| **统一服务 CLI（`research` / `inbox` / `data`）** | `backend/ai_desk/cli_client.py`（`run_service_cli`）、`backend/ai_desk/server.py`（`main`） | `ai-desk {research,inbox,data} --help` 及各子命令 `--help` |
+| **统一服务 CLI（`research` / `inbox` / `data` / `track` / `loop` / `logs`）** | `backend/ai_desk/cli_client.py`（`run_service_cli`）、`backend/ai_desk/server.py`（`main`） | `ai-desk {research,inbox,data,track,loop,logs} --help` 及各子命令 `--help` |
 | **原生 LLM Wiki CLI（`ai-desk wiki`）** | `backend/ai_desk/wiki_engine.py`（`run_wiki_cli`）、`skills/llm-wiki/SKILL.md` | `ai-desk wiki --help` 及各子命令 `--help` |
 | **全部环境变量、默认值与容器↔宿主机路径映射** | `backend/ai_desk/config.py`（`Settings`、`parse_host_path_map`、`map_container_to_host_path`、`resolve_geminidock_archive_dir`）、`.env.example` | `GET /api/settings` |
 | **投研编排与隔离透传（Pi / GeminiDock / Hybrid / `as_of`）** | `backend/ai_desk/research_orchestrator.py`（`ResearchOrchestrator`）、`backend/ai_desk/gemini_dock_bridge.py`（`enqueue_invest_workup_job`） | `POST /api/desk/intent`、`GET /api/research/runs/{id}` |
 | **意图分流、雷达与自维护财报日历** | `backend/ai_desk/intent_router.py`（`classify_desk_intent`）、`backend/ai_desk/desk_radar.py`、`backend/ai_desk/db.py` | `GET /api/desk/radar`、`GET /api/desk/tracked` |
 | **收件箱投递、入库规划与原子回滚** | `backend/ai_desk/inbox_store.py`、`backend/ai_desk/inbox_ingest.py`、`backend/ai_desk/writeback.py` | `GET /api/docs`、`GET /api/writeback/runs` |
+| **长期跟踪台账（`portfolio-tracker`）** | `backend/ai_desk/portfolio_tracker.py`（`run_track_cli`、`build_tracking_radar_summary`、`run_price_watch`、`run_earnings_sentinel`）、`skills/portfolio-tracker/SKILL.md` | `ai-desk track --help`、`GET /api/desk/tracking/summary` |
+| **知识闭环与调度器** | `backend/ai_desk/knowledge_cards.py`（`build_wiki_cards`）、`backend/ai_desk/inbox_triage.py`（`triage_inbox_document`）、`backend/ai_desk/loop_scheduler.py`（`LoopSchedulerManager`） | `ai-desk loop --help`、`GET /api/loop/scheduler`、`GET /api/wiki/{id}/cards` |
+| **统一可观测日志** | `backend/ai_desk/desk_logger.py`（`emit_service_event`、`emit_run_event`、`read_step_log`、`append_runs_index`） | `ai-desk logs --help`、`GET /api/logs/recent`、`GET /api/research/runs/{id}/events` |
+| **OKF 元数据与 Wiki 活跃度** | `backend/ai_desk/wiki_metadata.py`（`compute_trust_tier`、`compute_freshness`）、`backend/ai_desk/wiki_activity.py`（`collect_wiki_activity`） | `ai-desk wiki verify --help`、`GET /api/wikis/{id}/activity` |
+| **独立 PIT 回测子包（`packages/pit-backtest`）** | `packages/pit-backtest/README.md`、`packages/pit-backtest/src/pit_backtest/__init__.py` | `uv run --project packages/pit-backtest --frozen pit-backtest --help` |
 | **容器镜像、代理改写与部署脚本** | `Dockerfile`、`docker-compose.yml`、`docker/entrypoint.sh`、`docker/uv-shim.sh`、`scripts/deploy_mac.sh`、`scripts/build_docker_image.sh`、`scripts/migrate_to_invest_data.sh` | 各脚本 `--help`、`docker compose config` |
 | **可执行契约与回归用例（权威行为示例）** | `backend/tests/`（重点：`test_cli_service_interface.py`、`test_intent_and_research_runs.py`、`test_extensions_and_tracked_calendar.py`、`test_wiki_engine_and_playground.py`、`test_docker_packaging_scripts.py`） | `uv run pytest -q` |
 
@@ -41,7 +46,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsS "$BASE/o
   | python3 -c "import json,sys; print('\n'.join(sorted(json.load(sys.stdin)['paths'])))"
 
 # 3. 实时 CLI 参数契约（与 argparse 定义严格同步）
-for d in research inbox data wiki; do docker exec ai-desk ai-desk "$d" --help; done
+for d in research inbox data track loop logs wiki; do docker exec ai-desk ai-desk "$d" --help; done
 ```
 
 ## 快速开始
@@ -83,5 +88,6 @@ cd frontend && pnpm install --frozen-lockfile && pnpm test && pnpm build
 cd ..
 uv sync
 uv run pytest -q
+uv run --directory packages/pit-backtest --frozen pytest -q
 uv run ai-desk --host 127.0.0.1 --port 8785
 ```
