@@ -14,12 +14,15 @@ from .inbox_store import InboxStore
 from .inbox_triage import infer_topic_cluster, triage_inbox_document
 from .llm import complete_llm_prompt
 from .nightly_curator import run_nightly_curation
+from .primary_watch import run_primary_watch
 from .rag_context import collect_federated_citations, collect_wiki_citations
 from .wiki_index import WikiIndexManager, WikiIndexSnapshot
 
 logger = logging.getLogger(__name__)
 
-VALID_JOB_KEYS = ("daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan")
+VALID_JOB_KEYS = ("daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan", "primary_watch")
+SCHEDULE_FAILURE_COOLDOWN_MIN = 30
+SCHEDULE_MAX_DAILY_RETRIES = 3
 
 
 def _parse_iso_dt(raw: str) -> datetime | None:
@@ -209,8 +212,38 @@ class LoopSchedulerManager:
         except Exception:
             return False
 
+    def _should_backoff_scheduled_job(
+        self,
+        job_key: str,
+        today_str: str,
+        cur: datetime,
+    ) -> bool:
+        """Prevent tight 60s retry storms when a scheduled job fails without advancing last_run_date."""
+        try:
+            recent = self.store.list_loop_job_runs(job_key=job_key, limit=20)
+        except Exception:
+            return False
+        today_sched_errors = [
+            r
+            for r in recent
+            if str(r.get("run_date") or "") == today_str
+            and str(r.get("trigger") or "") == "schedule"
+            and str(r.get("status") or "") == "error"
+        ]
+        if not today_sched_errors:
+            return False
+        if len(today_sched_errors) >= SCHEDULE_MAX_DAILY_RETRIES:
+            return True
+        latest_ts = _parse_iso_dt(
+            str(today_sched_errors[0].get("finished_at") or today_sched_errors[0].get("started_at") or "")
+        )
+        if latest_ts is None:
+            return False
+        cur_utc = cur.astimezone(timezone.utc)
+        return (cur_utc - latest_ts) < timedelta(minutes=SCHEDULE_FAILURE_COOLDOWN_MIN)
+
     async def tick_once(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Evaluate scheduled jobs for current local time; strictly enforces daily watermark."""
+        """Evaluate scheduled jobs for current local time; strictly enforces daily watermark and failure backoff."""
         prefs = self.store.get_loop_scheduler_prefs()
         if not prefs.get("enabled"):
             return []
@@ -229,6 +262,8 @@ class LoopSchedulerManager:
             if cur_hhmm < target_time:
                 continue
             if str(job_cfg.get("last_run_date") or "") == today_str:
+                continue
+            if self._should_backoff_scheduled_job(job_key, today_str, cur):
                 continue
             run_rec = await self.run_job(job_key, trigger="schedule", now=cur)
             executed.append(run_rec)
@@ -264,6 +299,7 @@ class LoopSchedulerManager:
         *,
         trigger: str = "manual",
         now: datetime | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         if job_key not in VALID_JOB_KEYS:
             raise ValueError(f"Unknown loop job: {job_key}")
@@ -280,20 +316,37 @@ class LoopSchedulerManager:
                     res = await self._run_nightly_curate(prefs, trigger)
                 elif job_key == "cluster_mature":
                     res = await self._run_cluster_mature(prefs, today_str)
+                elif job_key == "primary_watch":
+                    res = await self._run_primary_watch(prefs, today_str, dry_run=dry_run)
                 else:
                     res = await self._run_conflict_scan(prefs, today_str)
 
-                self.store.save_loop_scheduler_prefs(
-                    {"jobs": {job_key: {"last_run_date": today_str}}}
-                )
+                job_status = str(res.get("status") or "done")
+                advance_date = bool(res.get("advance_run_date", True)) and not dry_run
+                if advance_date:
+                    self.store.save_loop_scheduler_prefs(
+                        {"jobs": {job_key: {"last_run_date": today_str}}}
+                    )
+                err_text = ""
+                errs = res.get("errors") or []
+                if isinstance(errs, list) and errs:
+                    err_text = "; ".join(
+                        f"{e.get('code', 'ERR')}:{e.get('message', '')}"
+                        for e in errs[:5]
+                        if isinstance(e, dict)
+                    )[:400]
+                run_summary = str(res["summary"])
+                if dry_run and not run_summary.startswith("[dry-run]"):
+                    run_summary = f"[dry-run] {run_summary}"
                 return self.store.create_loop_job_run(
                     job_key=job_key,
                     trigger=trigger,
                     run_date=today_str,
-                    status="done",
-                    summary=res["summary"],
-                    created_count=res["created_count"],
+                    status=job_status,
+                    summary=run_summary,
+                    created_count=0 if dry_run else res["created_count"],
                     items=res["items"],
+                    error=err_text,
                     started_at=started_at,
                 )
             except Exception as exc:
@@ -309,6 +362,28 @@ class LoopSchedulerManager:
                     error=str(exc)[:400],
                     started_at=started_at,
                 )
+
+    async def _run_primary_watch(
+        self,
+        prefs: dict[str, Any],
+        today_str: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        job_cfg = (prefs.get("jobs") or {}).get("primary_watch") or {}
+        target_wiki_id = str(prefs.get("target_wiki_id") or "yapex_ob")
+        return await run_primary_watch(
+            self.settings,
+            self.store,
+            self.inbox,
+            self.index_mgr,
+            job_cfg=job_cfg,
+            target_wiki_id=target_wiki_id,
+            dry_run=dry_run,
+            today=today_str,
+            summary_llm_fn=self.llm_fn,
+            triage_fn=self._best_effort_triage,
+        )
 
     async def _best_effort_triage(self, doc_id: str, wiki_id: str) -> None:
         if not doc_id:

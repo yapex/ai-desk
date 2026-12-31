@@ -121,6 +121,9 @@ const SAMPLE_CARDS: KnowledgeCardItemData[] = [
 ]
 
 test('classifyInboxChannel recognizes explicit loop_channel and fallback hints', () => {
+  assert.equal(classifyInboxChannel(makeDoc({ ingest_meta: { loop_channel: 'primary_watch' } })), 'primary_watch')
+  assert.equal(classifyInboxChannel(makeDoc({ source_hint: '一手信息追踪' })), 'primary_watch')
+  assert.equal(classifyInboxChannel(makeDoc({ title: '[一手追踪] 腾讯控股（00700.HK）· 2026-12-31' })), 'primary_watch')
   assert.equal(classifyInboxChannel(makeDoc({ ingest_meta: { loop_channel: 'sprout' } })), 'sprout')
   assert.equal(classifyInboxChannel(makeDoc({ source_hint: '聚类催熟' })), 'mature')
   assert.equal(classifyInboxChannel(makeDoc({ source_hint: '夜间自动沉淀' })), 'curate')
@@ -133,8 +136,10 @@ test('filterInboxDocsByChannel filters accurately', () => {
     makeDoc({ doc_id: 'a', ingest_meta: { loop_channel: 'sprout' } }),
     makeDoc({ doc_id: 'b', source_hint: '夜间自动沉淀' }),
     makeDoc({ doc_id: 'c', title: '普通文章' }),
+    makeDoc({ doc_id: 'p', ingest_meta: { loop_channel: 'primary_watch' } }),
   ]
-  assert.equal(filterInboxDocsByChannel(docs, 'all').length, 3)
+  assert.equal(filterInboxDocsByChannel(docs, 'all').length, 4)
+  assert.deepEqual(filterInboxDocsByChannel(docs, 'primary_watch').map((d) => d.doc_id), ['p'])
   assert.deepEqual(filterInboxDocsByChannel(docs, 'sprout').map((d) => d.doc_id), ['a'])
   assert.deepEqual(filterInboxDocsByChannel(docs, 'curate').map((d) => d.doc_id), ['b'])
   assert.deepEqual(filterInboxDocsByChannel(docs, 'external').map((d) => d.doc_id), ['c'])
@@ -150,6 +155,7 @@ test('format badges and labels return concise Chinese descriptions', () => {
   assert.match(formatLoopJobLabel('daily_sprout'), /发芽/)
   assert.match(formatLoopJobLabel('cluster_mature'), /催熟/)
   assert.match(formatLoopJobLabel('conflict_scan'), /冲突/)
+  assert.match(formatLoopJobLabel('primary_watch'), /一手信息追踪/)
 })
 
 test('filterAndSortCards and computeClusterSummary exclude dismissed when active', () => {

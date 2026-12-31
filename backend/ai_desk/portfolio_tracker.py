@@ -10,6 +10,7 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote as url_quote
 
 import httpx
 
@@ -116,6 +117,7 @@ def resolve_tracked_company(store: DeskStore, query: str) -> dict[str, Any] | No
         if hit is not None:
             return hit
     key_up = key.upper()
+    canon_up = (canon or "").upper()
     key_digits = "".join(ch for ch in key if ch.isdigit())
     for row in store.list_tracked_companies(include_disabled=True):
         if row["name"] == key:
@@ -123,6 +125,9 @@ def resolve_tracked_company(store: DeskStore, query: str) -> dict[str, Any] | No
         if row["symbol"].upper() == key_up:
             return row
         if row["canonical_code"].upper() == key_up:
+            return row
+        aliases = [str(a).strip().upper() for a in (row.get("alias_codes") or []) if str(a).strip()]
+        if key_up in aliases or (canon_up and canon_up in aliases):
             return row
         if key_digits and row["symbol"].split(".")[0] == key_digits and len(key_digits) >= 5:
             return row
@@ -1190,6 +1195,15 @@ def run_track_cli(argv: list[str], *, http_client: Any | None = None) -> int:
     sp = sub.add_parser("earnings-sentinel", help="Scan enabled companies for earnings notice keywords")
     sp.add_argument("--company", default=None)
 
+    sp = sub.add_parser("sync-pool", help="Discover trio companies from 3 sources and sync to tracked_companies")
+    sp.add_argument("--dry-run", action="store_true", help="Preview discovered pool without writing SQLite")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser("policy", help="Set primary_watch policy (auto|pinned|muted) for a tracked company")
+    sp.add_argument("company")
+    sp.add_argument("policy", choices=["auto", "pinned", "muted"])
+    sp.add_argument("--json", action="store_true", dest="as_json")
+
     args = p.parse_args(argv)
     cmd = args.subcmd
 
@@ -1269,6 +1283,30 @@ def run_track_cli(argv: list[str], *, http_client: Any | None = None) -> int:
                 hits = run_earnings_sentinel(cfg, store, company=args.company)
                 print(json.dumps(hits, ensure_ascii=False))
                 return 0
+            if cmd == "sync-pool":
+                from .primary_watch_pool import sync_primary_watch_pool
+
+                res = sync_primary_watch_pool(cfg, store, dry_run=bool(args.dry_run))
+                _emit_cli(
+                    res,
+                    as_json=args.as_json,
+                    summary=(
+                        f"✅ 公司池同步{'（dry-run）' if args.dry_run else ''}：发现 {len(res['discovered'])} 家，"
+                        f"新增 {len(res['added'])}，更新 {len(res['updated'])}，忽略 muted {len(res['skipped_muted'])}，"
+                        f"未映射 {len(res['unmapped'])}"
+                    ),
+                )
+                return 0
+            if cmd == "policy":
+                co = _require_company(store, args.company)
+                item = store.upsert_tracked_company(
+                    canonical_code=co["canonical_code"],
+                    symbol=co["symbol"],
+                    watch_policy=args.policy,
+                    source="manual",
+                )
+                _emit_cli({"item": item}, as_json=args.as_json, summary=f"✅ {item['name']} watch_policy → {args.policy}")
+                return 0
 
         # HTTP thin-client mode
         server = (args.server or os.environ.get("AI_DESK_URL") or DEFAULT_SERVER_URL).strip().rstrip("/")
@@ -1281,15 +1319,15 @@ def run_track_cli(argv: list[str], *, http_client: Any | None = None) -> int:
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ 已添加 {item['name']}（{item['tier']}, {item['canonical_code']}）")
                 return 0
             if cmd in ("on", "off"):
-                data = _check_http(client.patch(f"/api/desk/tracked/{args.company}", json={"tracking_enabled": cmd == "on"}))
+                data = _check_http(client.patch(f"/api/desk/tracked/{url_quote(args.company, safe='')}", json={"tracking_enabled": cmd == "on"}))
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ {data['item']['name']} 跟踪已{'开启' if cmd == 'on' else '关闭（frozen）'}")
                 return 0
             if cmd == "tier":
-                data = _check_http(client.patch(f"/api/desk/tracked/{args.company}", json={"tier": args.tier}))
+                data = _check_http(client.patch(f"/api/desk/tracked/{url_quote(args.company, safe='')}", json={"tier": args.tier}))
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ {data['item']['name']} tier → {args.tier}")
                 return 0
             if cmd == "calendar":
-                data = _check_http(client.patch(f"/api/desk/tracked/{args.company}", json={"next_report_date": args.next, "next_period": args.period, "notes": args.source}))
+                data = _check_http(client.patch(f"/api/desk/tracked/{url_quote(args.company, safe='')}", json={"next_report_date": args.next, "next_period": args.period, "notes": args.source}))
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ {data['item']['name']} 财报日历 → {args.period} @ {args.next}")
                 return 0
             if cmd == "add":
@@ -1358,6 +1396,22 @@ def run_track_cli(argv: list[str], *, http_client: Any | None = None) -> int:
                 body = {"company": args.company} if args.company else {}
                 data = _check_http(client.post("/api/desk/tracking/earnings-sentinel", json=body))
                 print(json.dumps(data.get("hits") or {}, ensure_ascii=False))
+                return 0
+            if cmd == "sync-pool":
+                data = _check_http(client.post("/api/desk/tracked/sync-pool", json={"dry_run": bool(args.dry_run)}))
+                _emit_cli(
+                    data,
+                    as_json=args.as_json,
+                    summary=(
+                        f"✅ 公司池同步{'（dry-run）' if args.dry_run else ''}：发现 {len(data.get('discovered') or [])} 家，"
+                        f"新增 {len(data.get('added') or [])}，更新 {len(data.get('updated') or [])}，"
+                        f"忽略 muted {len(data.get('skipped_muted') or [])}，未映射 {len(data.get('unmapped') or [])}"
+                    ),
+                )
+                return 0
+            if cmd == "policy":
+                data = _check_http(client.patch(f"/api/desk/tracked/{url_quote(args.company, safe='')}", json={"watch_policy": args.policy}))
+                _emit_cli(data, as_json=args.as_json, summary=f"✅ {data['item']['name']} watch_policy → {args.policy}")
                 return 0
         finally:
             if owns:

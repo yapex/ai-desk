@@ -278,6 +278,8 @@ CREATE TABLE IF NOT EXISTS tracked_companies (
     currency TEXT NOT NULL DEFAULT '',
     tier TEXT NOT NULL DEFAULT '观察',
     tracking_enabled INTEGER NOT NULL DEFAULT 1,
+    watch_policy TEXT NOT NULL DEFAULT 'auto',
+    alias_codes_json TEXT NOT NULL DEFAULT '[]',
     added_at TEXT NOT NULL DEFAULT '',
     frozen_since TEXT NOT NULL DEFAULT '',
     next_report_date TEXT NOT NULL DEFAULT '',
@@ -361,6 +363,38 @@ CREATE TABLE IF NOT EXISTS vic_item_states (
     ai_model TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS primary_watch_watermarks (
+    canonical_code TEXT NOT NULL,
+    source_layer TEXT NOT NULL,
+    last_event_date TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT NOT NULL DEFAULT '',
+    last_status TEXT NOT NULL DEFAULT 'ok',
+    last_error TEXT NOT NULL DEFAULT '',
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (canonical_code, source_layer)
+);
+
+CREATE TABLE IF NOT EXISTS primary_watch_seen (
+    id TEXT PRIMARY KEY,
+    canonical_code TEXT NOT NULL,
+    source_layer TEXT NOT NULL,
+    url_hash TEXT NOT NULL DEFAULT '',
+    title_hash TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL DEFAULT '',
+    inbox_doc_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pw_seen_url
+ON primary_watch_seen(canonical_code, url_hash);
+
+CREATE INDEX IF NOT EXISTS idx_pw_seen_title
+ON primary_watch_seen(canonical_code, title_hash);
 """
 
 
@@ -2716,6 +2750,15 @@ class DeskStore:
     @staticmethod
     def _serialize_tracked_company(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         r = dict(row)
+        raw_aliases = r.get("alias_codes_json") or "[]"
+        try:
+            aliases_parsed = json.loads(raw_aliases) if isinstance(raw_aliases, str) else raw_aliases
+            alias_codes = [str(x).strip() for x in aliases_parsed if str(x).strip()] if isinstance(aliases_parsed, list) else []
+        except (TypeError, json.JSONDecodeError):
+            alias_codes = []
+        raw_policy = str(r.get("watch_policy") or "auto").strip().lower()
+        if raw_policy not in ("auto", "pinned", "muted"):
+            raw_policy = "auto"
         return {
             "canonical_code": str(r.get("canonical_code") or ""),
             "symbol": str(r.get("symbol") or ""),
@@ -2724,6 +2767,8 @@ class DeskStore:
             "currency": str(r.get("currency") or ""),
             "tier": str(r.get("tier") or "观察"),
             "tracking_enabled": bool(r.get("tracking_enabled", 1)),
+            "watch_policy": raw_policy,
+            "alias_codes": alias_codes,
             "added_at": str(r.get("added_at") or ""),
             "frozen_since": str(r.get("frozen_since") or ""),
             "next_report_date": str(r.get("next_report_date") or ""),
@@ -2769,6 +2814,8 @@ class DeskStore:
         currency: str | None = None,
         tier: str | None = None,
         tracking_enabled: bool | None = None,
+        watch_policy: str | None = None,
+        alias_codes: list[str] | None = None,
         added_at: str | None = None,
         frozen_since: str | None = None,
         next_report_date: str | None = None,
@@ -2781,6 +2828,11 @@ class DeskStore:
         code = (canonical_code or "").strip()
         if not code:
             raise ValueError("canonical_code 不能为空")
+        clean_policy: str | None = None
+        if watch_policy is not None:
+            clean_policy = watch_policy.strip().lower()
+            if clean_policy not in ("auto", "pinned", "muted"):
+                raise ValueError(f"watch_policy 必须是 auto/pinned/muted，收到: {watch_policy!r}")
         now = utc_now_iso()
         today_str = now[:10]
         is_auto = source == "auto_research"
@@ -2801,6 +2853,21 @@ class DeskStore:
                 )
                 eff_tier = ex.get("tier") if (is_auto or tier is None) else (tier.strip() or "观察")
                 eff_enabled = int(ex.get("tracking_enabled", 1)) if (is_auto or tracking_enabled is None) else int(bool(tracking_enabled))
+                ex_policy = str(ex.get("watch_policy") or "auto").strip().lower()
+                if ex_policy not in ("auto", "pinned", "muted"):
+                    ex_policy = "auto"
+                eff_policy = ex_policy if (is_auto or clean_policy is None) else clean_policy
+                try:
+                    ex_aliases = json.loads(ex.get("alias_codes_json") or "[]")
+                    if not isinstance(ex_aliases, list):
+                        ex_aliases = []
+                except (TypeError, json.JSONDecodeError):
+                    ex_aliases = []
+                if alias_codes is None:
+                    eff_aliases = [str(x).strip() for x in ex_aliases if str(x).strip() and str(x).strip() != code]
+                else:
+                    eff_aliases = list(dict.fromkeys(str(x).strip() for x in alias_codes if str(x).strip() and str(x).strip() != code))
+                eff_aliases_json = json.dumps(eff_aliases, ensure_ascii=False)
                 eff_added_at = (
                     added_at.strip()[:10]
                     if (added_at is not None and added_at.strip())
@@ -2830,6 +2897,7 @@ class DeskStore:
                     """
                     UPDATE tracked_companies
                     SET symbol = ?, name = ?, market = ?, currency = ?, tier = ?, tracking_enabled = ?,
+                        watch_policy = ?, alias_codes_json = ?,
                         added_at = ?, frozen_since = ?,
                         next_report_date = ?, next_period = ?, last_analyzed_period = ?,
                         last_analyzed_at = ?, source = ?, notes = ?, updated_at = ?
@@ -2842,6 +2910,8 @@ class DeskStore:
                         eff_currency,
                         eff_tier,
                         eff_enabled,
+                        eff_policy,
+                        eff_aliases_json,
                         eff_added_at,
                         eff_frozen_since,
                         eff_next_date,
@@ -2861,6 +2931,9 @@ class DeskStore:
                 eff_currency = (currency or "").strip().upper()
                 eff_tier = (tier or "观察").strip() or "观察"
                 eff_enabled = 1 if tracking_enabled is None else int(bool(tracking_enabled))
+                eff_policy = clean_policy or "auto"
+                eff_aliases = list(dict.fromkeys(str(x).strip() for x in (alias_codes or []) if str(x).strip() and str(x).strip() != code))
+                eff_aliases_json = json.dumps(eff_aliases, ensure_ascii=False)
                 eff_added_at = (added_at or "").strip()[:10] or today_str
                 eff_frozen_since = (
                     (frozen_since or "").strip()[:10]
@@ -2871,10 +2944,11 @@ class DeskStore:
                     """
                     INSERT INTO tracked_companies (
                         canonical_code, symbol, name, market, currency, tier, tracking_enabled,
+                        watch_policy, alias_codes_json,
                         added_at, frozen_since,
                         next_report_date, next_period, last_analyzed_period, last_analyzed_at,
                         source, notes, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         code,
@@ -2884,6 +2958,8 @@ class DeskStore:
                         eff_currency,
                         eff_tier,
                         eff_enabled,
+                        eff_policy,
+                        eff_aliases_json,
                         eff_added_at,
                         eff_frozen_since,
                         (next_report_date or "").strip()[:10],
@@ -2912,6 +2988,272 @@ class DeskStore:
                 (code,),
             )
             return cur.rowcount > 0
+
+    # ---------- Primary Watch Watermarks & Seen Fingerprints (Migration v12) ----------
+
+    @staticmethod
+    def _serialize_primary_watch_watermark(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        return {
+            "canonical_code": str(r.get("canonical_code") or ""),
+            "source_layer": str(r.get("source_layer") or ""),
+            "last_event_date": str(r.get("last_event_date") or ""),
+            "last_checked_at": str(r.get("last_checked_at") or ""),
+            "last_status": str(r.get("last_status") or "ok"),
+            "last_error": str(r.get("last_error") or ""),
+            "consecutive_failures": int(r.get("consecutive_failures") or 0),
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+
+    def get_primary_watch_watermark(
+        self,
+        canonical_code: str,
+        source_layer: str,
+    ) -> dict[str, Any] | None:
+        code = (canonical_code or "").strip()
+        layer = (source_layer or "").strip()
+        if not code or not layer:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM primary_watch_watermarks
+                WHERE canonical_code = ? AND source_layer = ?
+                """,
+                (code, layer),
+            ).fetchone()
+        return self._serialize_primary_watch_watermark(row) if row is not None else None
+
+    def list_primary_watch_watermarks(
+        self,
+        canonical_code: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            if canonical_code and canonical_code.strip():
+                rows = conn.execute(
+                    """
+                    SELECT * FROM primary_watch_watermarks
+                    WHERE canonical_code = ?
+                    ORDER BY source_layer ASC
+                    """,
+                    (canonical_code.strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM primary_watch_watermarks
+                    ORDER BY canonical_code ASC, source_layer ASC
+                    """
+                ).fetchall()
+        return [self._serialize_primary_watch_watermark(r) for r in rows]
+
+    def upsert_primary_watch_watermark(
+        self,
+        canonical_code: str,
+        source_layer: str,
+        *,
+        last_event_date: str | None = None,
+        last_checked_at: str | None = None,
+        last_status: str = "ok",
+        last_error: str = "",
+        reset_failures: bool = False,
+        increment_failures: bool = False,
+    ) -> dict[str, Any]:
+        code = (canonical_code or "").strip()
+        layer = (source_layer or "").strip()
+        if not code or not layer:
+            raise ValueError("canonical_code 和 source_layer 不能为空")
+        now = utc_now_iso()
+        eff_status = "error" if (last_status or "").strip().lower() == "error" else "ok"
+        with self._lock, self._conn() as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM primary_watch_watermarks
+                WHERE canonical_code = ? AND source_layer = ?
+                """,
+                (code, layer),
+            ).fetchone()
+            if existing is not None:
+                ex = dict(existing)
+                prev_event_date = str(ex.get("last_event_date") or "").strip()[:10]
+                cand_event_date = (
+                    last_event_date.strip()[:10]
+                    if (last_event_date is not None and last_event_date.strip())
+                    else ""
+                )
+                # Strictly monotonic watermark advancement: never regress backward
+                if cand_event_date and prev_event_date:
+                    eff_event_date = max(prev_event_date, cand_event_date)
+                else:
+                    eff_event_date = cand_event_date or prev_event_date
+                eff_checked = (
+                    last_checked_at.strip()
+                    if (last_checked_at is not None and last_checked_at.strip())
+                    else now
+                )
+                prev_fail = int(ex.get("consecutive_failures") or 0)
+                if reset_failures:
+                    eff_fail = 0
+                elif increment_failures:
+                    eff_fail = prev_fail + 1
+                else:
+                    eff_fail = prev_fail
+                conn.execute(
+                    """
+                    UPDATE primary_watch_watermarks
+                    SET last_event_date = ?, last_checked_at = ?, last_status = ?,
+                        last_error = ?, consecutive_failures = ?, updated_at = ?
+                    WHERE canonical_code = ? AND source_layer = ?
+                    """,
+                    (
+                        eff_event_date,
+                        eff_checked,
+                        eff_status,
+                        (last_error or "").strip()[:400],
+                        eff_fail,
+                        now,
+                        code,
+                        layer,
+                    ),
+                )
+            else:
+                eff_event_date = (last_event_date or "").strip()[:10]
+                eff_checked = (last_checked_at or "").strip() or now
+                eff_fail = 1 if increment_failures else 0
+                conn.execute(
+                    """
+                    INSERT INTO primary_watch_watermarks (
+                        canonical_code, source_layer, last_event_date, last_checked_at,
+                        last_status, last_error, consecutive_failures, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        code,
+                        layer,
+                        eff_event_date,
+                        eff_checked,
+                        eff_status,
+                        (last_error or "").strip()[:400],
+                        eff_fail,
+                        now,
+                    ),
+                )
+            row = conn.execute(
+                """
+                SELECT * FROM primary_watch_watermarks
+                WHERE canonical_code = ? AND source_layer = ?
+                """,
+                (code, layer),
+            ).fetchone()
+        return self._serialize_primary_watch_watermark(row)
+
+    def is_primary_watch_seen(
+        self,
+        canonical_code: str,
+        *,
+        url_hash: str = "",
+        title_hash: str = "",
+    ) -> bool:
+        code = (canonical_code or "").strip()
+        uh = (url_hash or "").strip()
+        th = (title_hash or "").strip()
+        if not code or (not uh and not th):
+            return False
+        with self._lock, self._conn() as conn:
+            if uh:
+                row = conn.execute(
+                    "SELECT 1 FROM primary_watch_seen WHERE canonical_code = ? AND url_hash = ? LIMIT 1",
+                    (code, uh),
+                ).fetchone()
+                if row is not None:
+                    return True
+            if th:
+                row = conn.execute(
+                    "SELECT 1 FROM primary_watch_seen WHERE canonical_code = ? AND title_hash = ? LIMIT 1",
+                    (code, th),
+                ).fetchone()
+                if row is not None:
+                    return True
+        return False
+
+    def record_primary_watch_seen(
+        self,
+        *,
+        canonical_code: str,
+        source_layer: str,
+        url_hash: str = "",
+        title_hash: str = "",
+        published_at: str = "",
+        title: str = "",
+        url: str = "",
+        event_type: str = "",
+        inbox_doc_id: str = "",
+    ) -> dict[str, Any]:
+        code = (canonical_code or "").strip()
+        layer = (source_layer or "").strip()
+        if not code or not layer:
+            raise ValueError("canonical_code 和 source_layer 不能为空")
+        now = utc_now_iso()
+        rec_id = f"pws_{uuid.uuid4().hex[:12]}"
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO primary_watch_seen (
+                    id, canonical_code, source_layer, url_hash, title_hash,
+                    published_at, title, url, event_type, inbox_doc_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec_id,
+                    code,
+                    layer,
+                    (url_hash or "").strip(),
+                    (title_hash or "").strip(),
+                    (published_at or "").strip()[:10],
+                    (title or "").strip()[:300],
+                    (url or "").strip()[:500],
+                    (event_type or "").strip()[:40],
+                    (inbox_doc_id or "").strip(),
+                    now,
+                ),
+            )
+        return {
+            "id": rec_id,
+            "canonical_code": code,
+            "source_layer": layer,
+            "url_hash": (url_hash or "").strip(),
+            "title_hash": (title_hash or "").strip(),
+            "published_at": (published_at or "").strip()[:10],
+            "title": (title or "").strip()[:300],
+            "url": (url or "").strip()[:500],
+            "event_type": (event_type or "").strip()[:40],
+            "inbox_doc_id": (inbox_doc_id or "").strip(),
+            "created_at": now,
+        }
+
+    def list_primary_watch_seen(
+        self,
+        canonical_code: str | None = None,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        eff_limit = max(1, min(int(limit), 500))
+        with self._lock, self._conn() as conn:
+            if canonical_code and canonical_code.strip():
+                rows = conn.execute(
+                    """
+                    SELECT * FROM primary_watch_seen
+                    WHERE canonical_code = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (canonical_code.strip(), eff_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM primary_watch_seen ORDER BY created_at DESC LIMIT ?",
+                    (eff_limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
 
     # ---------- Internalized Portfolio-Tracker Ledger (Items / Assumptions / Price Lines) ----------
 
@@ -3271,6 +3613,15 @@ class DeskStore:
                     "max_items": 2,
                     "last_run_date": "",
                 },
+                "primary_watch": {
+                    "enabled": False,
+                    "time": "08:00",
+                    "max_items": 6,
+                    "scope": "holdings",
+                    "enable_ir_web": True,
+                    "lookback_days": 7,
+                    "last_run_date": "",
+                },
             },
         }
 
@@ -3303,11 +3654,24 @@ class DeskStore:
                         default_cfg["time"] = f"{m.group(1)}:{m.group(2)}"
                 if "max_items" in patch:
                     try:
-                        default_cfg["max_items"] = max(1, min(int(patch["max_items"]), 20))
+                        max_cap = 50 if key == "primary_watch" else 20
+                        default_cfg["max_items"] = max(1, min(int(patch["max_items"]), max_cap))
                     except (TypeError, ValueError):
                         pass
                 if "last_run_date" in patch and isinstance(patch["last_run_date"], str):
                     default_cfg["last_run_date"] = patch["last_run_date"].strip()[:10]
+                if key == "primary_watch":
+                    if "scope" in patch and isinstance(patch["scope"], str):
+                        sc = patch["scope"].strip().lower()
+                        if sc in ("holdings", "all"):
+                            default_cfg["scope"] = sc
+                    if "enable_ir_web" in patch:
+                        default_cfg["enable_ir_web"] = bool(patch["enable_ir_web"])
+                    if "lookback_days" in patch:
+                        try:
+                            default_cfg["lookback_days"] = max(1, min(int(patch["lookback_days"]), 30))
+                        except (TypeError, ValueError):
+                            pass
         return base
 
     def get_loop_scheduler_prefs(self) -> dict[str, Any]:

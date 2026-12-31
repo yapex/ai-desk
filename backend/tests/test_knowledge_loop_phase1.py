@@ -107,7 +107,7 @@ def test_scheduler_defaults_disabled_and_inbox_channel_filters(
 
     prefs = store.get_loop_scheduler_prefs()
     assert prefs["enabled"] is False
-    assert set(prefs["jobs"].keys()) == {"daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan"}
+    assert set(prefs["jobs"].keys()) == {"daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan", "primary_watch"}
     for job_cfg in prefs["jobs"].values():
         assert job_cfg["enabled"] is False
 

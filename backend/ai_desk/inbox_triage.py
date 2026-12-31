@@ -13,7 +13,7 @@ from .llm import complete_llm_prompt
 from .rag_context import collect_federated_citations, collect_wiki_citations
 from .wiki_index import WikiIndexManager
 
-VALID_CHANNELS = ("sprout", "mature", "curate", "conflict", "external")
+VALID_CHANNELS = ("sprout", "mature", "curate", "conflict", "primary_watch", "external")
 
 _CLUSTER_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("护城河与竞争壁垒", ("护城河", "壁垒", "转换成本", "网络效应", "独占", "垄断", "moat", "竞争优势")),

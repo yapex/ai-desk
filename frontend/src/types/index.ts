@@ -1442,12 +1442,12 @@ export interface CuratorStatusResponse {
 
 // ---------- Knowledge OS v2.0 (Phase 1–3) ----------
 
-export type InboxChannel = 'sprout' | 'mature' | 'curate' | 'conflict' | 'external'
+export type InboxChannel = 'sprout' | 'mature' | 'curate' | 'conflict' | 'primary_watch' | 'external'
 export type TriageNovelty = 'incremental' | 'duplicate' | 'conflict'
 export type TriageRecommendedAction = 'merge_live' | 'new_concept' | 'keep_raw' | 'discard'
 export type KnowledgeCardKind = 'concept' | 'entity_verdict' | 'research' | 'topic_people' | 'unmined_spark'
 export type KnowledgeCardVerdict = 'normal' | 'useful' | 'dismissed'
-export type LoopJobKey = 'daily_sprout' | 'nightly_curate' | 'cluster_mature' | 'conflict_scan'
+export type LoopJobKey = 'daily_sprout' | 'nightly_curate' | 'cluster_mature' | 'conflict_scan' | 'primary_watch'
 
 export interface InboxChannelCounts {
   all: number
@@ -1455,6 +1455,7 @@ export interface InboxChannelCounts {
   mature: number
   curate: number
   conflict: number
+  primary_watch?: number
   external: number
 }
 
@@ -1567,6 +1568,9 @@ export interface LoopJobConfig {
   time: string
   max_items: number
   last_run_date: string
+  scope?: 'holdings' | 'all'
+  enable_ir_web?: boolean
+  lookback_days?: number
 }
 
 export interface LoopSchedulerPrefs {

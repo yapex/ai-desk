@@ -809,6 +809,7 @@ async def complete_llm_prompt(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     timeout: float = 120.0,
+    enable_web_search: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
@@ -820,6 +821,11 @@ async def complete_llm_prompt(
     eff_model = (model_override or profile.get("model") or "").strip()
 
     if protocol == "pi":
+        if enable_web_search:
+            raise LLMAPIError(
+                400,
+                "Pi 协议在 complete_llm_prompt 下禁用工具（no_tools=True），不支持联网搜索，禁止静默降级",
+            )
         provider = (profile.get("provider") or cfg.pi_provider).strip()
         model = eff_model or cfg.pi_model
         thinking = str(profile.get("reasoning_effort") or "low").strip()
@@ -895,6 +901,7 @@ async def complete_llm_prompt(
 
     if protocol == "gemini_dock":
         dock_url = (profile.get("base_url") or "").strip() or None
+        eff_timeout_min = max(0.5, float(timeout) / 60.0)
         if gemini_dock_ask_fn is not None:
             res = await gemini_dock_ask_fn(
                 settings=cfg,
@@ -904,6 +911,8 @@ async def complete_llm_prompt(
                 history=[],
                 model=eff_model or DEFAULT_GEMINI_DOCK_MODEL,
                 base_url=dock_url,
+                timeout_min=eff_timeout_min,
+                allow_web=bool(enable_web_search),
             )
         else:
             res = await ask_via_gemini_dock(
@@ -914,6 +923,8 @@ async def complete_llm_prompt(
                 history=[],
                 model=eff_model or DEFAULT_GEMINI_DOCK_MODEL,
                 base_url=dock_url,
+                timeout_min=eff_timeout_min,
+                allow_web=bool(enable_web_search),
                 transport=transport,
             )
         reply = str(res.get("reply") or "").strip()
@@ -930,6 +941,7 @@ async def complete_llm_prompt(
         temperature=temperature,
         max_tokens=max_tokens,
         timeout=timeout,
+        enable_web_search=enable_web_search,
         transport=transport,
     ):
         parts.append(delta)

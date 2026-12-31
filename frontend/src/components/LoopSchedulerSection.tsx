@@ -9,7 +9,13 @@ interface LoopSchedulerSectionProps {
   onMessage?: (msg: { text: string; isError?: boolean }) => void
 }
 
-const JOB_ORDER: LoopJobKey[] = ['daily_sprout', 'nightly_curate', 'cluster_mature', 'conflict_scan']
+const JOB_ORDER: LoopJobKey[] = [
+  'daily_sprout',
+  'nightly_curate',
+  'cluster_mature',
+  'conflict_scan',
+  'primary_watch',
+]
 
 export function LoopSchedulerSection({ wikis, onMessage }: LoopSchedulerSectionProps) {
   const [status, setStatus] = useState<LoopSchedulerStatusResponse | null>(null)
@@ -150,6 +156,14 @@ export function LoopSchedulerSection({ wikis, onMessage }: LoopSchedulerSectionP
                       className="accent-[var(--wd-accent)]"
                     />
                     <span>{formatLoopJobLabel(key)}</span>
+                    {key === 'primary_watch' && (
+                      <span
+                        className="rounded px-1.5 py-0.5 text-[10px] font-medium border"
+                        style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
+                      >
+                        {jcfg.scope === 'all' ? '全池' : '持仓'}
+                      </span>
+                    )}
                   </label>
                   <div className="flex flex-wrap items-center gap-2 text-[11px]">
                     <input
@@ -163,13 +177,14 @@ export function LoopSchedulerSection({ wikis, onMessage }: LoopSchedulerSectionP
                     <input
                       type="number"
                       min={1}
-                      max={20}
+                      max={key === 'primary_watch' ? 50 : 20}
                       value={jcfg.max_items}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const cap = key === 'primary_watch' ? 50 : 20
                         void handleUpdateJob(key, {
-                          max_items: Math.max(1, Math.min(20, Number(e.target.value) || 1)),
+                          max_items: Math.max(1, Math.min(cap, Number(e.target.value) || 1)),
                         })
-                      }
+                      }}
                       className="w-12 rounded border px-1.5 py-0.5 font-mono"
                       style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
                     />

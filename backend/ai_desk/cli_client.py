@@ -294,13 +294,27 @@ def _handle_inbox(args: argparse.Namespace, *, http_client: Any | None = None) -
             else:
                 raise RuntimeError("请提供 --file <路径|-> 或 --text <内容>")
 
+            ingest_meta_obj: dict[str, Any] | None = None
+            raw_meta = getattr(args, "ingest_meta", "") or ""
+            if raw_meta.strip():
+                try:
+                    parsed_meta = json.loads(raw_meta)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"--ingest-meta 不是合法 JSON: {exc}") from exc
+                if not isinstance(parsed_meta, dict):
+                    raise RuntimeError("--ingest-meta 必须是 JSON 对象")
+                ingest_meta_obj = parsed_meta
+
             payload = {
                 "content": content,
                 "format": fmt,
                 "title": title or None,
                 "source_key": args.source_key or None,
                 "source_hint": args.source_hint or "CLI 投递",
+                "auto_format": not bool(getattr(args, "no_auto_format", False)),
             }
+            if ingest_meta_obj is not None:
+                payload["ingest_meta"] = ingest_meta_obj
             data = _check_resp(client.post("/api/docs", json=payload))
             _emit(data, as_json=args.as_json, summary=f"已入收件箱 doc_id={data.get('doc_id')} title={data.get('title')}")
             return 0
@@ -358,7 +372,8 @@ def _handle_loop(args: argparse.Namespace, *, http_client: Any | None = None) ->
             )
             return 0
         if cmd == "run":
-            data = _check_resp(client.post(f"/api/loop/jobs/{args.job_key}/run"))
+            params = {"dry_run": "true"} if getattr(args, "dry_run", False) else {}
+            data = _check_resp(client.post(f"/api/loop/jobs/{args.job_key}/run", params=params))
             run = data.get("run") or {}
             _emit(
                 data,
@@ -494,7 +509,11 @@ def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
             sp_st.add_argument("--json", action="store_true", dest="as_json")
 
             sp_run = sub.add_parser("run", help="Trigger a loop job immediately")
-            sp_run.add_argument("job_key", choices=["daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan"])
+            sp_run.add_argument(
+                "job_key",
+                choices=["daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan", "primary_watch"],
+            )
+            sp_run.add_argument("--dry-run", action="store_true", help="Run without writing inbox docs or advancing watermarks")
             sp_run.add_argument("--server", default=None)
             sp_run.add_argument("--json", action="store_true", dest="as_json")
 
@@ -574,6 +593,8 @@ def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
             p_sub.add_argument("--source-key", default="")
             p_sub.add_argument("--source-hint", default="CLI 投递")
             p_sub.add_argument("--parse-mode", choices=["auto", "fast", "mineru"], default="auto")
+            p_sub.add_argument("--no-auto-format", action="store_true", help="Disable LLM auto-formatting on submit")
+            p_sub.add_argument("--ingest-meta", default="", help="Optional JSON object string for ingest_meta")
             p_sub.add_argument("--server", default=None)
             p_sub.add_argument("--json", action="store_true", dest="as_json")
 

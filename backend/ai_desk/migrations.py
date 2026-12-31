@@ -261,7 +261,57 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
         "qa_threads",
         lambda c: _migrate_v11_knowledge_loop(c),
     ),
+    (
+        12,
+        "primary_watch_tables",
+        "tracked_companies",
+        lambda c: _migrate_v12_primary_watch(c),
+    ),
 )
+
+
+def _migrate_v12_primary_watch(conn: sqlite3.Connection) -> None:
+    _ensure_columns(
+        conn,
+        "tracked_companies",
+        (
+            ("watch_policy", "TEXT NOT NULL DEFAULT 'auto'"),
+            ("alias_codes_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ),
+    )
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS primary_watch_watermarks (
+            canonical_code TEXT NOT NULL,
+            source_layer TEXT NOT NULL,
+            last_event_date TEXT NOT NULL DEFAULT '',
+            last_checked_at TEXT NOT NULL DEFAULT '',
+            last_status TEXT NOT NULL DEFAULT 'ok',
+            last_error TEXT NOT NULL DEFAULT '',
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (canonical_code, source_layer)
+        );
+
+        CREATE TABLE IF NOT EXISTS primary_watch_seen (
+            id TEXT PRIMARY KEY,
+            canonical_code TEXT NOT NULL,
+            source_layer TEXT NOT NULL,
+            url_hash TEXT NOT NULL DEFAULT '',
+            title_hash TEXT NOT NULL DEFAULT '',
+            published_at TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            event_type TEXT NOT NULL DEFAULT '',
+            inbox_doc_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pw_seen_url
+        ON primary_watch_seen(canonical_code, url_hash);
+        CREATE INDEX IF NOT EXISTS idx_pw_seen_title
+        ON primary_watch_seen(canonical_code, title_hash);
+        """
+    )
 
 
 def _migrate_v11_knowledge_loop(conn: sqlite3.Connection) -> None:
