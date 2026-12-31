@@ -684,9 +684,9 @@ export default function App() {
     async (
       text: string,
       extraCompany?: { symbol?: string; name?: string; period?: string; from_vic?: boolean }
-    ) => {
+    ): Promise<boolean> => {
       const q = text.trim()
-      if (!q && !extraCompany) return
+      if (!q && !extraCompany) return false
       setSubmittingIntent(true)
       try {
         const res = await api.classifyDeskIntent({
@@ -705,7 +705,7 @@ export default function App() {
           })
           setActiveTab('flow')
           setSidebarOpen(false)
-          return
+          return true
         }
       } catch {
         // Fallback to direct Q&A overlay if intent service errors
@@ -717,6 +717,7 @@ export default function App() {
       setPendingQuestion(q)
       setPendingAutoSubmit(Boolean(q))
       setModalMode('maximized')
+      return true
     },
     [activeWikiId]
   )
@@ -752,9 +753,7 @@ export default function App() {
   )
 
   const handleHomeSubmit = useCallback(
-    (text: string) => {
-      void submitNaturalLanguage(text)
-    },
+    (text: string): Promise<boolean> => submitNaturalLanguage(text),
     [submitNaturalLanguage]
   )
 

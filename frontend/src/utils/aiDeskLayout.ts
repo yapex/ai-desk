@@ -687,3 +687,18 @@ export function resolveQaErrorActions(
 
   return actions
 }
+
+/**
+ * Determine the next value of the home omnibox input after submitting a query.
+ * - Preserves current input if submission failed or was not accepted (`submitted === false`).
+ * - Clears input if submission succeeded and the user has not replaced the draft in-flight.
+ * - Preserves any newly typed draft if the user edited the input while intent routing ran.
+ */
+export function resolveHomeInputAfterSubmit(
+  currentInput: string,
+  submittedQuery: string,
+  submitted: boolean
+): string {
+  if (!submitted) return currentInput
+  return currentInput.trim() === submittedQuery.trim() ? '' : currentInput
+}

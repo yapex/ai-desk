@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ArrowRight,
   Bell,
@@ -17,7 +17,10 @@ import type {
   VicCatalogItem,
   VicOpportunityItem,
 } from '../types'
-import { computeAutoGrowHeight } from '../utils/aiDeskLayout'
+import {
+  computeAutoGrowHeight,
+  resolveHomeInputAfterSubmit,
+} from '../utils/aiDeskLayout'
 import { QuestionTankPanel } from './QuestionTankPanel'
 
 interface DeskHomeViewProps {
@@ -28,7 +31,7 @@ interface DeskHomeViewProps {
   needsOnboarding?: boolean
   onOpenOnboarding?: () => void
   onManageTracked?: () => void
-  onSubmitNaturalLanguage: (text: string) => void
+  onSubmitNaturalLanguage: (text: string) => void | boolean | Promise<void | boolean>
   onOpenRecentResearch: (item: RecentResearchItem) => void
   onOpenVicWorkbench: (initialIdeaId?: string) => void
   onConvertVicItem: (item: VicCatalogItem | VicOpportunityItem) => void
@@ -61,27 +64,47 @@ export function DeskHomeView({
   const [dockTab, setDockTab] = useState<'recent' | 'vic' | 'calendar' | 'relay' | 'questions'>('recent')
   const [dismissedAlerts, setDismissedAlerts] = useState<Record<string, boolean>>({})
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const submittingRef = useRef(false)
 
-  const handleSubmit = () => {
+  const syncTextareaHeight = (val: string) => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    const { height, overflowY } = computeAutoGrowHeight({
+      scrollHeight: el.scrollHeight,
+      minHeight: 52,
+      maxHeight: 168,
+      isEmpty: !val.trim(),
+    })
+    el.style.height = `${height}px`
+    el.style.overflowY = overflowY
+  }
+
+  useEffect(() => {
+    if (!input) {
+      syncTextareaHeight('')
+    }
+  }, [input])
+
+  const handleSubmit = async () => {
     const q = input.trim()
-    if (!q || submittingIntent) return
-    onSubmitNaturalLanguage(q)
+    if (!q || submittingIntent || submittingRef.current) return
+    submittingRef.current = true
+    let submitted = false
+    try {
+      const result = await onSubmitNaturalLanguage(q)
+      submitted = result !== false
+    } catch {
+      submitted = false
+    } finally {
+      submittingRef.current = false
+    }
+    setInput((prev) => resolveHomeInputAfterSubmit(prev, q, submitted))
   }
 
   const handleInputChange = (val: string) => {
     setInput(val)
-    const el = textareaRef.current
-    if (el) {
-      el.style.height = 'auto'
-      const { height, overflowY } = computeAutoGrowHeight({
-        scrollHeight: el.scrollHeight,
-        minHeight: 52,
-        maxHeight: 168,
-        isEmpty: !val.trim(),
-      })
-      el.style.height = `${height}px`
-      el.style.overflowY = overflowY
-    }
+    syncTextareaHeight(val)
   }
 
   const visibleAlerts = (radar?.earnings.explicit_alerts || []).filter(
@@ -143,7 +166,7 @@ export function DeskHomeView({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
-                handleSubmit()
+                void handleSubmit()
               }
             }}
             placeholder="问双库笔记、查巴菲特观点，或说「拆一下腾讯最新一期财报」「分析标普全球」…"
@@ -162,7 +185,7 @@ export function DeskHomeView({
             <button
               type="button"
               disabled={!input.trim() || submittingIntent}
-              onClick={handleSubmit}
+              onClick={() => void handleSubmit()}
               className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold text-white transition-opacity disabled:opacity-45"
               style={{ backgroundColor: 'var(--wd-accent)' }}
             >

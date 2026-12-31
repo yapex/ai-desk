@@ -12,6 +12,7 @@ import {
   resolveAiDeskPresentation,
   resolveCmdJAction,
   resolveDeskAutoScrollTarget,
+  resolveHomeInputAfterSubmit,
   resolveMobileFabState,
   resolveModalViewportBox,
   resolveQaErrorActions,
@@ -851,5 +852,31 @@ test('resolveModalViewportBox anchors fullscreen touch modal to visual viewport'
       cardHeightPx: null,
       cardMaxHeightPx: null,
     }
+  )
+})
+
+test('resolveHomeInputAfterSubmit clears submitted query and preserves failed or newly edited drafts', () => {
+  // Normal submit (Enter or button click) that opens floating modal clears the home input
+  assert.equal(
+    resolveHomeInputAfterSubmit('巴菲特怎么看苹果回购？', '巴菲特怎么看苹果回购？', true),
+    ''
+  )
+
+  // Trims surrounding whitespace when matching the submitted query
+  assert.equal(
+    resolveHomeInputAfterSubmit('  帮我查下茅台分红率  \n', '帮我查下茅台分红率', true),
+    ''
+  )
+
+  // Preserves input if submission failed or was rejected so user does not lose text
+  assert.equal(
+    resolveHomeInputAfterSubmit('未成功发送的任务描述', '未成功发送的任务描述', false),
+    '未成功发送的任务描述'
+  )
+
+  // Preserves a newly typed draft if the user edited the input while intent routing was in flight
+  assert.equal(
+    resolveHomeInputAfterSubmit('改问另一个问题', '旧问题', true),
+    '改问另一个问题'
   )
 })
