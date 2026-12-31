@@ -810,6 +810,25 @@ async def test_p0_3_scheduler_failure_backoff_and_daily_retry_cap(tmp_path: Path
     assert manual_rec["summary"].startswith("[dry-run]")
     assert manual_rec["created_count"] == 0
 
+    # P0-3b: Naive local datetime.now() must convert via system local tz to UTC so cooldown works in non-UTC (e.g. CST)
+    cfg2 = _make_settings(tmp_path / "naive_tz")
+    store2 = DeskStore(cfg2)
+    inbox2 = InboxStore(cfg2)
+    store2.save_loop_scheduler_prefs(
+        {
+            "enabled": True,
+            "jobs": {"primary_watch": {"enabled": True, "time": "00:00", "max_items": 6}},
+        }
+    )
+    mgr2 = LoopSchedulerManager(cfg2, store2, inbox2, index_mgr)
+    mgr2._run_primary_watch = _always_fail  # type: ignore[method-assign]
+    naive_now = datetime.now()
+    r_naive_1 = await mgr2.tick_once(now=naive_now)
+    assert len(r_naive_1) == 1 and r_naive_1[0]["status"] == "error"
+    # +1 minute with naive local datetime must hit the 30-min cooldown and NOT retry
+    r_naive_2 = await mgr2.tick_once(now=naive_now + timedelta(minutes=1))
+    assert r_naive_2 == []
+
 
 @pytest.mark.asyncio
 async def test_p1_1_2_3_4_5_regressions(tmp_path: Path) -> None:

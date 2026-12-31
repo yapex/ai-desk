@@ -239,7 +239,7 @@ class LoopSchedulerManager:
         )
         if latest_ts is None:
             return False
-        cur_utc = cur.astimezone(timezone.utc) if cur.tzinfo is not None else cur.replace(tzinfo=timezone.utc)
+        cur_utc = cur.astimezone(timezone.utc)
         return (cur_utc - latest_ts) < timedelta(minutes=SCHEDULE_FAILURE_COOLDOWN_MIN)
 
     async def tick_once(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
