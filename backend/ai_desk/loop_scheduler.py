@@ -14,12 +14,13 @@ from .inbox_store import InboxStore
 from .inbox_triage import infer_topic_cluster, triage_inbox_document
 from .llm import complete_llm_prompt
 from .nightly_curator import run_nightly_curation
+from .primary_watch import run_primary_watch
 from .rag_context import collect_federated_citations, collect_wiki_citations
 from .wiki_index import WikiIndexManager, WikiIndexSnapshot
 
 logger = logging.getLogger(__name__)
 
-VALID_JOB_KEYS = ("daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan")
+VALID_JOB_KEYS = ("daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan", "primary_watch")
 
 
 def _parse_iso_dt(raw: str) -> datetime | None:
@@ -264,6 +265,7 @@ class LoopSchedulerManager:
         *,
         trigger: str = "manual",
         now: datetime | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         if job_key not in VALID_JOB_KEYS:
             raise ValueError(f"Unknown loop job: {job_key}")
@@ -280,20 +282,34 @@ class LoopSchedulerManager:
                     res = await self._run_nightly_curate(prefs, trigger)
                 elif job_key == "cluster_mature":
                     res = await self._run_cluster_mature(prefs, today_str)
+                elif job_key == "primary_watch":
+                    res = await self._run_primary_watch(prefs, today_str, dry_run=dry_run)
                 else:
                     res = await self._run_conflict_scan(prefs, today_str)
 
-                self.store.save_loop_scheduler_prefs(
-                    {"jobs": {job_key: {"last_run_date": today_str}}}
-                )
+                job_status = str(res.get("status") or "done")
+                advance_date = bool(res.get("advance_run_date", True)) and not dry_run
+                if advance_date:
+                    self.store.save_loop_scheduler_prefs(
+                        {"jobs": {job_key: {"last_run_date": today_str}}}
+                    )
+                err_text = ""
+                errs = res.get("errors") or []
+                if isinstance(errs, list) and errs:
+                    err_text = "; ".join(
+                        f"{e.get('code', 'ERR')}:{e.get('message', '')}"
+                        for e in errs[:5]
+                        if isinstance(e, dict)
+                    )[:400]
                 return self.store.create_loop_job_run(
                     job_key=job_key,
                     trigger=trigger,
                     run_date=today_str,
-                    status="done",
+                    status=job_status,
                     summary=res["summary"],
                     created_count=res["created_count"],
                     items=res["items"],
+                    error=err_text,
                     started_at=started_at,
                 )
             except Exception as exc:
@@ -309,6 +325,28 @@ class LoopSchedulerManager:
                     error=str(exc)[:400],
                     started_at=started_at,
                 )
+
+    async def _run_primary_watch(
+        self,
+        prefs: dict[str, Any],
+        today_str: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        job_cfg = (prefs.get("jobs") or {}).get("primary_watch") or {}
+        target_wiki_id = str(prefs.get("target_wiki_id") or "yapex_ob")
+        return await run_primary_watch(
+            self.settings,
+            self.store,
+            self.inbox,
+            self.index_mgr,
+            job_cfg=job_cfg,
+            target_wiki_id=target_wiki_id,
+            dry_run=dry_run,
+            today=today_str,
+            summary_llm_fn=self.llm_fn,
+            triage_fn=self._best_effort_triage,
+        )
 
     async def _best_effort_triage(self, doc_id: str, wiki_id: str) -> None:
         if not doc_id:

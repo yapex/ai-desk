@@ -10,6 +10,7 @@ import type {
 
 export const INBOX_CHANNELS: { id: 'all' | InboxChannel; label: string; emoji: string }[] = [
   { id: 'all', label: '全部', emoji: '' },
+  { id: 'primary_watch', label: '一手追踪', emoji: '📡' },
   { id: 'sprout', label: '夜班发芽', emoji: '🌱' },
   { id: 'mature', label: '聚类催熟', emoji: '🧩' },
   { id: 'curate', label: '对话萃取', emoji: '💬' },
@@ -21,12 +22,20 @@ export function classifyInboxChannel(doc: InboxDoc): InboxChannel {
   const meta = doc.ingest_meta as Record<string, unknown> | null | undefined
   if (meta && typeof meta.loop_channel === 'string') {
     const ch = meta.loop_channel.trim().toLowerCase()
-    if (ch === 'sprout' || ch === 'mature' || ch === 'curate' || ch === 'conflict' || ch === 'external') {
+    if (
+      ch === 'sprout' ||
+      ch === 'mature' ||
+      ch === 'curate' ||
+      ch === 'conflict' ||
+      ch === 'primary_watch' ||
+      ch === 'external'
+    ) {
       return ch
     }
   }
   const hint = (doc.source_hint || '').trim()
   const title = (doc.title || '').trim()
+  if (hint.includes('一手信息追踪') || title.startsWith('[一手追踪]')) return 'primary_watch'
   if (hint.includes('夜班发芽') || hint.includes('本地发芽') || title.startsWith('[发芽]')) return 'sprout'
   if (hint.includes('聚类催熟') || hint.includes('概念催熟') || title.startsWith('[催熟]')) return 'mature'
   if (hint.includes('夜间自动沉淀') || hint.includes('对话萃取') || title.startsWith('[沉淀]')) return 'curate'
@@ -127,6 +136,8 @@ export function formatLoopJobLabel(jobKey: LoopJobKey | string): string {
       return '主题簇密度催熟'
     case 'conflict_scan':
       return '反驳舱冲突巡检'
+    case 'primary_watch':
+      return '关注公司一手信息追踪'
     default:
       return jobKey
   }

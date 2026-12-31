@@ -461,10 +461,12 @@ class InboxStore:
         meta = doc.get("ingest_meta")
         if isinstance(meta, dict):
             ch = str(meta.get("loop_channel") or "").strip().lower()
-            if ch in ("sprout", "mature", "curate", "conflict", "external"):
+            if ch in ("sprout", "mature", "curate", "conflict", "primary_watch", "external"):
                 return ch
         hint = str(doc.get("source_hint") or "").strip()
         title = str(doc.get("title") or "").strip()
+        if "一手信息追踪" in hint or title.startswith("[一手追踪]"):
+            return "primary_watch"
         if "夜班发芽" in hint or "本地发芽" in hint or title.startswith("[发芽]"):
             return "sprout"
         if "聚类催熟" in hint or "概念催熟" in hint or title.startswith("[催熟]"):
@@ -504,7 +506,7 @@ class InboxStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql_limit = (
             max(eff_limit, self.settings.inbox_retention_limit)
-            if ch_clean in ("sprout", "mature", "curate", "conflict", "external")
+            if ch_clean in ("sprout", "mature", "curate", "conflict", "primary_watch", "external")
             else eff_limit
         )
         params.append(sql_limit)
@@ -520,13 +522,21 @@ class InboxStore:
                 params,
             ).fetchall()
         docs = [self._serialize(r) for r in rows]
-        if ch_clean in ("sprout", "mature", "curate", "conflict", "external"):
+        if ch_clean in ("sprout", "mature", "curate", "conflict", "primary_watch", "external"):
             docs = [d for d in docs if self.classify_channel(d) == ch_clean][:eff_limit]
         return docs
 
     def count_by_channel(self, *, status: str = "pending") -> dict[str, int]:
         st_clean = (status or "pending").strip().lower()
-        counts = {"all": 0, "sprout": 0, "mature": 0, "curate": 0, "conflict": 0, "external": 0}
+        counts = {
+            "all": 0,
+            "sprout": 0,
+            "mature": 0,
+            "curate": 0,
+            "conflict": 0,
+            "primary_watch": 0,
+            "external": 0,
+        }
         with self._lock, self._connect() as con:
             if st_clean in VALID_REVIEW_STATUSES:
                 rows = con.execute(

@@ -40,6 +40,7 @@ _CURATED_ALIASES: list[tuple[str, str, tuple[str, ...]]] = [
     ("usNTDOY", "任天堂 (NTDOY)", ("任天堂", "nintendo", "ntdoy")),
     ("usTJX", "TJX (TJX)", ("tjx",)),
     ("usVIPS", "唯品会 (VIPS)", ("唯品会", "vips")),
+    ("usAPP", "AppLovin (APP)", ("applovin", "app")),
     ("hk09988", "阿里巴巴 (09988.HK)", ("阿里巴巴", "阿里", "alibaba", "09988")),
     ("hk03690", "美团 (03690.HK)", ("美团", "meituan", "03690")),
     ("hk09618", "京东 (09618.HK)", ("京东", "jd.com", "09618")),

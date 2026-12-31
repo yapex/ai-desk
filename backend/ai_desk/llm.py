@@ -809,6 +809,7 @@ async def complete_llm_prompt(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     timeout: float = 120.0,
+    enable_web_search: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
     t3_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     pi_ask_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
@@ -930,6 +931,7 @@ async def complete_llm_prompt(
         temperature=temperature,
         max_tokens=max_tokens,
         timeout=timeout,
+        enable_web_search=enable_web_search,
         transport=transport,
     ):
         parts.append(delta)

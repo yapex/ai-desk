@@ -87,6 +87,7 @@ from .portfolio_tracker import (
     upsert_assumption,
     upsert_price_lines,
 )
+from .primary_watch_pool import sync_primary_watch_pool
 from .gemini_dock_bridge import (
     DEFAULT_GEMINI_DOCK_MODEL,
     GeminiDockCancelConflictError,
@@ -407,9 +408,15 @@ class PatchTrackedCompanyRequest(BaseModel):
     currency: str | None = None
     tier: str | None = None
     tracking_enabled: bool | None = None
+    watch_policy: str | None = None
+    alias_codes: list[str] | None = None
     next_report_date: str | None = None
     next_period: str | None = None
     notes: str | None = None
+
+
+class SyncTrackedPoolRequest(BaseModel):
+    dry_run: bool = False
 
 
 class CreateTrackingItemRequest(BaseModel):
@@ -1390,10 +1397,10 @@ def create_app(
         return await get_loop_scheduler_status()
 
     @app.post("/api/loop/jobs/{job_key}/run")
-    async def trigger_loop_job(job_key: str) -> dict[str, Any]:
+    async def trigger_loop_job(job_key: str, dry_run: bool = False) -> dict[str, Any]:
         if job_key not in VALID_JOB_KEYS:
             raise HTTPException(status_code=400, detail=f"不支持的任务：{job_key}")
-        rec = await loop_scheduler.run_job(job_key, trigger="manual")
+        rec = await loop_scheduler.run_job(job_key, trigger="manual", dry_run=dry_run)
         return {"run": rec}
 
     @app.post("/api/loop/counter")
@@ -1690,24 +1697,34 @@ def create_app(
         )
         return {"item": item}
 
+    @app.post("/api/desk/tracked/sync-pool")
+    async def api_sync_tracked_pool(req: SyncTrackedPoolRequest | None = None) -> dict[str, Any]:
+        dry = bool(req.dry_run) if req is not None else False
+        return sync_primary_watch_pool(cfg, store, dry_run=dry)
+
     @app.patch("/api/desk/tracked/{code}")
     async def patch_tracked(code: str, req: PatchTrackedCompanyRequest) -> dict[str, Any]:
         existing = resolve_tracked_company(store, code)
         if existing is None:
             raise HTTPException(status_code=404, detail=f"未找到跟踪标的：{code}")
-        item = store.upsert_tracked_company(
-            canonical_code=existing["canonical_code"],
-            symbol=existing["symbol"],
-            name=req.name if req.name is not None else existing["name"],
-            market=existing["market"],
-            currency=req.currency,
-            tier=req.tier,
-            tracking_enabled=req.tracking_enabled,
-            next_report_date=req.next_report_date,
-            next_period=req.next_period,
-            notes=req.notes,
-            source="manual",
-        )
+        try:
+            item = store.upsert_tracked_company(
+                canonical_code=existing["canonical_code"],
+                symbol=existing["symbol"],
+                name=req.name if req.name is not None else existing["name"],
+                market=existing["market"],
+                currency=req.currency,
+                tier=req.tier,
+                tracking_enabled=req.tracking_enabled,
+                watch_policy=req.watch_policy,
+                alias_codes=req.alias_codes,
+                next_report_date=req.next_report_date,
+                next_period=req.next_period,
+                notes=req.notes,
+                source="manual",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"item": item}
 
     @app.delete("/api/desk/tracked/{code}")
