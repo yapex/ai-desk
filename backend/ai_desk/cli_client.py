@@ -359,7 +359,7 @@ def _handle_data(args: argparse.Namespace, extra: list[str]) -> int:
 
 def _handle_loop(args: argparse.Namespace, *, http_client: Any | None = None) -> int:
     server = _resolve_server_url(getattr(args, "server", None))
-    req_timeout = 660.0 if args.subcmd == "run" else 60.0
+    req_timeout = 840.0 if args.subcmd == "run" else 60.0
     client, owns_client = _open_client(server, timeout=req_timeout, http_client=http_client)
     try:
         cmd = args.subcmd
