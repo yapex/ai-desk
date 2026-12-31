@@ -144,8 +144,8 @@ fi
 echo "[build] Building $IMAGE_TAG ($PLATFORM, pi=$PI_VERSION)..."
 docker build \
   --platform "$PLATFORM" \
-  "${BUILD_ARGS[@]}" \
-  "${CONTEXT_ARGS[@]}" \
+  ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
+  ${CONTEXT_ARGS[@]+"${CONTEXT_ARGS[@]}"} \
   -t "$IMAGE_TAG" \
   "$ROOT_DIR"
 

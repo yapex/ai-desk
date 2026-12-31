@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from .config import Settings, WEB_RESEARCH_PROTOCOLS
 from .db import DeskStore, utc_now_iso
 from .desk_logger import emit_service_event
-from .gemini_dock_bridge import check_gemini_dock_health
+from .gemini_dock_bridge import GeminiDockError, check_gemini_dock_health
 from .inbox_store import InboxStore
 from .inbox_url import assert_safe_public_host, validate_and_normalize_url
 from .llm import complete_llm_prompt, extract_json_from_llm
@@ -287,9 +287,22 @@ async def assert_web_research_profile(
     if protocol == "gemini_dock":
         dock_url = str(profile.get("base_url") or "").strip() or None
         checker = health_checker or check_gemini_dock_health
-        health = await checker(settings, base_url=dock_url)
-        if not isinstance(health, dict) or not health.get("reachable"):
-            detail = str((health or {}).get("detail") or "服务不可达") if isinstance(health, dict) else "服务不可达"
+        try:
+            health = await checker(settings, base_url=dock_url)
+        except (GeminiDockError, Exception) as exc:
+            raise WebResearchUnavailableError(f"GeminiDock 服务不可达：{exc}") from exc
+        is_healthy = False
+        if isinstance(health, dict):
+            if "ok" in health:
+                is_healthy = health.get("ok") is True
+            elif "reachable" in health:
+                is_healthy = health.get("reachable") is True
+        if not is_healthy:
+            detail = (
+                str((health or {}).get("detail") or (health or {}).get("error") or "服务不可达")
+                if isinstance(health, dict)
+                else "服务不可达"
+            )
             raise WebResearchUnavailableError(f"GeminiDock 服务不可达：{detail}")
     return profile
 
