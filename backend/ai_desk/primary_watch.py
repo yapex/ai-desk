@@ -597,6 +597,19 @@ def _render_company_brief_markdown(
     return title, "\n".join(lines)
 
 
+def _format_exc_detail(exc: BaseException, *, timeout_sec: float | None = None) -> str:
+    """Format exception with class name so empty-message TimeoutError never produces blank logs."""
+    cls_name = type(exc).__name__
+    msg = str(exc).strip()
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and not msg:
+        if timeout_sec is not None:
+            return f"{cls_name}: exceeded {float(timeout_sec):.0f}s"
+        return cls_name
+    if msg:
+        return f"{cls_name}: {msg}"
+    return cls_name
+
+
 async def run_primary_watch(
     settings: Settings,
     store: DeskStore,
@@ -612,7 +625,8 @@ async def run_primary_watch(
     health_checker: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     summary_llm_fn: Callable[[str], Awaitable[str]] | None = None,
     triage_fn: Callable[[str, str], Awaitable[None]] | None = None,
-    total_timeout_sec: float = 600.0,
+    ir_web_company_timeout_sec: float = 150.0,
+    total_timeout_sec: float = 780.0,
     retry_delay_sec: float = 3.0,
 ) -> dict[str, Any]:
     """Execute one serial Primary Info Watch scan across selected companies."""
@@ -795,12 +809,13 @@ async def run_primary_watch(
                 )
         except Exception as exc:
             l1_failure_count += 1
+            l1_err_detail = _format_exc_detail(exc)
             errors.append(
                 {
                     "canonical_code": code,
                     "layer": "l1_events",
                     "code": "L1_FETCH_ERROR",
-                    "message": str(exc)[:300],
+                    "message": l1_err_detail[:300],
                 }
             )
             if not dry_run:
@@ -809,7 +824,7 @@ async def run_primary_watch(
                     code,
                     "l1_events",
                     last_status="error",
-                    last_error=str(exc)[:300],
+                    last_error=l1_err_detail[:300],
                     increment_failures=True,
                 )
 
@@ -829,9 +844,10 @@ async def run_primary_watch(
             else:
                 ir_since_str = (today_d - timedelta(days=lookback_days)).isoformat()
 
+            per_company_timeout = float(ir_web_company_timeout_sec)
             try:
                 remaining_sec = max(1.0, float(total_timeout_sec) - (time.monotonic() - t_start))
-                per_company_timeout = min(90.0, remaining_sec)
+                per_company_timeout = min(float(ir_web_company_timeout_sec), remaining_sec)
                 ir_events = await asyncio.wait_for(
                     fetch_ir_web_events(
                         settings,
@@ -886,13 +902,14 @@ async def run_primary_watch(
                     )
             except Exception as exc:
                 ir_web_failure_count += 1
-                ir_web_warning = f"IR_WEB_ERROR: {exc}"
+                ir_err_detail = _format_exc_detail(exc, timeout_sec=per_company_timeout)
+                ir_web_warning = f"IR_WEB_ERROR: {ir_err_detail}"
                 errors.append(
                     {
                         "canonical_code": code,
                         "layer": "ir_web",
                         "code": "IR_WEB_ERROR",
-                        "message": str(exc)[:300],
+                        "message": ir_err_detail[:300],
                     }
                 )
                 if not dry_run:

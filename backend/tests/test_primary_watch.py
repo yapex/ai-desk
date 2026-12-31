@@ -1019,7 +1019,7 @@ async def test_gemini_dock_health_contract_and_fail_closed(tmp_path: Path) -> No
         await assert_web_research_profile(cfg, store, health_checker=_raise_dock_err)
 
 
-def test_cli_loop_run_uses_660s_timeout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_loop_run_uses_840s_timeout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from ai_desk import cli_client
 
     seen_timeouts: list[float] = []
@@ -1052,10 +1052,114 @@ def test_cli_loop_run_uses_660s_timeout(monkeypatch: pytest.MonkeyPatch, capsys:
 
     rc_run = run_service_cli(["loop", "run", "primary_watch", "--dry-run", "--json"])
     assert rc_run == 0
-    assert seen_timeouts[-1] == 660.0
+    assert seen_timeouts[-1] == 840.0
 
     rc_status = run_service_cli(["loop", "status", "--json"])
     assert rc_status == 0
     assert seen_timeouts[-1] == 60.0
     capsys.readouterr()
+
+
+@pytest.mark.asyncio
+async def test_ir_web_error_includes_exception_class_and_default_150s_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import inspect
+    from ai_desk import primary_watch as pw_mod
+
+    # Default parameter checks: 150s per-company Layer B, 780s total
+    sig = inspect.signature(run_primary_watch)
+    assert sig.parameters["ir_web_company_timeout_sec"].default == 150.0
+    assert sig.parameters["total_timeout_sec"].default == 780.0
+
+    # Pure helper formatting checks
+    assert pw_mod._format_exc_detail(TimeoutError(), timeout_sec=150.0) == "TimeoutError: exceeded 150s"
+    assert pw_mod._format_exc_detail(TimeoutError()) == "TimeoutError"
+    assert pw_mod._format_exc_detail(RuntimeError("boom")) == "RuntimeError: boom"
+    assert pw_mod._format_exc_detail(ValueError()) == "ValueError"
+
+    cfg = _make_settings(tmp_path)
+    store = DeskStore(cfg)
+    inbox = InboxStore(cfg)
+    store.upsert_tracked_company(
+        canonical_code="hk00700", symbol="00700.HK", name="腾讯控股", market="HK", tier="持仓"
+    )
+    store.upsert_tracked_company(
+        canonical_code="sh600519", symbol="600519.SH", name="贵州茅台", market="CN", tier="持仓"
+    )
+    store.save_llm_config(
+        profiles=[
+            {
+                "id": "gem-ok",
+                "name": "Gemini",
+                "protocol": "gemini",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_key": "fake-key",
+                "model": "gemini-2.5-flash",
+            }
+        ],
+        default_profile_id="gem-ok",
+        task_routes={"research": "gem-ok"},
+    )
+
+    # Capture effective timeout passed to fetch_ir_web_events
+    seen_fetch_timeouts: list[float] = []
+    orig_fetch_ir = pw_mod.fetch_ir_web_events
+
+    async def _spy_fetch_ir(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        seen_fetch_timeouts.append(float(kwargs.get("timeout_sec") or 0.0))
+        return await orig_fetch_ir(*args, **kwargs)
+
+    monkeypatch.setattr(pw_mod, "fetch_ir_web_events", _spy_fetch_ir)
+
+    async def _mock_ir_errors(**kwargs: Any) -> list[dict[str, Any]]:
+        co = kwargs["company"]
+        if co["canonical_code"] == "hk00700":
+            raise TimeoutError()  # empty-message TimeoutError
+        raise RuntimeError("boom")
+
+    res = await run_primary_watch(
+        cfg,
+        store,
+        inbox,
+        job_cfg={"scope": "holdings", "max_items": 6, "enable_ir_web": True, "lookback_days": 7},
+        today="2026-12-31",
+        events_fetcher=lambda _s: [],
+        ir_web_fetcher=_mock_ir_errors,
+        retry_delay_sec=0.0,
+    )
+    assert res["status"] == "partial_error"
+    assert seen_fetch_timeouts and all(t == 150.0 for t in seen_fetch_timeouts)
+
+    err_by_code = {e["canonical_code"]: e for e in res["errors"]}
+    assert err_by_code["hk00700"]["code"] == "IR_WEB_ERROR"
+    assert err_by_code["hk00700"]["message"] == "TimeoutError: exceeded 150s"
+    assert err_by_code["sh600519"]["code"] == "IR_WEB_ERROR"
+    assert err_by_code["sh600519"]["message"] == "RuntimeError: boom"
+
+    wm_tx = store.get_primary_watch_watermark("hk00700", "ir_web")
+    wm_mt = store.get_primary_watch_watermark("sh600519", "ir_web")
+    assert wm_tx is not None and "TimeoutError: exceeded 150s" in wm_tx["last_error"]
+    assert wm_mt is not None and "RuntimeError: boom" in wm_mt["last_error"]
+
+    # Also verify real asyncio.wait_for timeout with custom small ir_web_company_timeout_sec
+    async def _slow_ir(**_kwargs: Any) -> list[dict[str, Any]]:
+        await asyncio.sleep(1.0)
+        return []
+
+    res_wait = await run_primary_watch(
+        cfg,
+        store,
+        inbox,
+        job_cfg={"scope": "holdings", "max_items": 1, "enable_ir_web": True, "lookback_days": 7},
+        today="2026-12-31",
+        events_fetcher=lambda _s: [],
+        ir_web_fetcher=_slow_ir,
+        ir_web_company_timeout_sec=0.05,
+        retry_delay_sec=0.0,
+    )
+    assert res_wait["status"] == "partial_error"
+    assert res_wait["errors"][0]["code"] == "IR_WEB_ERROR"
+    assert "TimeoutError: exceeded 0s" in res_wait["errors"][0]["message"]
 
