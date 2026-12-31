@@ -19,7 +19,7 @@ from .db import DeskStore, utc_now_iso
 from .desk_logger import emit_service_event
 from .gemini_dock_bridge import check_gemini_dock_health
 from .inbox_store import InboxStore
-from .inbox_url import validate_and_normalize_url
+from .inbox_url import assert_safe_public_host, validate_and_normalize_url
 from .llm import complete_llm_prompt, extract_json_from_llm
 from .primary_watch_pool import select_watch_targets
 
@@ -269,11 +269,15 @@ async def assert_web_research_profile(
     *,
     health_checker: Callable[..., Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Fail-fast gate for Layer B: verify research route supports web search, never degrade."""
+    """Fail-fast gate for Layer B: verify research route genuinely supports web search, never degrade."""
     profile = store.resolve_llm_profile("research")
     if not isinstance(profile, dict):
         raise WebResearchUnavailableError("未配置 research 路由模型，禁止降级执行")
     protocol = str(profile.get("protocol") or "").strip()
+    if protocol == "pi":
+        raise WebResearchUnavailableError(
+            "当前 research 路由使用 Pi 协议（complete_llm_prompt 下禁用工具），不支持 Layer B 联网搜索，禁止降级执行"
+        )
     if protocol not in WEB_RESEARCH_PROTOCOLS:
         raise WebResearchUnavailableError(
             f"当前 research 路由后端 ({protocol or 'unknown'}) 不支持联网搜索，禁止降级执行"
@@ -294,10 +298,12 @@ def _validate_and_filter_ir_web_items(
     raw_items: Any,
     *,
     since_date: str,
+    today_date: date | None = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_items, list):
         return []
     since_d = _parse_date_safe(since_date)
+    max_allowed_d = (today_date or date.today()) + timedelta(days=1)
     valid: list[dict[str, Any]] = []
     for entry in raw_items:
         if not isinstance(entry, dict):
@@ -309,12 +315,14 @@ def _validate_and_filter_ir_web_items(
             continue
         try:
             _, canon_url = validate_and_normalize_url(raw_url)
+            host = (urlsplit(canon_url).hostname or "").strip()
+            assert_safe_public_host(host, skip_dns=True)
         except Exception:
             continue
         if _is_noise_community_url(canon_url):
             continue
         pub_d = _parse_date_safe(pub_date)
-        if pub_d is None or (since_d is not None and pub_d < since_d):
+        if pub_d is None or (since_d is not None and pub_d < since_d) or pub_d > max_allowed_d:
             continue
         facts_raw = entry.get("facts")
         facts = [str(x).strip() for x in facts_raw if str(x).strip()] if isinstance(facts_raw, list) else []
@@ -339,6 +347,7 @@ async def fetch_ir_web_events(
     company: dict[str, Any],
     *,
     since_date: str,
+    today_date: date | None = None,
     timeout_sec: float = 90.0,
     ir_web_fetcher: Callable[..., Awaitable[Any]] | None = None,
     health_checker: Callable[..., Awaitable[dict[str, Any]]] | None = None,
@@ -387,7 +396,7 @@ async def fetch_ir_web_events(
         )
         parsed = extract_json_from_llm(raw_reply)
 
-    return _validate_and_filter_ir_web_items(parsed, since_date=since_date)
+    return _validate_and_filter_ir_web_items(parsed, since_date=since_date, today_date=today_date)
 
 
 def _load_entity_excerpt(wiki_root: Path | None, company_name: str, max_lines: int = 80) -> str:
@@ -561,7 +570,10 @@ def _render_company_brief_markdown(
         lines.append(f"### {idx}. [{ev_type}] {ev_title}（{ev_date}）")
         lines.append(f"- **来源层级**：`{src_label}`")
         if ev_url:
-            lines.append(f"- **原始出处**：[原文链接]({ev_url})")
+            low_u = ev_url.strip().lower()
+            if low_u.startswith(("http://", "https://")):
+                safe_url = ev_url.strip().replace("(", "%28").replace(")", "%29")
+                lines.append(f"- **原始出处**：[原文链接]({safe_url})")
         if facts:
             lines.append("- **核心事实**：")
             for ft in facts:
@@ -697,6 +709,10 @@ async def run_primary_watch(
                     continue
 
                 if is_hk_nd:
+                    if uh:
+                        batch_url_hashes.add(uh)
+                    if th:
+                        batch_title_hashes.add(th)
                     hk_next_day_items.append(
                         {
                             "title": ev_title,
@@ -801,14 +817,20 @@ async def run_primary_watch(
                 ir_since_str = (today_d - timedelta(days=lookback_days)).isoformat()
 
             try:
-                ir_events = await fetch_ir_web_events(
-                    settings,
-                    store,
-                    co,
-                    since_date=ir_since_str,
-                    timeout_sec=90.0,
-                    ir_web_fetcher=ir_web_fetcher,
-                    health_checker=health_checker,
+                remaining_sec = max(1.0, float(total_timeout_sec) - (time.monotonic() - t_start))
+                per_company_timeout = min(90.0, remaining_sec)
+                ir_events = await asyncio.wait_for(
+                    fetch_ir_web_events(
+                        settings,
+                        store,
+                        co,
+                        since_date=ir_since_str,
+                        today_date=today_d,
+                        timeout_sec=per_company_timeout,
+                        ir_web_fetcher=ir_web_fetcher,
+                        health_checker=health_checker,
+                    ),
+                    timeout=per_company_timeout,
                 )
                 ir_ok = True
                 covered_layers.append("ir_web")
@@ -977,21 +999,24 @@ async def run_primary_watch(
             )
 
         # Advance watermarks ONLY for layers that succeeded and when not dry_run
+        # Clamp latest_event_date to <= today_str to prevent future-date poisoning
         if not dry_run:
             if l1_ok:
+                clamped_l1 = min(l1_latest_date, today_str) if l1_latest_date else today_str
                 store.upsert_primary_watch_watermark(
                     code,
                     "l1_events",
-                    last_event_date=l1_latest_date or today_str,
+                    last_event_date=clamped_l1,
                     last_status="ok",
                     last_error="",
                     reset_failures=True,
                 )
             if enable_ir_web and ir_ok:
+                clamped_ir = min(ir_latest_date, today_str) if ir_latest_date else today_str
                 store.upsert_primary_watch_watermark(
                     code,
                     "ir_web",
-                    last_event_date=ir_latest_date or today_str,
+                    last_event_date=clamped_ir,
                     last_status="ok",
                     last_error="",
                     reset_failures=True,

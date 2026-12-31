@@ -21,6 +21,8 @@ from .wiki_index import WikiIndexManager, WikiIndexSnapshot
 logger = logging.getLogger(__name__)
 
 VALID_JOB_KEYS = ("daily_sprout", "nightly_curate", "cluster_mature", "conflict_scan", "primary_watch")
+SCHEDULE_FAILURE_COOLDOWN_MIN = 30
+SCHEDULE_MAX_DAILY_RETRIES = 3
 
 
 def _parse_iso_dt(raw: str) -> datetime | None:
@@ -210,8 +212,38 @@ class LoopSchedulerManager:
         except Exception:
             return False
 
+    def _should_backoff_scheduled_job(
+        self,
+        job_key: str,
+        today_str: str,
+        cur: datetime,
+    ) -> bool:
+        """Prevent tight 60s retry storms when a scheduled job fails without advancing last_run_date."""
+        try:
+            recent = self.store.list_loop_job_runs(job_key=job_key, limit=20)
+        except Exception:
+            return False
+        today_sched_errors = [
+            r
+            for r in recent
+            if str(r.get("run_date") or "") == today_str
+            and str(r.get("trigger") or "") == "schedule"
+            and str(r.get("status") or "") == "error"
+        ]
+        if not today_sched_errors:
+            return False
+        if len(today_sched_errors) >= SCHEDULE_MAX_DAILY_RETRIES:
+            return True
+        latest_ts = _parse_iso_dt(
+            str(today_sched_errors[0].get("finished_at") or today_sched_errors[0].get("started_at") or "")
+        )
+        if latest_ts is None:
+            return False
+        cur_utc = cur.astimezone(timezone.utc) if cur.tzinfo is not None else cur.replace(tzinfo=timezone.utc)
+        return (cur_utc - latest_ts) < timedelta(minutes=SCHEDULE_FAILURE_COOLDOWN_MIN)
+
     async def tick_once(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Evaluate scheduled jobs for current local time; strictly enforces daily watermark."""
+        """Evaluate scheduled jobs for current local time; strictly enforces daily watermark and failure backoff."""
         prefs = self.store.get_loop_scheduler_prefs()
         if not prefs.get("enabled"):
             return []
@@ -230,6 +262,8 @@ class LoopSchedulerManager:
             if cur_hhmm < target_time:
                 continue
             if str(job_cfg.get("last_run_date") or "") == today_str:
+                continue
+            if self._should_backoff_scheduled_job(job_key, today_str, cur):
                 continue
             run_rec = await self.run_job(job_key, trigger="schedule", now=cur)
             executed.append(run_rec)
@@ -301,13 +335,16 @@ class LoopSchedulerManager:
                         for e in errs[:5]
                         if isinstance(e, dict)
                     )[:400]
+                run_summary = str(res["summary"])
+                if dry_run and not run_summary.startswith("[dry-run]"):
+                    run_summary = f"[dry-run] {run_summary}"
                 return self.store.create_loop_job_run(
                     job_key=job_key,
                     trigger=trigger,
                     run_date=today_str,
                     status=job_status,
-                    summary=res["summary"],
-                    created_count=res["created_count"],
+                    summary=run_summary,
+                    created_count=0 if dry_run else res["created_count"],
                     items=res["items"],
                     error=err_text,
                     started_at=started_at,

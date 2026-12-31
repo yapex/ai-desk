@@ -1700,7 +1700,7 @@ def create_app(
     @app.post("/api/desk/tracked/sync-pool")
     async def api_sync_tracked_pool(req: SyncTrackedPoolRequest | None = None) -> dict[str, Any]:
         dry = bool(req.dry_run) if req is not None else False
-        return sync_primary_watch_pool(cfg, store, dry_run=dry)
+        return await asyncio.to_thread(sync_primary_watch_pool, cfg, store, dry_run=dry)
 
     @app.patch("/api/desk/tracked/{code}")
     async def patch_tracked(code: str, req: PatchTrackedCompanyRequest) -> dict[str, Any]:

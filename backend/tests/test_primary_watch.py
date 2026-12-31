@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,11 @@ from ai_desk.cli_client import run_service_cli
 from ai_desk.config import Settings
 from ai_desk.db import DeskStore
 from ai_desk.inbox_store import InboxStore
-from ai_desk.llm import complete_llm_prompt
+from ai_desk.llm import LLMAPIError, complete_llm_prompt
+from ai_desk.loop_scheduler import LoopSchedulerManager
 from ai_desk.migrations import apply_schema_migrations
+from ai_desk.portfolio_tracker import resolve_tracked_company
+from ai_desk.wiki_index import WikiIndexManager
 from ai_desk.primary_watch import (
     WebResearchUnavailableError,
     assert_web_research_profile,
@@ -646,3 +650,294 @@ def test_http_api_and_cli_integration(tmp_path: Path, capsys: pytest.CaptureFixt
         docs_res = client.get("/api/docs", params={"channel": "primary_watch", "status": "pending"}).json()
         assert docs_res["channel_counts"]["primary_watch"] == 1
         assert len(docs_res["documents"]) == 1
+
+
+# ---------- 8. Review P0/P1/P2 Regression Tests ----------
+
+
+@pytest.mark.asyncio
+async def test_p0_1_pi_protocol_blocked_for_web_search(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = DeskStore(cfg)
+    store.save_llm_config(
+        profiles=[
+            {
+                "id": "pi-default",
+                "name": "Pi Agent",
+                "protocol": "pi",
+                "provider": "openai",
+                "model": "gpt-5",
+            }
+        ],
+        default_profile_id="pi-default",
+        task_routes={"research": "pi-default"},
+    )
+    with pytest.raises(WebResearchUnavailableError, match="Pi 协议"):
+        await assert_web_research_profile(cfg, store)
+
+    with pytest.raises(LLMAPIError, match="Pi 协议"):
+        await complete_llm_prompt(
+            cfg,
+            {"protocol": "pi", "provider": "openai", "model": "gpt-5"},
+            system_instruction="sys",
+            prompt="hello",
+            enable_web_search=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_p0_2_watermark_future_date_clamped_and_monotonic(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = DeskStore(cfg)
+    inbox = InboxStore(cfg)
+    store.upsert_tracked_company(
+        canonical_code="hk00700", symbol="00700.HK", name="腾讯控股", market="HK", tier="持仓"
+    )
+    store.save_llm_config(
+        profiles=[
+            {
+                "id": "gem-ok",
+                "name": "Gemini",
+                "protocol": "gemini",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_key": "fake-key",
+                "model": "gemini-2.5-flash",
+            }
+        ],
+        default_profile_id="gem-ok",
+        task_routes={"research": "gem-ok"},
+    )
+
+    # DB watermark strict monotonicity
+    wm1 = store.upsert_primary_watch_watermark("hk00700", "l1_events", last_event_date="2026-12-30")
+    assert wm1["last_event_date"] == "2026-12-30"
+    wm2 = store.upsert_primary_watch_watermark("hk00700", "l1_events", last_event_date="2026-12-28")
+    assert wm2["last_event_date"] == "2026-12-30"
+
+    # Layer A future date clamped <= today_str; Layer B future date > today + 1d filtered out
+    async def _mock_ir_future(**_kwargs: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "title": "幻觉未来新闻",
+                "published_at": "2027-12-31",
+                "event_type": "ir_press",
+                "url": "https://www.tencent.com/en-us/articles/future.html",
+                "facts": ["future"],
+            }
+        ]
+
+    res = await run_primary_watch(
+        cfg,
+        store,
+        inbox,
+        job_cfg={"scope": "holdings", "max_items": 6, "enable_ir_web": True, "lookback_days": 7},
+        today="2026-12-31",
+        events_fetcher=lambda _s: [
+            {"title": "2026年业绩公告", "time": "2027-06-01", "url": "https://hkex.com/future_l1"}
+        ],
+        ir_web_fetcher=_mock_ir_future,
+        retry_delay_sec=0.0,
+    )
+    assert res["status"] == "done"
+    assert res["created_count"] == 1
+    wm_l1 = store.get_primary_watch_watermark("hk00700", "l1_events")
+    wm_ir = store.get_primary_watch_watermark("hk00700", "ir_web")
+    assert wm_l1 is not None and wm_l1["last_event_date"] == "2026-12-31"
+    assert wm_ir is not None and wm_ir["last_event_date"] == "2026-12-31"
+
+
+@pytest.mark.asyncio
+async def test_p0_3_scheduler_failure_backoff_and_daily_retry_cap(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = DeskStore(cfg)
+    inbox = InboxStore(cfg)
+    index_mgr = WikiIndexManager()
+
+    store.save_loop_scheduler_prefs(
+        {
+            "enabled": True,
+            "jobs": {"primary_watch": {"enabled": True, "time": "08:00", "max_items": 6}},
+        }
+    )
+
+    mgr = LoopSchedulerManager(cfg, store, inbox, index_mgr)
+
+    async def _always_fail(_prefs: dict[str, Any], _today: str, *, dry_run: bool = False) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "summary": "全部失败",
+            "created_count": 0,
+            "items": [],
+            "errors": [{"code": "L1_FETCH_ERROR", "message": "down"}],
+            "advance_run_date": False,
+        }
+
+    mgr._run_primary_watch = _always_fail  # type: ignore[method-assign]
+
+    t0 = datetime(2026, 12, 31, 8, 5, tzinfo=timezone.utc)
+    # 1st scheduled run executes and fails
+    runs1 = await mgr.tick_once(now=t0)
+    assert len(runs1) == 1 and runs1[0]["status"] == "error"
+
+    # Patch the stored finished_at to t0 so we can deterministically test cooldown elapsed
+    with store._conn() as conn:
+        conn.execute("UPDATE loop_job_runs SET started_at = ?, finished_at = ?", (t0.isoformat().replace("+00:00", "Z"), t0.isoformat().replace("+00:00", "Z")))
+
+    # 10 minutes later -> inside 30-min cooldown -> skipped
+    runs_cool = await mgr.tick_once(now=t0 + timedelta(minutes=10))
+    assert runs_cool == []
+
+    # 35 minutes later -> 2nd scheduled attempt allowed
+    t1 = t0 + timedelta(minutes=35)
+    runs2 = await mgr.tick_once(now=t1)
+    assert len(runs2) == 1
+    with store._conn() as conn:
+        conn.execute("UPDATE loop_job_runs SET started_at = ?, finished_at = ? WHERE id = ?", (t1.isoformat().replace("+00:00", "Z"), t1.isoformat().replace("+00:00", "Z"), runs2[0]["id"]))
+
+    # 70 minutes later -> 3rd scheduled attempt allowed (reaches daily cap of 3)
+    t2 = t1 + timedelta(minutes=35)
+    runs3 = await mgr.tick_once(now=t2)
+    assert len(runs3) == 1
+    with store._conn() as conn:
+        conn.execute("UPDATE loop_job_runs SET started_at = ?, finished_at = ? WHERE id = ?", (t2.isoformat().replace("+00:00", "Z"), t2.isoformat().replace("+00:00", "Z"), runs3[0]["id"]))
+
+    # Even 2 hours later -> capped at 3 scheduled failures/day -> skipped
+    runs4 = await mgr.tick_once(now=t2 + timedelta(hours=2))
+    assert runs4 == []
+
+    # Manual trigger is NOT blocked by scheduled backoff
+    manual_rec = await mgr.run_job("primary_watch", trigger="manual", now=t2 + timedelta(hours=2), dry_run=True)
+    assert manual_rec["summary"].startswith("[dry-run]")
+    assert manual_rec["created_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_p1_1_2_3_4_5_regressions(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = DeskStore(cfg)
+    inbox = InboxStore(cfg)
+
+    # P1-1: complete_llm_prompt forwards timeout_min and allow_web to gemini_dock_ask_fn
+    captured_gd: dict[str, Any] = {}
+
+    async def _fake_gd_ask(**kwargs: Any) -> dict[str, Any]:
+        captured_gd.update(kwargs)
+        return {"reply": "[]"}
+
+    reply = await complete_llm_prompt(
+        cfg,
+        {"protocol": "gemini_dock", "base_url": "http://127.0.0.1:8788", "model": "gemini-2.5-pro"},
+        system_instruction="sys",
+        prompt="hi",
+        timeout=90.0,
+        enable_web_search=True,
+        gemini_dock_ask_fn=_fake_gd_ask,
+    )
+    assert reply == "[]"
+    assert captured_gd["timeout_min"] == 1.5
+    assert captured_gd["allow_web"] is True
+
+    # P1-2: primary_watch max_items allows up to 50 (not capped at 20)
+    saved = store.save_loop_scheduler_prefs({"jobs": {"primary_watch": {"max_items": 30}}})
+    assert saved["jobs"]["primary_watch"]["max_items"] == 30
+    saved_cap = store.save_loop_scheduler_prefs({"jobs": {"primary_watch": {"max_items": 99}}})
+    assert saved_cap["jobs"]["primary_watch"]["max_items"] == 50
+
+    # P1-3 & P1-4: Layer B blocks localhost/private IPs; HK next-day dedup within batch & across Layer B;
+    # Layer A markdown escaping and scheme validation
+    store.upsert_tracked_company(
+        canonical_code="hk00700", symbol="00700.HK", name="腾讯控股", market="HK", tier="持仓"
+    )
+    store.save_llm_config(
+        profiles=[
+            {
+                "id": "gem-ok",
+                "name": "Gemini",
+                "protocol": "gemini",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_key": "fake-key",
+                "model": "gemini-2.5-flash",
+            }
+        ],
+        default_profile_id="gem-ok",
+        task_routes={"research": "gem-ok"},
+    )
+
+    async def _mock_ir_ssrf_and_dup(**_kwargs: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "title": "内网元数据",
+                "published_at": "2026-12-31",
+                "url": "http://169.254.169.254/latest/meta-data",
+                "facts": [],
+            },
+            {
+                "title": "回环地址",
+                "published_at": "2026-12-31",
+                "url": "http://localhost:8785/api/health",
+                "facts": [],
+            },
+            {
+                "title": "与第2条翌日披露重复URL",
+                "published_at": "2026-12-31",
+                "url": "https://hkex.com/nd2(test)",
+                "facts": [],
+            },
+        ]
+
+    res = await run_primary_watch(
+        cfg,
+        store,
+        inbox,
+        job_cfg={"scope": "holdings", "max_items": 6, "enable_ir_web": True, "lookback_days": 7},
+        today="2026-12-31",
+        events_fetcher=lambda _s: [
+            {"title": "翌日披露报表 - 股份购回 1", "time": "2026-12-30", "url": "https://hkex.com/nd1(a)"},
+            {"title": "翌日披露报表 - 股份购回 1", "time": "2026-12-30", "url": "https://hkex.com/nd1(a)"},
+            {"title": "翌日披露报表 - 股份购回 2", "time": "2026-12-31", "url": "https://hkex.com/nd2(test)"},
+            {"title": "2026年业绩公告", "time": "2026-12-31", "url": "javascript:alert(1)"},
+        ],
+        ir_web_fetcher=_mock_ir_ssrf_and_dup,
+        retry_delay_sec=0.0,
+    )
+    assert res["status"] == "done"
+    assert res["created_count"] == 1
+    docs = inbox.list_recent(status="pending", channel="primary_watch")
+    md_text = inbox.read_context_text(docs[0]["doc_id"])
+    # Duplicate nd1 deduplicated -> aggregated count is 2, not 3; Layer B dup of nd2 also skipped
+    assert "翌日披露报表聚合（2 条" in md_text
+    assert "169.254.169.254" not in md_text
+    assert "localhost" not in md_text
+    assert "javascript:alert" not in md_text
+    assert "https://hkex.com/nd2%28test%29" in md_text
+
+    # P1-5: resolve_tracked_company finds by alias_codes; sync_pool inherits muted on legacy secondary code
+    store.upsert_tracked_company(
+        canonical_code="hk09961",
+        symbol="09961.HK",
+        name="携程集团",
+        market="HK",
+        alias_codes=["usTCOM"],
+    )
+    assert resolve_tracked_company(store, "usTCOM")["canonical_code"] == "hk09961"  # type: ignore[index]
+    assert resolve_tracked_company(store, "TCOM")["canonical_code"] == "hk09961"  # type: ignore[index]
+
+    # Legacy secondary code usBABA marked muted -> sync_pool skips it and does NOT create duplicate hk09988
+    store.upsert_tracked_company(
+        canonical_code="usBABA",
+        symbol="BABA",
+        name="阿里巴巴",
+        market="US",
+        tracking_enabled=False,
+        watch_policy="muted",
+    )
+    wiki_root = tmp_path / "mini_ob"
+    (wiki_root / "raw" / "reports" / "阿里巴巴").mkdir(parents=True)
+    (wiki_root / "entities").mkdir(parents=True)
+    (wiki_root / "raw" / "reports" / "阿里巴巴" / "阿里巴巴-3R分析.md").write_text("# 阿里巴巴\n", encoding="utf-8")
+    (wiki_root / "entities" / "阿里巴巴.md").write_text("# 阿里巴巴 (09988.HK)\n", encoding="utf-8")
+
+    sync_res = sync_primary_watch_pool(cfg, store, dry_run=False, wiki_roots=[wiki_root])
+    assert len(sync_res["skipped_muted"]) == 1
+    assert store.get_tracked_company("hk09988") is None
+

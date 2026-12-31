@@ -10,6 +10,7 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote as url_quote
 
 import httpx
 
@@ -116,6 +117,7 @@ def resolve_tracked_company(store: DeskStore, query: str) -> dict[str, Any] | No
         if hit is not None:
             return hit
     key_up = key.upper()
+    canon_up = (canon or "").upper()
     key_digits = "".join(ch for ch in key if ch.isdigit())
     for row in store.list_tracked_companies(include_disabled=True):
         if row["name"] == key:
@@ -123,6 +125,9 @@ def resolve_tracked_company(store: DeskStore, query: str) -> dict[str, Any] | No
         if row["symbol"].upper() == key_up:
             return row
         if row["canonical_code"].upper() == key_up:
+            return row
+        aliases = [str(a).strip().upper() for a in (row.get("alias_codes") or []) if str(a).strip()]
+        if key_up in aliases or (canon_up and canon_up in aliases):
             return row
         if key_digits and row["symbol"].split(".")[0] == key_digits and len(key_digits) >= 5:
             return row
@@ -1314,15 +1319,15 @@ def run_track_cli(argv: list[str], *, http_client: Any | None = None) -> int:
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ 已添加 {item['name']}（{item['tier']}, {item['canonical_code']}）")
                 return 0
             if cmd in ("on", "off"):
-                data = _check_http(client.patch(f"/api/desk/tracked/{args.company}", json={"tracking_enabled": cmd == "on"}))
+                data = _check_http(client.patch(f"/api/desk/tracked/{url_quote(args.company, safe='')}", json={"tracking_enabled": cmd == "on"}))
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ {data['item']['name']} 跟踪已{'开启' if cmd == 'on' else '关闭（frozen）'}")
                 return 0
             if cmd == "tier":
-                data = _check_http(client.patch(f"/api/desk/tracked/{args.company}", json={"tier": args.tier}))
+                data = _check_http(client.patch(f"/api/desk/tracked/{url_quote(args.company, safe='')}", json={"tier": args.tier}))
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ {data['item']['name']} tier → {args.tier}")
                 return 0
             if cmd == "calendar":
-                data = _check_http(client.patch(f"/api/desk/tracked/{args.company}", json={"next_report_date": args.next, "next_period": args.period, "notes": args.source}))
+                data = _check_http(client.patch(f"/api/desk/tracked/{url_quote(args.company, safe='')}", json={"next_report_date": args.next, "next_period": args.period, "notes": args.source}))
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ {data['item']['name']} 财报日历 → {args.period} @ {args.next}")
                 return 0
             if cmd == "add":
@@ -1405,7 +1410,7 @@ def run_track_cli(argv: list[str], *, http_client: Any | None = None) -> int:
                 )
                 return 0
             if cmd == "policy":
-                data = _check_http(client.patch(f"/api/desk/tracked/{args.company}", json={"watch_policy": args.policy}))
+                data = _check_http(client.patch(f"/api/desk/tracked/{url_quote(args.company, safe='')}", json={"watch_policy": args.policy}))
                 _emit_cli(data, as_json=args.as_json, summary=f"✅ {data['item']['name']} watch_policy → {args.policy}")
                 return 0
         finally:

@@ -229,15 +229,18 @@ def discover_primary_watch_pool(
         rings = {str(r).strip().lower() for r in (item.get("rings") or []) if str(r).strip()}
         if not (rings & _TRIO_RINGS):
             continue
-        raw_code_input = str(item.get("company_dir") or item.get("symbol") or "").strip()
+        raw_dir = str(item.get("company_dir") or "").strip()
+        raw_sym = str(item.get("symbol") or "").strip()
         co_name = str(item.get("company_name") or "").strip()
-        norm = normalize_symbol_to_canonical(raw_code_input)
+        norm = normalize_symbol_to_canonical(raw_dir) if raw_dir else None
+        if norm is None and raw_sym:
+            norm = normalize_symbol_to_canonical(raw_sym)
         if norm is None and co_name:
             norm = _match_curated_alias(co_name)
         if norm is None:
             unmapped.append(
                 {
-                    "name": co_name or raw_code_input,
+                    "name": co_name or raw_dir or raw_sym,
                     "source": f"research:{item.get('source', 'local')}",
                     "reason": "无法解析有效股票代码",
                 }
@@ -359,16 +362,24 @@ def sync_primary_watch_pool(
     for item in discovered:
         code = item["canonical_code"]
         existing = store.get_tracked_company(code)
+        if existing is None:
+            # Check if a legacy row exists under any dual-listing alias code (e.g. usBABA / usTCOM)
+            for al_code in item.get("alias_codes") or []:
+                legacy = store.get_tracked_company(al_code)
+                if legacy is not None:
+                    existing = legacy
+                    break
         if existing is not None:
             if existing.get("watch_policy") == "muted":
                 skipped_muted.append(item)
                 continue
-            merged_aliases = list(
-                dict.fromkeys(
-                    [*(existing.get("alias_codes") or []), *(item.get("alias_codes") or [])]
-                )
-            )
-            merged_aliases = [a for a in merged_aliases if a != code]
+            target_code = existing["canonical_code"]
+            candidate_aliases = [
+                *(existing.get("alias_codes") or []),
+                *(item.get("alias_codes") or []),
+                code,
+            ]
+            merged_aliases = list(dict.fromkeys(a for a in candidate_aliases if a and a != target_code))
             need_update = (
                 merged_aliases != (existing.get("alias_codes") or [])
                 or (not existing.get("name") and bool(item.get("name")))
@@ -377,7 +388,7 @@ def sync_primary_watch_pool(
             if need_update:
                 if not dry_run:
                     store.upsert_tracked_company(
-                        canonical_code=code,
+                        canonical_code=target_code,
                         symbol=existing["symbol"] or item["symbol"],
                         name=existing["name"] or item["name"],
                         market=existing["market"] or item["market"],
@@ -385,7 +396,7 @@ def sync_primary_watch_pool(
                         alias_codes=merged_aliases,
                         source=existing.get("source") or "sync_pool",
                     )
-                updated.append({**item, "alias_codes": merged_aliases})
+                updated.append({**item, "canonical_code": target_code, "alias_codes": merged_aliases})
         else:
             if not dry_run:
                 store.upsert_tracked_company(

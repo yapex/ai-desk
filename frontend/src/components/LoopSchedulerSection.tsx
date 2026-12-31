@@ -177,13 +177,14 @@ export function LoopSchedulerSection({ wikis, onMessage }: LoopSchedulerSectionP
                     <input
                       type="number"
                       min={1}
-                      max={20}
+                      max={key === 'primary_watch' ? 50 : 20}
                       value={jcfg.max_items}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const cap = key === 'primary_watch' ? 50 : 20
                         void handleUpdateJob(key, {
-                          max_items: Math.max(1, Math.min(20, Number(e.target.value) || 1)),
+                          max_items: Math.max(1, Math.min(cap, Number(e.target.value) || 1)),
                         })
-                      }
+                      }}
                       className="w-12 rounded border px-1.5 py-0.5 font-mono"
                       style={{ borderColor: 'var(--wd-border)', backgroundColor: 'var(--wd-surface-soft)' }}
                     />

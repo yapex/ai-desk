@@ -3075,11 +3075,17 @@ class DeskStore:
             ).fetchone()
             if existing is not None:
                 ex = dict(existing)
-                eff_event_date = (
+                prev_event_date = str(ex.get("last_event_date") or "").strip()[:10]
+                cand_event_date = (
                     last_event_date.strip()[:10]
                     if (last_event_date is not None and last_event_date.strip())
-                    else str(ex.get("last_event_date") or "")
+                    else ""
                 )
+                # Strictly monotonic watermark advancement: never regress backward
+                if cand_event_date and prev_event_date:
+                    eff_event_date = max(prev_event_date, cand_event_date)
+                else:
+                    eff_event_date = cand_event_date or prev_event_date
                 eff_checked = (
                     last_checked_at.strip()
                     if (last_checked_at is not None and last_checked_at.strip())
@@ -3648,7 +3654,8 @@ class DeskStore:
                         default_cfg["time"] = f"{m.group(1)}:{m.group(2)}"
                 if "max_items" in patch:
                     try:
-                        default_cfg["max_items"] = max(1, min(int(patch["max_items"]), 20))
+                        max_cap = 50 if key == "primary_watch" else 20
+                        default_cfg["max_items"] = max(1, min(int(patch["max_items"]), max_cap))
                     except (TypeError, ValueError):
                         pass
                 if "last_run_date" in patch and isinstance(patch["last_run_date"], str):
