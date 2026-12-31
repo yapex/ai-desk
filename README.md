@@ -29,7 +29,7 @@
 | **知识闭环与调度器** | `backend/ai_desk/knowledge_cards.py`（`build_wiki_cards`）、`backend/ai_desk/inbox_triage.py`（`triage_inbox_document`）、`backend/ai_desk/loop_scheduler.py`（`LoopSchedulerManager`） | `ai-desk loop --help`、`GET /api/loop/scheduler`、`GET /api/wiki/{id}/cards` |
 | **统一可观测日志** | `backend/ai_desk/desk_logger.py`（`emit_service_event`、`emit_run_event`、`read_step_log`、`append_runs_index`） | `ai-desk logs --help`、`GET /api/logs/recent`、`GET /api/research/runs/{id}/events` |
 | **OKF 元数据与 Wiki 活跃度** | `backend/ai_desk/wiki_metadata.py`（`compute_trust_tier`、`compute_freshness`）、`backend/ai_desk/wiki_activity.py`（`collect_wiki_activity`） | `ai-desk wiki verify --help`、`GET /api/wikis/{id}/activity` |
-| **独立 PIT 回测子包（`packages/pit-backtest`）** | `packages/pit-backtest/README.md`、`packages/pit-backtest/src/pit_backtest/__init__.py` | `uv run --project packages/pit-backtest --frozen pit-backtest --help` |
+| **独立 PIT 回测子包（`packages/pit-backtest`）** | `packages/pit-backtest/README.md`、`packages/pit-backtest/src/pit_backtest/__init__.py` | `uv run --directory packages/pit-backtest --frozen pit-backtest --help` |
 | **容器镜像、代理改写与部署脚本** | `Dockerfile`、`docker-compose.yml`、`docker/entrypoint.sh`、`docker/uv-shim.sh`、`scripts/deploy_mac.sh`、`scripts/build_docker_image.sh`、`scripts/migrate_to_invest_data.sh` | 各脚本 `--help`、`docker compose config` |
 | **可执行契约与回归用例（权威行为示例）** | `backend/tests/`（重点：`test_cli_service_interface.py`、`test_intent_and_research_runs.py`、`test_extensions_and_tracked_calendar.py`、`test_wiki_engine_and_playground.py`、`test_docker_packaging_scripts.py`） | `uv run pytest -q` |
 
