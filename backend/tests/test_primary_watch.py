@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from ai_desk.cli_client import run_service_cli
 from ai_desk.config import Settings
 from ai_desk.db import DeskStore
+from ai_desk.gemini_dock_bridge import GeminiDockError
 from ai_desk.inbox_store import InboxStore
 from ai_desk.llm import LLMAPIError, complete_llm_prompt
 from ai_desk.loop_scheduler import LoopSchedulerManager
@@ -959,4 +960,102 @@ async def test_p1_1_2_3_4_5_regressions(tmp_path: Path) -> None:
     sync_res = sync_primary_watch_pool(cfg, store, dry_run=False, wiki_roots=[wiki_root])
     assert len(sync_res["skipped_muted"]) == 1
     assert store.get_tracked_company("hk09988") is None
+
+
+# ---------- 9. Live Dry-Run Bugfix Regressions ----------
+
+
+@pytest.mark.asyncio
+async def test_gemini_dock_health_contract_and_fail_closed(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = DeskStore(cfg)
+    store.save_llm_config(
+        profiles=[
+            {
+                "id": "gd-live",
+                "name": "GeminiDock",
+                "protocol": "gemini_dock",
+                "base_url": "http://host.docker.internal:8788",
+                "model": "Neon",
+            }
+        ],
+        default_profile_id="gd-live",
+        task_routes={"research": "gd-live"},
+    )
+
+    # Real check_gemini_dock_health() contract: {"ok": True, "model": "Neon"} -> allowed
+    async def _ok_health(_settings: Settings, base_url: str | None = None) -> dict[str, Any]:
+        return {"ok": True, "model": "Neon", "daemon_url": base_url or ""}
+
+    prof = await assert_web_research_profile(cfg, store, health_checker=_ok_health)
+    assert prof["protocol"] == "gemini_dock"
+
+    # {"ok": False} -> fail-closed
+    async def _not_ok_health(_settings: Settings, base_url: str | None = None) -> dict[str, Any]:
+        return {"ok": False, "detail": "daemon unhealthy"}
+
+    with pytest.raises(WebResearchUnavailableError, match="daemon unhealthy"):
+        await assert_web_research_profile(cfg, store, health_checker=_not_ok_health)
+
+    # {"reachable": False} -> fail-closed
+    async def _unreach_health(_settings: Settings, base_url: str | None = None) -> dict[str, Any]:
+        return {"reachable": False, "detail": "connection refused"}
+
+    with pytest.raises(WebResearchUnavailableError, match="connection refused"):
+        await assert_web_research_profile(cfg, store, health_checker=_unreach_health)
+
+    # Empty dict {} -> fail-closed
+    async def _empty_health(_settings: Settings, base_url: str | None = None) -> dict[str, Any]:
+        return {}
+
+    with pytest.raises(WebResearchUnavailableError, match="不可达"):
+        await assert_web_research_profile(cfg, store, health_checker=_empty_health)
+
+    # GeminiDockError raised by check_gemini_dock_health -> converted to WebResearchUnavailableError
+    async def _raise_dock_err(_settings: Settings, base_url: str | None = None) -> dict[str, Any]:
+        raise GeminiDockError("无法连接本机 geminidockd 控制面")
+
+    with pytest.raises(WebResearchUnavailableError, match="geminidockd"):
+        await assert_web_research_profile(cfg, store, health_checker=_raise_dock_err)
+
+
+def test_cli_loop_run_uses_660s_timeout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from ai_desk import cli_client
+
+    seen_timeouts: list[float] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeClient:
+        def post(self, path: str, params: dict[str, Any] | None = None) -> _FakeResp:
+            assert path == "/api/loop/jobs/primary_watch/run"
+            return _FakeResp({"run": {"status": "done", "created_count": 0}})
+
+        def get(self, path: str, params: dict[str, Any] | None = None) -> _FakeResp:
+            return _FakeResp({"prefs": {"enabled": False}, "recent_runs": []})
+
+        def close(self) -> None:
+            pass
+
+    def _fake_open_client(server_url: str, *, timeout: float = 60.0, http_client: Any | None = None):
+        seen_timeouts.append(timeout)
+        return _FakeClient(), False
+
+    monkeypatch.setattr(cli_client, "_open_client", _fake_open_client)
+
+    rc_run = run_service_cli(["loop", "run", "primary_watch", "--dry-run", "--json"])
+    assert rc_run == 0
+    assert seen_timeouts[-1] == 660.0
+
+    rc_status = run_service_cli(["loop", "status", "--json"])
+    assert rc_status == 0
+    assert seen_timeouts[-1] == 60.0
+    capsys.readouterr()
 
