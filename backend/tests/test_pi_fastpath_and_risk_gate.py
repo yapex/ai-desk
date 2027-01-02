@@ -465,6 +465,9 @@ def test_desk_radar_surfaces_waiting_human_runs_and_sorts_utc_vs_offset(tmp_path
 
     # 03:14:18Z == 11:14:18+08:00, which MUST sort newer than 10:08:43+08:00
     assert _parse_iso_epoch("2027-01-02T03:14:18Z") > _parse_iso_epoch("2027-01-02T10:08:43+08:00")
+    # Naive & date-only timestamps must NOT raise NameError
+    assert _parse_iso_epoch("2027-01-02T10:08:43") > 0.0
+    assert _parse_iso_epoch("2027-01-02") > 0.0
 
     cfg = _make_settings(tmp_path)
     app = create_app(cfg)

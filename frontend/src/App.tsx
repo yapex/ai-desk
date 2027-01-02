@@ -1831,7 +1831,12 @@ export default function App() {
             onManageTracked={() => setTrackedModalOpen(true)}
             onSubmitNaturalLanguage={handleHomeSubmit}
             onOpenRecentResearch={(item) => void openRecentResearch(item)}
-            onOpenWaitingRun={(run) => openWaitingRun(run)}
+            onOpenWaitingRun={(run) => {
+              void api
+                .getResearchRun(run.id)
+                .then((res) => openWaitingRun(res.run))
+                .catch(() => openWaitingRun(run))
+            }}
             onOpenVicWorkbench={(ideaId) => {
               setVicInitialIdeaId(ideaId || null)
               setSidebarOpen(false)
@@ -1895,7 +1900,12 @@ export default function App() {
             }}
             onRunUpdated={(run) => {
               setFlowState((prev) => (prev ? { ...prev, activeRun: run } : prev))
-              if (run.status === 'done' || run.status === 'error' || run.status === 'cancelled') {
+              if (
+                run.status === 'done' ||
+                run.status === 'done_gated' ||
+                run.status === 'error' ||
+                run.status === 'cancelled'
+              ) {
                 void loadRadar()
               }
             }}
@@ -1911,7 +1921,7 @@ export default function App() {
                 as_of: (run.updated_at || '').slice(0, 10),
                 engine: run.engine,
                 model: run.engine,
-                status: run.status,
+                status: 'done',
                 l0_passed: typeof run.l0_summary?.all_passed === 'boolean' ? run.l0_summary.all_passed : null,
                 created_at: run.created_at,
                 updated_at: run.updated_at,
