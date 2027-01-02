@@ -22,6 +22,7 @@ from .inbox_store import InboxStore
 from .inbox_url import assert_safe_public_host, validate_and_normalize_url
 from .llm import complete_llm_prompt, extract_json_from_llm
 from .primary_watch_pool import select_watch_targets
+from .research_fastpath import ChannelRouter
 
 logger = logging.getLogger(__name__)
 
@@ -628,6 +629,7 @@ async def run_primary_watch(
     ir_web_company_timeout_sec: float = 150.0,
     total_timeout_sec: float = 780.0,
     retry_delay_sec: float = 3.0,
+    l1_concurrency: int = 6,
 ) -> dict[str, Any]:
     """Execute one serial Primary Info Watch scan across selected companies."""
     t_start = time.monotonic()
@@ -667,6 +669,38 @@ async def run_primary_watch(
     filtered_noise_total = 0
     timed_out = False
 
+    # Consult ChannelRouter for dual-quota Layer B routing (balanced/quota_save -> geminidock_web)
+    fp_cfg = store.get_research_fastpath_config() if hasattr(store, "get_research_fastpath_config") else {}
+    pw_route = (
+        ChannelRouter().resolve_route(fp_cfg, task_class="primary_watch", gd_enabled=settings.gemini_dock_enabled)
+        if fp_cfg
+        else []
+    )
+    layer_b_pool = str(pw_route[0].get("quota_pool") or "geminidock_web") if pw_route else "geminidock_web"
+
+    # ---------- Layer A Prefetch: Concurrent L1 Official Filings ----------
+    l1_sem = asyncio.Semaphore(max(1, int(l1_concurrency or 6)))
+    l1_prefetched: dict[str, tuple[list[dict[str, Any]] | None, Exception | None]] = {}
+
+    async def _prefetch_l1_one(co_item: dict[str, Any]) -> None:
+        sym = co_item["symbol"]
+        cc = co_item["canonical_code"]
+        async with l1_sem:
+            try:
+                rows = await _fetch_l1_with_retry(
+                    settings,
+                    sym,
+                    events_fetcher=events_fetcher,
+                    timeout_sec=60.0,
+                    retry_delay_sec=retry_delay_sec,
+                )
+                l1_prefetched[cc] = (rows, None)
+            except Exception as exc:
+                l1_prefetched[cc] = (None, exc)
+
+    if targets:
+        await asyncio.gather(*(_prefetch_l1_one(co_item) for co_item in targets))
+
     for co in targets:
         if (time.monotonic() - t_start) >= total_timeout_sec:
             timed_out = True
@@ -699,13 +733,19 @@ async def run_primary_watch(
         l1_ok = False
         l1_latest_date = ""
         try:
-            raw_notices = await _fetch_l1_with_retry(
-                settings,
-                symbol,
-                events_fetcher=events_fetcher,
-                timeout_sec=60.0,
-                retry_delay_sec=retry_delay_sec,
-            )
+            pf_rows, pf_err = l1_prefetched.get(code, (None, None))
+            if pf_err is not None:
+                raise pf_err
+            if pf_rows is not None:
+                raw_notices = pf_rows
+            else:
+                raw_notices = await _fetch_l1_with_retry(
+                    settings,
+                    symbol,
+                    events_fetcher=events_fetcher,
+                    timeout_sec=60.0,
+                    retry_delay_sec=retry_delay_sec,
+                )
             l1_ok = True
             l1_success_count += 1
             covered_layers.append("l1_events")

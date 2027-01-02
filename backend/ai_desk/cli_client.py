@@ -494,6 +494,7 @@ def _handle_loop(args: argparse.Namespace, *, http_client: Any | None = None) ->
             return 0
         if cmd == "run":
             params = {"dry_run": "true"} if getattr(args, "dry_run", False) else {}
+            params["sync"] = "1"
             data = _check_resp(client.post(f"/api/loop/jobs/{args.job_key}/run", params=params))
             run = data.get("run") or {}
             _emit(

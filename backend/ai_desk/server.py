@@ -1035,11 +1035,35 @@ def create_app(
             "frontend_build": _read_frontend_build_id(cfg.frontend_dist_dir, build_id_cache),
         }
 
-    # ---------- Pi Agent Google OAuth 7-day Guard ----------
+    # ---------- Pi Agent Google OAuth 7-day Guard & Read-Only Endpoint TTL Caches ----------
+    _ttl_cache: dict[str, tuple[float, Any]] = {}
+
+    def _cache_get(key: str, ttl_sec: float) -> tuple[bool, Any]:
+        entry = _ttl_cache.get(key)
+        if entry is not None and (time.monotonic() - entry[0]) < ttl_sec:
+            return True, entry[1]
+        return False, None
+
+    def _cache_set(key: str, val: Any) -> Any:
+        _ttl_cache[key] = (time.monotonic(), val)
+        return val
+
+    def _cache_invalidate(*prefixes: str) -> None:
+        if not prefixes:
+            _ttl_cache.clear()
+            return
+        for k in list(_ttl_cache.keys()):
+            if any(k.startswith(p) for p in prefixes):
+                _ttl_cache.pop(k, None)
 
     @app.get("/api/agent/auth/status")
     async def get_agent_auth_status(provider: str | None = Query(default=None)) -> dict[str, Any]:
-        return await pi_auth.get_status(provider=provider)
+        ck = f"auth_status:{provider or ''}"
+        hit, cached = _cache_get(ck, 30.0)
+        if hit:
+            return cached
+        res = await pi_auth.get_status(provider=provider)
+        return _cache_set(ck, res)
 
     @app.post("/api/agent/auth/reauth")
     async def start_agent_reauth(request: Request) -> dict[str, Any]:
@@ -1083,11 +1107,27 @@ def create_app(
 
     @app.get("/api/desk/radar")
     async def get_desk_radar() -> dict[str, Any]:
-        recent = load_recent_research(cfg, store)
-        yapex_snap = _get_yapex_snapshot()
-        earnings = load_earnings_reminders(cfg, recent, store=store, yapex_snapshot=yapex_snap)
-        vic = load_vic_opportunities(cfg, store=store, yapex_snapshot=yapex_snap)
-        auth_status = await pi_auth.get_status()
+        hit, cached = _cache_get("desk_radar", 10.0)
+        if hit:
+            return cached
+
+        def _sync_radar_parts() -> tuple[Any, Any, Any, Any, Any]:
+            recent = load_recent_research(cfg, store)
+            yapex_snap = _get_yapex_snapshot()
+            earnings = load_earnings_reminders(cfg, recent, store=store, yapex_snapshot=yapex_snap)
+            vic = load_vic_opportunities(cfg, store=store, yapex_snapshot=yapex_snap)
+            tracking = build_tracking_radar_summary(store)
+            kloop = build_knowledge_loop_radar_summary(
+                cfg,
+                store,
+                inbox,
+                index_mgr,
+                wiki_id="yapex_ob",
+            )
+            return recent, earnings, vic, tracking, kloop
+
+        recent, earnings, vic, tracking, kloop = await asyncio.to_thread(_sync_radar_parts)
+        auth_status = await get_agent_auth_status(provider=None)
         if cfg.gemini_dock_enabled:
             gd_sched = await get_gemini_dock_scheduler_snapshot(cfg, transport=eff_gd_transport)
             gd_health = {
@@ -1105,21 +1145,18 @@ def create_app(
                 "total_slots": 0,
                 "waiting_count": 0,
             }
-        return {
-            "recent_research": recent,
-            "earnings": earnings,
-            "tracking": build_tracking_radar_summary(store),
-            "vic": vic,
-            "auth_status": auth_status,
-            "geminidock_health": gd_health,
-            "knowledge_loop": build_knowledge_loop_radar_summary(
-                cfg,
-                store,
-                inbox,
-                index_mgr,
-                wiki_id="yapex_ob",
-            ),
-        }
+        return _cache_set(
+            "desk_radar",
+            {
+                "recent_research": recent,
+                "earnings": earnings,
+                "tracking": tracking,
+                "vic": vic,
+                "auth_status": auth_status,
+                "geminidock_health": gd_health,
+                "knowledge_loop": kloop,
+            },
+        )
 
     @app.get("/api/desk/vic/items")
     async def list_desk_vic_items(
@@ -1210,6 +1247,7 @@ def create_app(
 
     @app.post("/api/research/runs")
     async def start_research_run(req: StartResearchRunRequest) -> dict[str, Any]:
+        _cache_invalidate("desk_radar")
         workup_options = {
             "bundle_path": req.bundle_path,
             "manifest_path": req.manifest_path,
@@ -1475,11 +1513,22 @@ def create_app(
         return await get_loop_scheduler_status()
 
     @app.post("/api/loop/jobs/{job_key}/run")
-    async def trigger_loop_job(job_key: str, dry_run: bool = False) -> dict[str, Any]:
+    async def trigger_loop_job(
+        job_key: str,
+        dry_run: bool = False,
+        sync: bool = Query(default=False),
+    ) -> Any:
         if job_key not in VALID_JOB_KEYS:
             raise HTTPException(status_code=400, detail=f"不支持的任务：{job_key}")
-        rec = await loop_scheduler.run_job(job_key, trigger="manual", dry_run=dry_run)
-        return {"run": rec}
+        _cache_invalidate("desk_radar")
+        if sync:
+            rec = await loop_scheduler.run_job(job_key, trigger="manual", dry_run=dry_run)
+            return {"run": rec}
+        asyncio.create_task(loop_scheduler.run_job(job_key, trigger="manual", dry_run=dry_run))
+        return JSONResponse(
+            status_code=202,
+            content={"accepted": True, "job_key": job_key, "dry_run": dry_run, "status": "queued"},
+        )
 
     @app.post("/api/loop/counter")
     async def run_counter_argument(req: CounterArgumentRequest) -> dict[str, Any]:
@@ -1973,6 +2022,7 @@ def create_app(
 
     @app.post("/api/desk/tracking/import")
     async def api_import_tracking(req: TrackingImportRequest) -> dict[str, Any]:
+        _cache_invalidate("desk_radar")
         try:
             source: dict[str, Any] | str
             if req.payload is not None:
@@ -1995,16 +2045,24 @@ def create_app(
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
         pub = store.get_public_settings()
+        hit_cat, cached_cat = _cache_get("config_catalog", 30.0)
+        if hit_cat:
+            pi_catalog, pi_skills = cached_cat
+        else:
+            def _load_cat() -> tuple[Any, Any]:
+                return (
+                    load_pi_model_catalog(cfg.pi_auth_file, include_magpie=cfg.magpie_enabled),
+                    list_available_invest_skills(cfg.invest_skills_dir, extra_dirs=[cfg.builtin_skills_dir]),
+                )
+            pi_catalog, pi_skills = await asyncio.to_thread(_load_cat)
+            _cache_set("config_catalog", (pi_catalog, pi_skills))
         pub.update(
             {
                 "llm_provider_templates": LLM_PROVIDER_TEMPLATES,
                 "gemini_model_options": GEMINI_MODEL_OPTIONS,
                 "t3_model_catalog": cfg.t3_model_catalog,
-                "pi_model_catalog": load_pi_model_catalog(cfg.pi_auth_file, include_magpie=cfg.magpie_enabled),
-                "pi_available_skills": list_available_invest_skills(
-                    cfg.invest_skills_dir,
-                    extra_dirs=[cfg.builtin_skills_dir],
-                ),
+                "pi_model_catalog": pi_catalog,
+                "pi_available_skills": pi_skills,
                 "pi_thinking_options": list(PI_THINKING_OPTIONS),
                 "wiki_presets": [
                     {"id": k, "label": v["label"], "prompt": v["prompt"]}
@@ -2019,6 +2077,7 @@ def create_app(
 
     @app.put("/api/settings")
     async def update_settings(req: UpdateSettingsRequest) -> dict[str, Any]:
+        _cache_invalidate("config_catalog", "auth_status:", "desk_radar")
         if req.llm_profiles is not None or req.default_profile_id is not None or req.task_routes is not None:
             raw_profiles = [p.model_dump() for p in req.llm_profiles] if req.llm_profiles is not None else None
             store.save_llm_config(
@@ -2104,23 +2163,32 @@ def create_app(
 
     @app.get("/api/wikis")
     async def list_wikis() -> dict[str, Any]:
-        wikis = store.list_wikis()
-        enriched: list[dict[str, Any]] = []
-        for w in wikis:
-            item = dict(w)
-            if w["exists"]:
-                try:
-                    snap = index_mgr.get_snapshot(w)
-                    item["page_count"] = len(snap.pages)
-                except WikiPageNotFoundError:
+        hit, cached = _cache_get("wikis_list", 15.0)
+        if hit:
+            return cached
+
+        def _build_wikis() -> dict[str, Any]:
+            wikis = store.list_wikis()
+            enriched: list[dict[str, Any]] = []
+            for w in wikis:
+                item = dict(w)
+                if w["exists"]:
+                    try:
+                        snap = index_mgr.get_snapshot(w)
+                        item["page_count"] = len(snap.pages)
+                    except WikiPageNotFoundError:
+                        item["page_count"] = 0
+                else:
                     item["page_count"] = 0
-            else:
-                item["page_count"] = 0
-            enriched.append(item)
-        return {"wikis": enriched}
+                enriched.append(item)
+            return {"wikis": enriched}
+
+        res = await asyncio.to_thread(_build_wikis)
+        return _cache_set("wikis_list", res)
 
     @app.post("/api/wikis")
     async def create_wiki(req: CreateWikiRequest) -> dict[str, Any]:
+        _cache_invalidate("wikis_list", "desk_radar")
         created = store.upsert_wiki(
             wiki_id=req.id,
             name=req.name,

@@ -671,9 +671,21 @@ def run_price_watch(
     failed: list[dict[str, Any]] = []
     checked: list[dict[str, Any]] = []
 
-    for entry in entries:
+    fetched_prices: dict[int, float | None] = {}
+    if len(entries) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_idx(idx_entry: tuple[int, dict[str, Any]]) -> tuple[int, float | None]:
+            idx, ent = idx_entry
+            return idx, get_price_with_retry(ent["ticker"], fetcher)
+
+        with ThreadPoolExecutor(max_workers=min(6, len(entries))) as pool:
+            for idx, px in pool.map(_fetch_idx, enumerate(entries)):
+                fetched_prices[idx] = px
+
+    for idx, entry in enumerate(entries):
         work = json.loads(json.dumps(entry, ensure_ascii=False))
-        close = get_price_with_retry(work["ticker"], fetcher)
+        close = fetched_prices[idx] if idx in fetched_prices else get_price_with_retry(work["ticker"], fetcher)
         if close is None:
             failed.append({"canonical_code": work["canonical_code"], "company": work["company"], "ticker": work["ticker"]})
             continue
@@ -758,9 +770,24 @@ def run_earnings_sentinel(
         companies = [co] if co and co.get("tracking_enabled", True) else []
     fetcher = notices_fetcher or (lambda t: _fetch_notices_from_pipeline(settings, t))
     hits: dict[str, list[str]] = {}
-    for co in companies:
+    fetched_notices: dict[int, list[dict[str, Any]]] = {}
+    if len(companies) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_co(idx_co: tuple[int, dict[str, Any]]) -> tuple[int, list[dict[str, Any]]]:
+            idx, co_item = idx_co
+            try:
+                return idx, fetcher(co_item["symbol"])
+            except Exception:
+                return idx, []
+
+        with ThreadPoolExecutor(max_workers=min(6, len(companies))) as pool:
+            for idx, nlist in pool.map(_fetch_co, enumerate(companies)):
+                fetched_notices[idx] = nlist
+
+    for idx, co in enumerate(companies):
         try:
-            notices = fetcher(co["symbol"])
+            notices = fetched_notices[idx] if idx in fetched_notices else fetcher(co["symbol"])
         except Exception:
             continue
         titles: list[str] = []
