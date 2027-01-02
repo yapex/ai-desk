@@ -119,7 +119,12 @@ class ResearchOrchestrator:
         self._l0_gate_fn = l0_gate_fn
         self._pi_auth_check_runner = pi_auth_check_runner
         self._channel_router = channel_router or ChannelRouter()
-        self._fastpath_runner = fastpath_runner or PiFastpathRunner(settings, store, self._channel_router)
+        self._fastpath_runner = fastpath_runner or PiFastpathRunner(
+            settings,
+            store,
+            self._channel_router,
+            gd_exec_fn=self._run_geminidock_single_ring,
+        )
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._batch_tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
@@ -1862,6 +1867,69 @@ class ResearchOrchestrator:
         payload = _read_step_log_file(wd, step_key, tail_lines=tail_lines, max_bytes=max_bytes)
         payload["run_id"] = run_id
         return payload
+
+    async def _run_geminidock_single_ring(
+        self,
+        *,
+        ring: str,
+        brief_text: str,
+        symbol: str,
+        period: str,
+        company_name: str,
+        node: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Real single-ring GeminiDock fallback handler bound to `enqueue_invest_workup_job(..., rings=[ring])`."""
+        t0 = time.monotonic()
+        try:
+            enq = await enqueue_invest_workup_job(
+                self._settings,
+                symbol=symbol,
+                company_name=company_name,
+                period=period,
+                rings=[ring],
+                submit_companion=False,
+                transport=self._gd_transport,
+            )
+            job_id = str((enq.get("job") or {}).get("job_id") or enq.get("job_id") or "").strip()
+            if not job_id:
+                return {"ok": False, "error": "GeminiDock 未返回 job_id", "text": "", "wall_ms": int((time.monotonic() - t0) * 1000)}
+            deadline = time.monotonic() + 900.0
+            last_job: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                poll = await get_gemini_dock_job(self._settings, job_id, transport=self._gd_transport)
+                last_job = poll.get("job") if isinstance(poll.get("job"), dict) else poll
+                st = str(last_job.get("status") or "")
+                if st in ("done", "failed", "cancelled", "error"):
+                    break
+                await asyncio.sleep(self._gd_poll_interval_sec)
+            if str(last_job.get("status") or "") != "done":
+                return {
+                    "ok": False,
+                    "error": str(last_job.get("error") or f"GeminiDock job {job_id} status={last_job.get('status')}"),
+                    "text": "",
+                    "wall_ms": int((time.monotonic() - t0) * 1000),
+                }
+            res_obj = last_job.get("result") if isinstance(last_job.get("result"), dict) else {}
+            text = str(res_obj.get("reply") or "")
+            reports_map = (res_obj.get("artifacts") or {}).get("reports") or {}
+            if not text and isinstance(reports_map, dict):
+                rpath = reports_map.get(ring) or next(iter(reports_map.values()), "")
+                if rpath and Path(str(rpath)).is_file():
+                    text = Path(str(rpath)).read_text(encoding="utf-8", errors="replace")
+            return {
+                "ok": True,
+                "text": text or f"<!-- BLOCK: meta -->\n{{\"headline\": \"GeminiDock {ring} completed ({job_id})\"}}\n",
+                "wall_ms": int((time.monotonic() - t0) * 1000),
+                "effective_model": str(res_obj.get("model") or "gemini-app-current"),
+                "gd_job_id": job_id,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"GeminiDock single-ring fallback error: {exc}",
+                "text": "",
+                "wall_ms": int((time.monotonic() - t0) * 1000),
+            }
 
     async def submit_gate_decision(
         self,

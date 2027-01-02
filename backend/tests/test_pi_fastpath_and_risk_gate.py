@@ -408,3 +408,53 @@ def test_quota_stats_api_and_cli_and_settings_hot_update(tmp_path: Path, capsys:
         assert rc == 0
         out = json.loads(capsys.readouterr().out)
         assert "pools" in out and "daily" in out and "circuit_breakers" in out
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_real_geminidock_single_ring_fallback_handler(tmp_path: Path) -> None:
+    import httpx
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/jobs":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(body)
+            return httpx.Response(200, json={"ok": True, "job": {"job_id": "job_gd_single_1", "status": "queued"}})
+        if request.method == "GET" and request.url.path == "/v1/jobs/job_gd_single_1":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "job": {
+                        "job_id": "job_gd_single_1",
+                        "status": "done",
+                        "result": {"ok": True, "model": "Neon", "reply": "<!-- BLOCK: meta -->\n{\"risk_tier\": \"🟢 低风险\"}\n"},
+                    },
+                },
+            )
+        return httpx.Response(404, json={"ok": False})
+
+    cfg = _make_settings(tmp_path)
+    store = StateStore(cfg)
+    orch = ResearchOrchestrator(
+        cfg,
+        store,
+        gd_transport=httpx.MockTransport(handler),
+        gd_poll_interval_sec=0.01,
+    )
+    assert orch._fastpath_runner._gd_exec_fn is not None
+    res = await orch._run_geminidock_single_ring(
+        ring="risk-scan",
+        brief_text="# brief",
+        symbol="09961.HK",
+        period="2026Q3",
+        company_name="携程集团",
+    )
+    assert res["ok"] is True
+    assert res["gd_job_id"] == "job_gd_single_1"
+    assert res["effective_model"] == "Neon"
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["task_type"] == "invest.workup"
+    assert seen_payloads[0]["payload"]["rings"] == ["risk-scan"]
+
