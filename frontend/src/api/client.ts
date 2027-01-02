@@ -871,13 +871,22 @@ export const api = {
 
   submitResearchGateDecision: (
     runId: string,
-    payload: { action: 'continue' | 'continue_partial' | 'stop_and_archive'; rings?: string[]; human_note?: string }
+    payload: {
+      action: 'continue' | 'continue_partial' | 'stop_and_archive' | 'retry_prepare' | 'continue_with_gaps'
+      rings?: string[]
+      human_note?: string
+    }
   ) =>
     reqJson<{ run: ResearchRunRecord }>(`/api/research/runs/${encodeURIComponent(runId)}/gate-decision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  getResearchRunDataQuality: (runId: string) =>
+    reqJson<{ available: boolean; source: string; data_quality: import('../types').DataQualitySummary | null }>(
+      `/api/research/runs/${encodeURIComponent(runId)}/data-quality`
+    ),
 
   startResearchBatch: (payload: {
     title?: string

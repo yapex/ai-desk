@@ -430,7 +430,7 @@ class ResearchOrchestrator:
             raise
         except Exception as exc:
             now = utc_now_iso()
-            err_msg = str(exc)[:400]
+            err_msg = str(exc)[:2000]
             cur = self._store.get_research_run(run_id)
             if cur is not None:
                 for st in cur.get("step_records") or []:
@@ -1956,12 +1956,41 @@ class ResearchOrchestrator:
         act = str(action or "").strip().lower()
         if act == "stop":
             act = "stop_and_archive"
-        if act not in ("continue", "continue_partial", "stop_and_archive"):
-            raise ValueError(f"不支持的闸门决策 action={action!r}，应为 continue / continue_partial / stop_and_archive。")
+
+        is_dq_gate = str(run.get("current_step") or "") == "waiting_human:data_quality_gate"
+        gate_type = "data_quality_gate" if is_dq_gate else "risk_gate"
+        if is_dq_gate:
+            if act == "continue":
+                act = "continue_with_gaps"
+            if act not in ("retry_prepare", "continue_with_gaps", "stop_and_archive"):
+                raise ValueError(
+                    f"Wave 0 数据体检闸门不支持 action={action!r}，应为 retry_prepare / continue_with_gaps / stop_and_archive。"
+                )
+        else:
+            if act not in ("continue", "continue_partial", "stop_and_archive"):
+                raise ValueError(
+                    f"不支持的闸门决策 action={action!r}，应为 continue / continue_partial / stop_and_archive。"
+                )
 
         work_dir = Path(str(run.get("work_dir") or self._settings.research_runs_dir / run_id))
         work_dir.mkdir(parents=True, exist_ok=True)
         batch_id = str(run.get("batch_id") or "")
+
+        prev_hd = run.get("human_decision") if isinstance(run.get("human_decision"), dict) else {}
+        prev_history = list(prev_hd.get("decisions") or [])
+        if prev_hd.get("action") and not prev_history:
+            prev_history.append({k: v for k, v in prev_hd.items() if k != "decisions"})
+
+        def _make_decision(selected: list[str]) -> dict[str, Any]:
+            rec = {
+                "gate_type": gate_type,
+                "decided_at": utc_now_iso(),
+                "action": act,
+                "selected_rings": selected,
+                "human_note": str(human_note or "").strip(),
+                "actor": actor,
+            }
+            return {**rec, "decisions": prev_history + [rec]}
 
         if act == "stop_and_archive":
             for st in run.get("step_records") or []:
@@ -1973,13 +2002,7 @@ class ResearchOrchestrator:
                         status="skipped",
                         finished_at=utc_now_iso(),
                     )
-            decision = {
-                "decided_at": utc_now_iso(),
-                "action": "stop_and_archive",
-                "selected_rings": [],
-                "human_note": str(human_note or "").strip(),
-                "actor": actor,
-            }
+            decision = _make_decision([])
             reports = {
                 str(st["step_key"]): str(st["report_path"])
                 for st in (run.get("step_records") or [])
@@ -2007,6 +2030,60 @@ class ResearchOrchestrator:
                 self._store.refresh_research_batch_counts(batch_id)
             return updated or run
 
+        if is_dq_gate:
+            if act == "continue_with_gaps":
+                from .research_fastpath import dq_has_basis_anomaly
+
+                l0_snap = run.get("l0_summary") if isinstance(run.get("l0_summary"), dict) else {}
+                dq_snap = l0_snap.get("data_quality") if isinstance(l0_snap.get("data_quality"), dict) else {}
+                if dq_has_basis_anomaly(dq_snap):
+                    raise ValueError(
+                        "存在 S1–S4 口径异常/错数（basis_anomaly），禁止带错数继续执行；请先选择「重抽数据并重试」或「中止并归档」。"
+                    )
+            all_steps = list(run.get("steps") or ["risk", "3r", "teardown"])
+            decision = _make_decision(all_steps)
+            updated = self._store.update_research_run(
+                run_id,
+                status="running",
+                current_step="risk",
+                human_decision=decision,
+                finished_at=None,
+            )
+            if batch_id:
+                self._store.refresh_research_batch_counts(batch_id)
+
+            async def _resume_from_dq() -> None:
+                try:
+                    await self._fastpath_runner.execute_pipeline(
+                        run_id=run_id,
+                        symbol=str(run.get("symbol") or ""),
+                        canonical_code=str(run.get("canonical_code") or ""),
+                        company_name=str(run.get("company_name") or run.get("symbol") or ""),
+                        period=str(run.get("period") or ""),
+                        steps=all_steps,
+                        work_dir=work_dir,
+                        resume_wave2_only=False,
+                        human_note=str(human_note or "").strip(),
+                        batch_id=batch_id,
+                        skip_dq_gate=(act == "continue_with_gaps"),
+                        force_reprepare=(act == "retry_prepare"),
+                    )
+                except Exception as exc:
+                    self._store.update_research_run(
+                        run_id,
+                        status="error",
+                        current_step="failed",
+                        error=str(exc)[:2000],
+                        finished_at=utc_now_iso(),
+                    )
+                    if batch_id:
+                        self._store.refresh_research_batch_counts(batch_id)
+                finally:
+                    self._tasks.pop(run_id, None)
+
+            self._tasks[run_id] = asyncio.create_task(_resume_from_dq())
+            return updated or self._store.get_research_run(run_id) or run
+
         # continue / continue_partial -> resume Wave 2 ONLY (never re-run risk-scan)
         raw_rings = list(rings or [])
         norm_steps: list[str] = []
@@ -2029,13 +2106,7 @@ class ResearchOrchestrator:
                     finished_at=utc_now_iso(),
                 )
 
-        decision = {
-            "decided_at": utc_now_iso(),
-            "action": act,
-            "selected_rings": norm_steps,
-            "human_note": str(human_note or "").strip(),
-            "actor": actor,
-        }
+        decision = _make_decision(norm_steps)
         updated = self._store.update_research_run(
             run_id,
             status="running",

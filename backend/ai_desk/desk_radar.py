@@ -153,6 +153,7 @@ def load_recent_research(
                         "status": str(r.get("status") or "done"),
                         "current_step": str(r.get("current_step") or ""),
                         "l0_passed": r.get("l0_passed"),
+                        "data_quality": l0_summary.get("data_quality") if isinstance(l0_summary.get("data_quality"), dict) else None,
                         "rings": list(dict.fromkeys(eff_rings)),
                         "skill_versions": dict(l0_summary.get("skill_versions") or {}),
                         "created_at": str(r.get("created_at") or ""),

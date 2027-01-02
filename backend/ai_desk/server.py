@@ -1300,6 +1300,33 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
         return {"run": run}
 
+    @app.get("/api/research/runs/{run_id}/data-quality")
+    async def get_research_run_data_quality(run_id: str) -> dict[str, Any]:
+        run = store.get_research_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
+        candidates: list[Path] = []
+        for base_raw in (run.get("work_dir"), run.get("archive_dir")):
+            if base_raw:
+                b = Path(str(base_raw))
+                candidates.append(b / "compiled" / "data_quality_report.json")
+                candidates.append(b / "data_quality_report.json")
+        l0 = run.get("l0_summary") if isinstance(run.get("l0_summary"), dict) else {}
+        dq_snap = l0.get("data_quality") if isinstance(l0.get("data_quality"), dict) else None
+        if dq_snap and dq_snap.get("report_path"):
+            candidates.insert(0, Path(str(dq_snap["report_path"])))
+        for p in candidates:
+            if p.is_file():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return {"available": True, "source": "file", "data_quality": data}
+                except Exception:
+                    pass
+        if dq_snap:
+            return {"available": True, "source": "snapshot", "data_quality": dq_snap}
+        return {"available": False, "source": "none", "data_quality": None}
+
     @app.post("/api/research/runs/{run_id}/cancel")
     async def cancel_research_run(run_id: str) -> dict[str, Any]:
         run = await research_orch.cancel_run(run_id)
