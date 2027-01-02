@@ -1343,7 +1343,10 @@ export const api = {
     }),
 
   runLoopJobNow: (jobKey: LoopJobKey) =>
-    reqJson<{ run: LoopJobRunRecord }>(`/api/loop/jobs/${encodeURIComponent(jobKey)}/run`, {
-      method: 'POST',
-    }),
+    reqJson<{ run?: LoopJobRunRecord; accepted?: boolean; status?: string; job_key?: string }>(
+      `/api/loop/jobs/${encodeURIComponent(jobKey)}/run`,
+      {
+        method: 'POST',
+      }
+    ),
 }

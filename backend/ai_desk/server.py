@@ -1063,10 +1063,13 @@ def create_app(
         if hit:
             return cached
         res = await pi_auth.get_status(provider=provider)
-        return _cache_set(ck, res)
+        if isinstance(res, dict) and res.get("status") == "ok":
+            return _cache_set(ck, res)
+        return res
 
     @app.post("/api/agent/auth/reauth")
     async def start_agent_reauth(request: Request) -> dict[str, Any]:
+        _cache_invalidate("auth_status:", "desk_radar")
         remote: bool | None = None
         try:
             body = await request.json()
@@ -1107,7 +1110,7 @@ def create_app(
 
     @app.get("/api/desk/radar")
     async def get_desk_radar() -> dict[str, Any]:
-        hit, cached = _cache_get("desk_radar", 10.0)
+        hit, cached = _cache_get("desk_radar", 5.0)
         if hit:
             return cached
 
@@ -1512,6 +1515,8 @@ def create_app(
         store.save_loop_scheduler_prefs(patch)
         return await get_loop_scheduler_status()
 
+    _bg_loop_tasks: dict[str, asyncio.Task[Any]] = {}
+
     @app.post("/api/loop/jobs/{job_key}/run")
     async def trigger_loop_job(
         job_key: str,
@@ -1520,11 +1525,25 @@ def create_app(
     ) -> Any:
         if job_key not in VALID_JOB_KEYS:
             raise HTTPException(status_code=400, detail=f"不支持的任务：{job_key}")
-        _cache_invalidate("desk_radar")
         if sync:
             rec = await loop_scheduler.run_job(job_key, trigger="manual", dry_run=dry_run)
+            _cache_invalidate("desk_radar")
             return {"run": rec}
-        asyncio.create_task(loop_scheduler.run_job(job_key, trigger="manual", dry_run=dry_run))
+        existing_task = _bg_loop_tasks.get(job_key)
+        if existing_task is not None and not existing_task.done():
+            return JSONResponse(
+                status_code=202,
+                content={"accepted": True, "job_key": job_key, "dry_run": dry_run, "status": "already_running"},
+            )
+
+        async def _run_bg() -> None:
+            try:
+                await loop_scheduler.run_job(job_key, trigger="manual", dry_run=dry_run)
+            finally:
+                _bg_loop_tasks.pop(job_key, None)
+                _cache_invalidate("desk_radar")
+
+        _bg_loop_tasks[job_key] = asyncio.create_task(_run_bg())
         return JSONResponse(
             status_code=202,
             content={"accepted": True, "job_key": job_key, "dry_run": dry_run, "status": "queued"},
@@ -2228,6 +2247,7 @@ def create_app(
             sort_order=existing["sort_order"],
         )
         index_mgr.invalidate(updated["id"])
+        _cache_invalidate("wikis_list", "desk_radar")
         return updated
 
     @app.delete("/api/wikis/{wiki_id}")
@@ -2236,6 +2256,7 @@ def create_app(
         if not ok:
             raise WikiPageNotFoundError(f"未找到挂载的 Wiki：{wiki_id}")
         index_mgr.invalidate(wiki_id)
+        _cache_invalidate("wikis_list", "desk_radar")
         return {"ok": True, "deleted_id": wiki_id}
 
     @app.get("/api/wikis/{wiki_id}/tree")

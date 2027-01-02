@@ -55,7 +55,10 @@ export function LoopSchedulerSection({ wikis, onMessage }: LoopSchedulerSectionP
     try {
       const res = await api.runLoopJobNow(key)
       await load()
-      onMessage?.({ text: `${formatLoopJobLabel(key)}：${res.run.summary}` })
+      const msg = res.run?.summary
+        ? `${formatLoopJobLabel(key)}：${res.run.summary}`
+        : `${formatLoopJobLabel(key)}：已入队后台执行（${res.status || 'queued'}），稍后刷新查看结果`
+      onMessage?.({ text: msg })
     } catch (err) {
       onMessage?.({
         text: err instanceof Error ? err.message : '任务试跑失败',

@@ -135,3 +135,22 @@ def test_slow_endpoints_ttl_cache_and_async_loop_trigger(tmp_path: Path) -> None
         r_sync = client.post("/api/loop/jobs/primary_watch/run", params={"dry_run": "true", "sync": "1"})
         assert r_sync.status_code == 200
         assert "run" in r_sync.json()
+
+        # Verify wiki PATCH and DELETE invalidate /api/wikis TTL cache immediately
+        wdir = tmp_path / "demo_wiki"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "index.md").write_text("# Demo\n", encoding="utf-8")
+        r_add = client.post("/api/wikis", json={"id": "demo_wiki", "name": "Demo V1", "root_path": str(wdir)})
+        assert r_add.status_code == 200
+        w1 = {w["id"]: w["name"] for w in client.get("/api/wikis").json()["wikis"]}
+        assert w1.get("demo_wiki") == "Demo V1"
+
+        r_patch = client.patch("/api/wikis/demo_wiki", json={"name": "Demo V2"})
+        assert r_patch.status_code == 200
+        w2 = {w["id"]: w["name"] for w in client.get("/api/wikis").json()["wikis"]}
+        assert w2.get("demo_wiki") == "Demo V2"
+
+        r_del = client.delete("/api/wikis/demo_wiki")
+        assert r_del.status_code == 200
+        w3 = {w["id"]: w["name"] for w in client.get("/api/wikis").json()["wikis"]}
+        assert "demo_wiki" not in w3

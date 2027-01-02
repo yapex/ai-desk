@@ -630,6 +630,7 @@ async def run_primary_watch(
     total_timeout_sec: float = 780.0,
     retry_delay_sec: float = 3.0,
     l1_concurrency: int = 6,
+    channel_router: ChannelRouter | None = None,
 ) -> dict[str, Any]:
     """Execute one serial Primary Info Watch scan across selected companies."""
     t_start = time.monotonic()
@@ -671,8 +672,9 @@ async def run_primary_watch(
 
     # Consult ChannelRouter for dual-quota Layer B routing (balanced/quota_save -> geminidock_web)
     fp_cfg = store.get_research_fastpath_config() if hasattr(store, "get_research_fastpath_config") else {}
+    router = channel_router or ChannelRouter()
     pw_route = (
-        ChannelRouter().resolve_route(fp_cfg, task_class="primary_watch", gd_enabled=settings.gemini_dock_enabled)
+        router.resolve_route(fp_cfg, task_class="primary_watch", gd_enabled=settings.gemini_dock_enabled)
         if fp_cfg
         else []
     )
