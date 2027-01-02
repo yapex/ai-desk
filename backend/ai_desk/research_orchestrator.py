@@ -2031,6 +2031,15 @@ class ResearchOrchestrator:
             return updated or run
 
         if is_dq_gate:
+            if act == "continue_with_gaps":
+                from .research_fastpath import dq_has_basis_anomaly
+
+                l0_snap = run.get("l0_summary") if isinstance(run.get("l0_summary"), dict) else {}
+                dq_snap = l0_snap.get("data_quality") if isinstance(l0_snap.get("data_quality"), dict) else {}
+                if dq_has_basis_anomaly(dq_snap):
+                    raise ValueError(
+                        "存在 S1–S4 口径异常/错数（basis_anomaly），禁止带错数继续执行；请先选择「重抽数据并重试」或「中止并归档」。"
+                    )
             all_steps = list(run.get("steps") or ["risk", "3r", "teardown"])
             decision = _make_decision(all_steps)
             updated = self._store.update_research_run(

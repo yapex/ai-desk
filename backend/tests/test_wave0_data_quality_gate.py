@@ -320,4 +320,148 @@ def test_wave0_continue_with_gaps_and_retry_prepare_orchestrator(tmp_path: Path)
             assert last["resume_wave2_only"] is False
 
     asyncio.run(_run_both())
+
     assert len(captured_calls) == 2
+
+
+def test_stage2_review_regressions_refresh_flags_basis_anomaly_and_bundle_period(tmp_path: Path) -> None:
+    """Cover Stage 2 review fixes: P1-1 refresh flags, P1-2 basis_anomaly reject vs missed_extract bypass, P2 period/mtime."""
+    import os
+    import pytest
+    from unittest.mock import patch
+
+    settings = _make_settings(tmp_path)
+    store = DeskStore(settings)
+
+    # P2-1: explicit missing period returns (None, None); newer period beats older period with newer mtime
+    bdir = settings.invest_db_dir / "600519" / "bundles"
+    bdir.mkdir(parents=True, exist_ok=True)
+    p_old = bdir / "FY2025.json"
+    p_new = bdir / "FY2026Q3.json"
+    p_new.write_text("{}", encoding="utf-8")
+    p_old.write_text("{}", encoding="utf-8")
+    os.utime(p_new, (1000, 1000))
+    os.utime(p_old, (2000, 2000))
+    got_missing, _ = find_existing_bundle(settings, canonical_code="sh600519", symbol="600519.SH", period="2026Q2")
+    assert got_missing is None
+    got_latest, _ = find_existing_bundle(settings, canonical_code="sh600519", symbol="600519.SH", period="")
+    assert got_latest == p_new
+
+    # P1-1: _default_prepare(force_refresh=True) MUST pass --refresh --no-reuse and --period
+    dp_dir = settings.invest_skills_dir / "data-pipeline" / "scripts"
+    dp_dir.mkdir(parents=True, exist_ok=True)
+    (dp_dir / "data_pipeline.py").write_text("# stub\n", encoding="utf-8")
+    captured_cmds: list[list[str]] = []
+
+    async def fake_subproc(cmd: list[str], *, timeout_sec: int = 120):
+        captured_cmds.append(cmd)
+        out_idx = cmd.index("--out") + 1
+        out_p = Path(cmd[out_idx])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text("{}", encoding="utf-8")
+        return 0, {}, "{}", ""
+
+    async def _run_prepare() -> None:
+        runner = PiFastpathRunner(settings, store, ChannelRouter())
+        with patch("ai_desk.research_fastpath._run_subprocess_json", side_effect=fake_subproc):
+            await runner._default_prepare(
+                symbol="00700.HK", canonical_code="hk00700", period="2026Q3",
+                work_dir=tmp_path / "wp", force_refresh=True,
+            )
+
+    asyncio.run(_run_prepare())
+    assert len(captured_cmds) == 1
+    assert "--refresh" in captured_cmds[0]
+    assert "--no-reuse" in captured_cmds[0]
+    assert "--period" in captured_cmds[0] and "2026Q3" in captured_cmds[0]
+
+    # P1-2: orchestrator rejects continue_with_gaps on basis_anomaly (ValueError -> HTTP 400)
+    orch = ResearchOrchestrator(settings, store)
+    r_corrupt = store.create_research_run(
+        symbol="002027.SZ", canonical_code="sz002027", company_name="分众传媒",
+        period="FY2026Q3", user_prompt="test", intent_kind="company_workup",
+        engine="pi_fastpath", steps=["risk", "3r", "teardown"], work_dir=str(tmp_path / "wc"),
+    )
+    store.update_research_run(
+        r_corrupt["id"],
+        status="waiting_human",
+        current_step="waiting_human:data_quality_gate",
+        l0_summary={
+            "data_quality": {
+                "grade": "red",
+                "gate_passed": False,
+                "summary_counts": {"blocking": 1, "warning": 0, "info": 0, "by_reason": {"basis_anomaly": 1}},
+            }
+        },
+    )
+    with pytest.raises(ValueError, match="basis_anomaly"):
+        asyncio.run(orch.submit_gate_decision(r_corrupt["id"], action="continue_with_gaps"))
+
+    # P1-2b: when skip_dq_gate=True on missed_extract (no basis_anomaly) and brief exists, pipeline proceeds
+    async def _run_bypass() -> None:
+        wdir = tmp_path / "wb"
+        bp = wdir / "bundle.json"
+        wdir.mkdir(parents=True, exist_ok=True)
+        bp.write_text("{}", encoding="utf-8")
+
+        async def fake_prep(**kw: Any):
+            return bp, None, None
+
+        async def fake_comp(*, out_dir: Path, rings: list[str], **kw: Any):
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "dossier.json").write_text("{}", encoding="utf-8")
+            (out_dir / "brief_risk-scan.md").write_text("# risk brief", encoding="utf-8")
+            return {
+                "ok": False,
+                "data_quality": {
+                    "grade": "red", "gate_passed": False, "headline": "missing FY2025Q3",
+                    "summary_counts": {"blocking": 1, "warning": 0, "info": 0, "by_reason": {"missed_extract": 1}},
+                },
+            }
+
+        async def fake_pi(**kw: Any):
+            return {"ok": True, "text": "judgment", "wall_ms": 10}
+
+        async def fake_hyd(*, out_path: Path, **kw: Any):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text("# report", encoding="utf-8")
+            return {"ok": True, "report_path": str(out_path), "failed_codes": []}
+
+        r_miss = store.create_research_run(
+            symbol="00700.HK", canonical_code="hk00700", company_name="腾讯",
+            period="FY2026Q3", user_prompt="t", intent_kind="company_workup",
+            engine="pi_fastpath", steps=["risk"], work_dir=str(wdir),
+        )
+        runner = PiFastpathRunner(
+            settings, store, ChannelRouter(),
+            pi_exec_fn=fake_pi, compile_fn=fake_comp, hydrate_fn=fake_hyd, prepare_fn=fake_prep,
+        )
+        out = await runner.execute_pipeline(
+            run_id=r_miss["id"], symbol="00700.HK", canonical_code="hk00700", company_name="腾讯",
+            period="FY2026Q3", steps=["risk"], work_dir=wdir, skip_dq_gate=True,
+        )
+        assert out["status"] == "done"
+
+        # P2-4: reprepare_error recorded when auto_reprepare_once raises
+        async def boom_prep(*, force_refresh: bool = False, **kw: Any):
+            if force_refresh:
+                raise RuntimeError("network down")
+            return bp, None, None
+
+        r_err = store.create_research_run(
+            symbol="00700.HK", canonical_code="hk00700", company_name="腾讯",
+            period="FY2026Q3", user_prompt="t", intent_kind="company_workup",
+            engine="pi_fastpath", steps=["risk"], work_dir=str(tmp_path / "we"),
+        )
+        runner_e = PiFastpathRunner(
+            settings, store, ChannelRouter(),
+            pi_exec_fn=fake_pi, compile_fn=fake_comp, hydrate_fn=fake_hyd, prepare_fn=boom_prep,
+        )
+        out_e = await runner_e.execute_pipeline(
+            run_id=r_err["id"], symbol="00700.HK", canonical_code="hk00700", company_name="腾讯",
+            period="FY2026Q3", steps=["risk"], work_dir=tmp_path / "we",
+        )
+        assert out_e["status"] == "waiting_human"
+        assert "network down" in ((out_e.get("l0_summary") or {}).get("data_quality") or {}).get("reprepare_error", "")
+
+    asyncio.run(_run_bypass())

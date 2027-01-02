@@ -503,15 +503,25 @@ export function ResearchFlowCard({
                     >
                       重抽数据并重试
                     </button>
-                    <button
-                      type="button"
-                      disabled={gateSubmitting}
-                      onClick={() => void handleGateDecision('continue_with_gaps')}
-                      className="rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:bg-black/5 disabled:opacity-50"
-                      style={{ borderColor: 'var(--wd-border)' }}
-                    >
-                      确认带缺口继续跑
-                    </button>
+                    {(() => {
+                      const dqObj = dqDetail || activeDqSnap
+                      const basisAnomalyCount = dqObj?.summary_counts?.by_reason?.basis_anomaly || 0
+                      const hasBasisAnomaly =
+                        basisAnomalyCount > 0 ||
+                        (dqDetail?.items || []).some((it) => it.reason_code === 'basis_anomaly' && it.severity === 'blocking')
+                      return (
+                        <button
+                          type="button"
+                          disabled={gateSubmitting || hasBasisAnomaly}
+                          title={hasBasisAnomaly ? '存在 S1–S4 口径异常/错数，禁止带错数继续跑' : undefined}
+                          onClick={() => void handleGateDecision('continue_with_gaps')}
+                          className="rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-45"
+                          style={{ borderColor: 'var(--wd-border)' }}
+                        >
+                          {hasBasisAnomaly ? '错数禁放行（请先重抽）' : '确认带缺口继续跑'}
+                        </button>
+                      )
+                    })()}
                     <button
                       type="button"
                       disabled={gateSubmitting}

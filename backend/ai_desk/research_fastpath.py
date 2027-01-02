@@ -328,6 +328,34 @@ def parse_pi_json_stream(stdout_text: str) -> tuple[str, dict[str, Any], str]:
 _FY_CANONICAL_STEM_RE = re.compile(r"^FY\d{4}(?:Q[1-4]|H[12])?$", re.I)
 
 
+def _parse_bundle_period_tuple(stem: str) -> tuple[int, int]:
+    """Parse canonical/legacy bundle stem (e.g. FY2026Q3, 2025H1, FY2024) into sortable (year, sub_rank)."""
+    m = re.match(r"^(?:FY)?(20\d{2})(Q[1-4]|H[12])?$", (stem or "").strip(), flags=re.I)
+    if not m:
+        return (0, 0)
+    year = int(m.group(1))
+    sub = (m.group(2) or "").upper()
+    rank = {"Q1": 1, "H1": 2, "Q2": 2, "Q3": 3, "H2": 4, "Q4": 4, "": 5}.get(sub, 0)
+    return (year, rank)
+
+
+def dq_has_basis_anomaly(dq: dict[str, Any] | None) -> bool:
+    """Return True when Wave 0 data quality report flags S1-S4 corrupt/basis_anomaly issues."""
+    if not isinstance(dq, dict):
+        return False
+    sc = dq.get("summary_counts") if isinstance(dq.get("summary_counts"), dict) else {}
+    by_reason = sc.get("by_reason") if isinstance(sc.get("by_reason"), dict) else {}
+    if int(by_reason.get("basis_anomaly") or 0) > 0:
+        return True
+    items = dq.get("items") if isinstance(dq.get("items"), list) else []
+    return any(
+        isinstance(it, dict)
+        and str(it.get("reason_code") or "") == "basis_anomaly"
+        and str(it.get("severity") or "") == "blocking"
+        for it in items
+    )
+
+
 def find_existing_bundle(
     settings: Settings,
     *,
@@ -365,16 +393,18 @@ def find_existing_bundle(
     if period:
         p_norm = period.upper().lstrip("FY")
         matched = [p for p in all_candidates if p_norm in p.stem.upper()]
-        if matched:
-            pool = matched
+        if not matched:
+            return None, None
+        pool = matched
 
-    def _sort_key(p: Path) -> tuple[int, float]:
+    def _sort_key(p: Path) -> tuple[int, tuple[int, int], float]:
         is_fy = 1 if _FY_CANONICAL_STEM_RE.match(p.stem) else 0
+        p_tuple = _parse_bundle_period_tuple(p.stem)
         try:
             mt = p.stat().st_mtime
         except OSError:
             mt = 0.0
-        return (is_fy, mt)
+        return (is_fy, p_tuple, mt)
 
     pool.sort(key=_sort_key, reverse=True)
     bundle = pool[0]
@@ -551,6 +581,10 @@ class PiFastpathRunner:
             "--db-root", str(self._settings.invest_db_dir),
             "--out", str(out_bundle),
         ]
+        if period:
+            cmd.extend(["--period", period])
+        if force_refresh:
+            cmd.extend(["--refresh", "--no-reuse"])
         rc, _, out, err = await _run_subprocess_json(cmd, timeout_sec=300)
         if rc != 0 or not out_bundle.is_file():
             raise RuntimeError(f"确定性备料失败 (rc={rc}): {(err or out)[-2000:]}")
@@ -1026,10 +1060,8 @@ class PiFastpathRunner:
             return False
         if bool(cfg.get("missed_core_blocks", True)):
             return True
-        sc = dq.get("summary_counts") if isinstance(dq.get("summary_counts"), dict) else {}
-        by_reason = sc.get("by_reason") if isinstance(sc.get("by_reason"), dict) else {}
-        # When missed_core_blocks=False, only block on basis_anomaly / hard_fail
-        return int(by_reason.get("basis_anomaly") or 0) > 0 or int(sc.get("hard_fail") or 0) > 0
+        # When missed_core_blocks=False, only block on basis_anomaly (S1-S4 corrupt data)
+        return dq_has_basis_anomaly(dq)
 
     async def _call_prepare(
         self,
@@ -1146,6 +1178,7 @@ class PiFastpathRunner:
             )
             dq_summary = self._extract_dq_summary(comp_w1, compiled_dir) or dq_summary
             auto_reprepared = False
+            reprepare_error = ""
             if (
                 not skip_dq_gate
                 and self._dq_blocks_gate(dq_summary, cfg)
@@ -1170,12 +1203,14 @@ class PiFastpathRunner:
                         rings=["risk-scan"],
                     )
                     dq_summary = self._extract_dq_summary(comp_w1, compiled_dir) or dq_summary
-                except Exception:
-                    pass
+                except Exception as exc:
+                    reprepare_error = str(exc)[:500]
 
             if not skip_dq_gate and self._dq_blocks_gate(dq_summary, cfg):
                 assert dq_summary is not None
                 dq_summary["auto_reprepared"] = auto_reprepared
+                if reprepare_error:
+                    dq_summary["reprepare_error"] = reprepare_error
                 for s_key in ("risk", "3r", "teardown"):
                     if s_key in steps:
                         lbl = {"risk": "财报排雷（v2.0）", "3r": "3R 框架与估值", "teardown": "财报拆解（v4.0）"}[s_key]
@@ -1216,7 +1251,13 @@ class PiFastpathRunner:
                 return self._store.get_research_run(run_id) or {}
 
             if not comp_w1.get("ok"):
-                raise RuntimeError(self._format_compile_error(comp_w1, compiled_dir, "Wave 1"))
+                can_bypass_with_gaps = (
+                    skip_dq_gate
+                    and not dq_has_basis_anomaly(dq_summary)
+                    and (compiled_dir / "brief_risk-scan.md").is_file()
+                )
+                if not can_bypass_with_gaps:
+                    raise RuntimeError(self._format_compile_error(comp_w1, compiled_dir, "Wave 1"))
 
             r_res = await self.execute_ring(
                 ring="risk-scan",

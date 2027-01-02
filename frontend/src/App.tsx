@@ -633,7 +633,9 @@ export default function App() {
       query: r.user_prompt || `研究 ${r.company_name}`,
       reason:
         r.status === 'waiting_human'
-          ? 'Wave 1 排雷闸门已拦截，等待你确认是否继续并发跑 3R + 拆解或终止归档。'
+          ? r.current_step === 'waiting_human:data_quality_gate'
+            ? 'Wave 0 数据体检闸门已拦截（0 Token），请先查看缺口/异常明细并决定重抽、放行或归档。'
+            : 'Wave 1 排雷闸门已拦截，等待你确认是否继续并发跑 3R + 拆解或终止归档。'
           : '任务正在后台执行中，可实时查看进度或停止。',
       plan: {
         symbol: r.symbol,
