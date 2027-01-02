@@ -1,6 +1,6 @@
 # Spec：AI Desk 投研 10 倍提速重构 —— Pi (Google AI Ultra) 原生快路径 + 排雷先行人工闸门（Risk-First Gate）
 
-- **状态**：Draft（待用户确认 Schema 变更与实施清单后派发 @产品研发）
+- **状态**：Draft（v1.1，已按 `#199/#203` 补齐双额度综合调度、有序降级链与渠道观测；待用户确认 Schema 变更与实施清单后派发 @产品研发）
 - **作者**：@架构调研员
 - **依据**：[research/ai-desk-10x-architecture-audit.md](../../research/ai-desk-10x-architecture-audit.md)、[docs/adr/0002-pi-ultra-risk-first-fastpath.md](../adr/0002-pi-ultra-risk-first-fastpath.md)
 - **涉及仓库**：
@@ -20,13 +20,14 @@
 
 ### 1.2 非目标
 - 不放宽或删除任何既有 `H1–H8` / `Q1–Q3` / `F3` 门禁规则；
-- 不废弃 `GeminiDock`（保留为可选备路，通过引擎参数或路由配置一键回切）；
+- 不废弃 `GeminiDock`（作为零外接额度的例行通道与末级保底通道长期保留，且与上层编译/闸门/水合契约彻底解耦）；
 - 不修改 `yapex_ob` 直写禁令（所有报告仍归档至 `archive_dir` / 待审收件箱，不直写知识库）。
 
 ### 1.3 工程硬红线（对齐工作室既有决策）
-- **配置驱动，严禁写死**（`decisions/concurrency-cap-read-from-config.md`）：模型名、thinking 档位、公司并发度、LLM 并发度、超时时间、排雷自动放行档位 **全部从 `settings_kv` / `Settings` 读取**，仅设合理默认值。
-- **限流自适应退避**（`decisions/scheduler-ledger-serial-execution.md`）：Pi / `google-ai-ultra` 或备用 Provider 遇到 HTTP 429 / 限流报错时，自动降低并发槽位并指数退避重试（默认最大退避 2 次，可配置）。
-- **OAuth 路由边界**（`lessons/ultra-credits-claim-before-api-key.md`）：`google-ai-ultra` 走 Pi CLI 原生 OAuth 凭据（`/data/auth/auth.json`），不混用 Gemini API Key 路径。
+- **配置驱动，严禁写死**（`decisions/concurrency-cap-read-from-config.md`）：模型名、thinking 档位、公司并发度、LLM 并发度、超时时间、排雷自动放行档位、`quota_policy` 与 `fallback_chain` 熔断参数 **全部从 `settings_kv` / `Settings` 读取**，仅设合理默认值。
+- **限流自适应退避与有序降级**（`decisions/scheduler-ledger-serial-execution.md`）：`pi_fastpath` / `google-ai-ultra` 或中间通道遇到 HTTP 429、配额耗尽或连续失败时，先降并发指数退避重试，达熔断阈值后按 `fallback_chain` 顺次降级至下一可用通道（末级保底 `geminidock`）。
+- **GeminiDock 串行并发收敛硬约束**（`decisions/gemini-dock-serial-deep-research.md`）：任何任务一旦路由或降级至 `geminidock`，公司级并发必须自动收敛至 **`batch_budget=1`**，严禁将 `pi_fastpath` 的高并发度透传冲击本机 `Gemini.app`。
+- **额度池显式隔离**（`lessons/ultra-credits-claim-before-api-key.md`）：显式区分 `pi_oauth`（Google AI Ultra 外接 Agent OAuth）、`developer_credits_api`（须手动认领 credits 的 API Key 通道）、`geminidock_web`（本机 `Gemini.app` 网页端原生额度）与 `magpie` 四类额度池，严禁混算或误将 API Key 当作 Ultra 免费外接额度。
 
 ---
 
@@ -70,12 +71,14 @@ stateDiagram-v2
 
 ### 3.1 SQLite Migration `v13`（`backend/ai_desk/migrations.py` & `db.py`）
 
+> **Schema 稳定性说明**：本次补充的双额度调度策略与渠道消耗观测 **不改动 Migration `v13` 表结构**（仍维持 `research_runs` 增量 5 列 + 新增 `research_batches` 表），渠道观测字段统一落盘在 `v13` 既有的 `research_runs.timing_json`（与产物 `run_manifest.json` / `timing_report.json` 同构双写），`GET /api/research/quota-stats` 按时间窗聚合查询，避免无谓的 Schema 膨胀。
+
 1. **扩展 `research_runs` 表**（全部 `ALTER TABLE ... ADD COLUMN` 向后兼容，零破坏已有数据）：
    - `batch_id TEXT NOT NULL DEFAULT ''`（关联批量任务，建索引 `idx_research_runs_batch_id`）
    - `topology TEXT NOT NULL DEFAULT 'risk_first_gate'`（取值：`risk_first_gate` | `a2_safe` | `legacy_serial`）
    - `risk_gate_json TEXT NOT NULL DEFAULT '{}'`（Wave 1 排雷闸门结构化快照：`{evaluated_at, passed, tier_code, tier_label, headline, l0_passed, red_flags, top_doubt, report_path, auto_pass_tiers}`）
    - `human_decision_json TEXT NOT NULL DEFAULT '{}'`（人工介入决策留痕：`{decided_at, action, selected_rings, human_note, actor}`）
-   - `timing_json TEXT NOT NULL DEFAULT '{}'`（各阶段精确毫秒计时，与 `timing_report.json` 同构）
+   - `timing_json TEXT NOT NULL DEFAULT '{}'`（各阶段精确毫秒计时 + 渠道消耗观测：`{wall_ms, quota_policy, effective_engine, effective_provider, quota_pool, effective_model, fallback_events, rate_limit_hits, rings: {...}}`，与 `timing_report.json` / `run_manifest.json` 同构）
 2. **新增 `research_batches` 表**（批量公司研究编排表）：
    ```sql
    CREATE TABLE IF NOT EXISTS research_batches (
@@ -98,15 +101,46 @@ stateDiagram-v2
    );
    ```
 
-### 3.2 新增统一快路径配置结构（存于 `settings_kv` key `research_fastpath_config`，由 `/api/settings` 读写）
+### 3.2 新增统一快路径与双额度调度配置（存于 `settings_kv` key `research_fastpath_config`，由 `/api/settings` 读写）
 
 ```json
 {
   "default_engine": "pi_fastpath",
   "topology": "risk_first_gate",
+  "quota_policy": "balanced",
   "provider": "google-ai-ultra",
-  "fallback_provider": "magpie",
-  "auto_fallback": true,
+  "fallback_chain": [
+    {
+      "id": "pi-ultra",
+      "engine": "pi_fastpath",
+      "provider": "google-ai-ultra",
+      "quota_pool": "pi_oauth",
+      "enabled": true,
+      "max_company_concurrency": 3,
+      "max_llm_concurrency": 6,
+      "circuit_breaker": { "fail_threshold": 3, "cooldown_sec": 900 }
+    },
+    {
+      "id": "magpie-backup",
+      "engine": "pi_fastpath",
+      "provider": "magpie",
+      "quota_pool": "magpie",
+      "enabled": true,
+      "max_company_concurrency": 3,
+      "max_llm_concurrency": 6,
+      "circuit_breaker": { "fail_threshold": 3, "cooldown_sec": 600 }
+    },
+    {
+      "id": "geminidock-floor",
+      "engine": "geminidock",
+      "provider": "gemini_dock",
+      "quota_pool": "geminidock_web",
+      "enabled": true,
+      "max_company_concurrency": 1,
+      "max_llm_concurrency": 2,
+      "circuit_breaker": { "fail_threshold": 2, "cooldown_sec": 300 }
+    }
+  ],
   "ring_models": {
     "risk-scan": { "model": "gemini-4-hydrogen", "thinking": "medium", "timeout_sec": 120 },
     "3r":        { "model": "gemini-4-neon",     "thinking": "medium", "timeout_sec": 180 },
@@ -122,7 +156,24 @@ stateDiagram-v2
 }
 ```
 
-> 所有字段均有运行时校验与热更新支持；若某环省略，回退读取 `pi_agent_config` 默认模型。
+#### 三档 `quota_policy` 路由规则（热切换生效，无需重启容器）
+
+| `quota_policy` | 任务分类路由 | 有序降级链顺序 | 适用场景 |
+|---|---|---|---|
+| **`speed_first`** | 全任务优先 `pi_fastpath(google-ai-ultra)` | `pi_oauth` → `magpie` → `geminidock_web`（保底不停摆） | 财报季冲刺、全速批量重跑 |
+| **`balanced`（默认）** | • 交互点跑 / 高时效任务 / 持仓批量 → `pi_fastpath(google-ai-ultra)`<br>• 后台例行巡检 / 非紧急观察池（如 `primary_watch`、`watchlist_routine`）→ 优先 `geminidock` 吃网页端原生额度 | 高时效：`pi_oauth` →（可选 `magpie`）→ `geminidock_web`<br>例行：`geminidock_web` →（不可达时仅报告警或按配置回退） | 日常主力：保住核心投研 10x 速度，例行巡检省外接额度 |
+| **`quota_save`** | 全任务一键切回 `geminidock` 主跑（零外接额度） | 仅 `geminidock_web`（可手动显式传 `--engine pi_fastpath` 单次覆盖） | Google AI Ultra 停赠或外接额度吃紧时零停摆退路 |
+
+#### 四类 `quota_pool` 标准枚举与渠道观测契约
+
+| `quota_pool` | 对应底层通道 | 计费/额度属性 |
+|---|---|---|
+| `pi_oauth` | `pi_fastpath` + `provider=google-ai-ultra` | Google AI Ultra 附赠外接 Agent 额度（存在政策变动风险） |
+| `developer_credits_api` | 原生 Gemini API（`protocol=gemini` + API Key） | 需人工在开发者后台认领的 Developer Credits / 付费 API 额度 |
+| `geminidock_web` | `geminidock`（本机 `Gemini.app`） | 网页/客户端原生订阅额度，零外接额度，强制 `batch_budget=1` |
+| `magpie` | `pi_fastpath` / `openai_compatible` + `provider=magpie` | 本机免 Key 聚合网关额度 |
+
+> 所有字段均有运行时校验与热更新支持；若某环省略模型，回退读取 `pi_agent_config` 默认模型；若旧配置仅含 `fallback_provider`，加载时自动兼容映射为单节点 `fallback_chain`。
 
 ---
 
@@ -172,17 +223,21 @@ stateDiagram-v2
    - 否则直调确定性 `data_pipeline.py prepare` 子进程（**彻底取消 `hybrid` 默认用 `pi_helium_xhigh` 跑 shell 命令**；仅在 `prepare` 报可修复缺口且用户允许时才触发单次 Pi 修复）。
 2. **Stage 1 编译（Wave 1：`risk-scan`）**：
    - 异步调用 `compile_dossier.py --rings risk-scan`（`asyncio.create_subprocess_exec`，`< 0.5s`）。
-3. **Stage 2 Pi Zero-Tool-Loop 单环执行器 (`_run_pi_fastpath_ring`)**：
-   - 从配置读取该环 `{provider, model, thinking, timeout_sec}`；
-   - 构造隔离命令：
+3. **Stage 2 通道路由、熔断降级与单环执行器 (`_run_fastpath_ring` / `ChannelRouter`)**：
+   - **上层契约与底层通道解耦**：无论是 `pi_fastpath`、`magpie` 还是降级/分流到 `geminidock`，全部共享同一套上层编排（`compile_dossier` → `hydrate_report` → `Risk-First Gate` → `waiting_human` → `lint_report`）。即使 Google AI Ultra 停赠、全量切回 `geminidock`，仍完整享有 Phase 0 止血（`~2.5–3x`）与排雷先行止损。
+   - **策略分流（`resolve_route`）**：根据 `quota_policy`（`speed_first` / `balanced` / `quota_save`）+ 任务标签（`task_class`: `interactive` | `holdings_batch` | `watchlist_routine` | `primary_watch`）选定首选通道与有序 `fallback_chain`；跳过 `enabled=false` 或处于熔断冷却期（`open`）的通道。
+   - **Pi 执行模式**（`engine == 'pi_fastpath'`）：从配置读取该环 `{provider, model, thinking, timeout_sec}`，构造隔离命令：
      ```bash
      pi --agent-dir <isolated_dir> --no-session --no-mcp --no-extensions --no-context-files --no-skills --no-tools \
         --provider <provider> --model <model> --thinking <thinking> --mode json -p -- <brief_content>
      ```
-   - 并发受全局 `llm_semaphore` 控制；若遇 `429` / `rate limit` / `quota`，自动动态缩减并发并指数退避（`2s → 6s`），若配置 `auto_fallback=true` 且重试仍失败则自动切 `fallback_provider`（如 `magpie`）；
-   - 流式收集文本写入 `work_dir/judgments/<ring>_judgment.md`（若输出超长或 CLI 参数长度受限，通过临时文件 stdin 传入避免 `ARG_MAX` 溢出！**关键细节：`brief.md` 达 25 KB 时优先走 stdin 管道而非命令行参数，避免 OS argv 限制与 ps 暴露**）；
-   - 完成后调用 `hydrate_report.py --ring <ring> --run-lint --json` 水合并运行原版 `lint_report.py`；
-   - 若出现真 `FAIL`（非误报）且 `autofix_retries < max_autofix_retries`，用单轮精简修复 Prompt 重跑 1 次（带前次输出 + 错误摘要，无 GUI 冷却延迟）。
+     流式收集文本写入 `work_dir/judgments/<ring>_judgment.md`（**关键细节：`brief.md` 达 25 KB 时优先走 stdin 管道而非命令行参数，避免 OS `ARG_MAX` 限制与 `ps` 暴露**）。
+   - **退避、熔断与有序降级**：
+     - 并发受通道级 `llm_semaphore` 控制；遇 `429` / `rate limit` / `quota exhausted` / OAuth 失效时累加 `rate_limit_hits`，先按指数退避重试（`2s → 6s`，最多 `rate_limit_max_retries` 次）；
+     - 单通道连续失败达到 `circuit_breaker.fail_threshold`（或遇到明确额度耗尽信号）即开启熔断（进入 `cooldown_sec` 冷却期，冷却后半开探活 1 次），并将当前任务顺次切换至 `fallback_chain` 下一可用通道，同时向 `fallback_events` 追加一条结构化记录 `{ts, from_pool, to_pool, reason, ring, circuit_opened}`；
+     - **GeminiDock 并发收敛硬闸门**：一旦选定或降级落到 `geminidock`（`quota_pool=geminidock_web`），调度器**强制**获取全局单槽锁 `gd_serial_semaphore = asyncio.Semaphore(1)`（对应 `batch_budget=1`），将公司级并发自动收敛为 `1`，严格遵守 `decisions/gemini-dock-serial-deep-research.md`，绝不拿 Pi 高并发轰炸本机 `Gemini.app`；且以单环方式调用 `geminidock` 执行当前 Wave（`risk-scan` 先行，通过后再跑 Wave 2），保持与 `Risk-First Gate` 状态机 100% 同构！
+   - 完成后调用 `hydrate_report.py --ring <ring> --run-lint --json` 水合并运行原版 `lint_report.py`；若出现真 `FAIL`（非误报）且 `autofix_retries < max_autofix_retries`，用单轮精简修复 Prompt 重跑 1 次。
+   - **全链路渠道观测落盘**：运行结束（含 `waiting_human` / `done_gated` / `done` / `error`）时，统一将 `effective_engine`、`effective_provider`、`quota_pool`、`effective_model`、`fallback_events`、`rate_limit_hits`、`wall_ms` 写入 `research_runs.timing_json`、归档 `run_manifest.json` 与 `timing_report.json`。
 4. **Stage 3 确定性排雷闸门 (`evaluate_risk_gate`)**：
    - 读取 `hydrate_report.py` 返回的 `risk_gate` + `l0_passed`；
    - 判断逻辑（Fail-Closed）：
@@ -234,17 +289,19 @@ stateDiagram-v2
          "concurrency": 3
        }
        ```
-     - Behavior：展开持仓/自定义标的列表，创建 `research_batches` 记录，使用 `asyncio.Semaphore(concurrency)` 异步并发拉起子 `research_runs`；任意单家进入 `waiting_human` 立即释放 `company_semaphore` 让下一家开跑，汇总状态实时更新。
+     - Behavior：展开持仓/自定义标的列表，创建 `research_batches` 记录；按 `quota_policy` 与 `scope`（`holdings` → `holdings_batch`，非持仓观察池 → `watchlist_routine`）解析实际通道：走 `pi_fastpath` 时按 `asyncio.Semaphore(concurrency)` 并发，若策略分流或熔断降级至 `geminidock` 则自动收敛为 `batch_budget=1` 串行；任意单家进入 `waiting_human` 立即释放并发槽让下一家开跑，汇总状态实时更新。
    - **`GET /api/research/batches`** & **`GET /api/research/batches/{batch_id}`**：查询批次进度与逐家状态（`done` / `waiting_human` / `running` / `error`）。
+   - **`GET /api/research/quota-stats?days=14&group_by=day`**：轻量渠道与额度消耗观测接口，扫描时间窗内 `research_runs.timing_json`，按天 × `quota_pool`（`pi_oauth` / `developer_credits_api` / `geminidock_web` / `magpie`）汇总返回 `{run_count, ring_count, total_wall_ms, avg_wall_ms, rate_limit_hits, fallback_count}` 及当前 `quota_policy` 与各通道熔断器实时状态（`closed | open | half_open`、剩余冷却秒数）。
 2. **新增统一服务 CLI（`cli_client.py`）**：
    - `ai-desk research gate <run_id> --action continue|stop [--rings 3r,teardown] [--note "..."]`
    - `ai-desk research batch --scope holdings [--rings risk,3r,teardown] [--engine pi_fastpath] [--concurrency 3] [--wait] [--json]`
+   - `ai-desk research quota-stats [--days 14] [--json]`
 3. **前端最小闭环 UI（`frontend/src/components/`）**：
    - `ResearchFlowCard.tsx` & `ResearchReportView.tsx`：
      - 识别 `status === 'waiting_human'` 状态，顶部高亮展示 **「排雷闸门已拦截 · 等待人工决策」** 卡片（显示风险等级徽章、一句话总判、命中红灯、`risk-scan` 报告直达阅读按钮）；
      - 提供输入备注框 + 三个明确动作按钮：**「继续并发跑 3R + 拆解」**、**「仅跑 3R / 拆解」**、**「确认剔除并归档」**；
    - `DeskHomeView.tsx` / `TrackedCompaniesModal.tsx`：增加「一键重跑全部持仓三件套」入口与批次进度条；
-   - `SettingsModal.tsx`：暴露 `research_fastpath` 配置面板（默认引擎、各环模型/thinking 档位、自动放行风险档位、并发上限）。
+   - `SettingsModal.tsx`：暴露 `research_fastpath` 配置面板（`quota_policy` 三档热切换、`fallback_chain` 开关与熔断参数、各环模型/thinking 档位、自动放行风险档位、并发上限与 `quota-stats` 实时观测摘要）。
 
 ---
 
@@ -253,7 +310,7 @@ stateDiagram-v2
 1. **`primary_watch.py` + `loop_scheduler.py` + `server.py`**：
    - `POST /api/loop/jobs/{job_key}/run` 默认异步派发（立即返回 `202` + `run_id`，兼容 `?sync=1` 仅用于测试）；
    - Layer A 使用 `asyncio.gather` + `Semaphore(config.primary_watch_l1_concurrency)` 并发抓取公告（6 家从 `30s → <5s`）；
-   - Layer B 支持可配并发度 + 独立于 GeminiDock 单槽的联网后端（当路由支持并发 API 时并发执行，6 家总耗时 **`< 25s`**）。
+   - Layer B 按 `quota_policy` 分流：`balanced` / `quota_save` 下例行巡检默认走 `geminidock`（吃本机网页端原生额度、自动收敛为串行排队不阻塞 HTTP）；`speed_first` 或显式配置并发联网后端时并发执行（6 家总耗时 **`< 25s`**）。
 2. **`portfolio_tracker.py`**：
    - `run_price_watch` / `run_earnings_sentinel` 改用并发子进程池（或 `data-pipeline` 批量参数）取代串行 `for` 循环冷启 `uv run`。
 3. **`server.py` 消除 2–4.7s 同步慢接口**：
@@ -280,7 +337,12 @@ stateDiagram-v2
 2. **Phase 1 速度与状态机门禁**：
    - 正常通过排雷标的（`09961.HK 2026Q3`，`🟡 中风险`）：`pi_fastpath` 自动放行并并发完成 `[3r // teardown]`，端到端墙钟 **`≤ 70s`**，三套原版 `lint_report.py --mode local` **`0 FAIL`**；
    - 排雷未通过标的（单测模拟 `🔴 高风险` / `⛔ 直接排除` / `🟠 中高风险`）：自动停在 `waiting_human`，不触发 `3r`/`teardown`；调用 `POST /gate-decision` (`stop_and_archive`) 后变 `done_gated`，调用 `continue` + `human_note` 后仅并发补跑 Wave 2 且不重跑 `risk-scan`；重启服务后 `waiting_human` 状态不丢失；
-   - 6 家持仓批量（`ai-desk research batch --scope holdings`）：墙钟 **`≤ 180s`**，且单家挂起 `waiting_human` 不阻塞其他标的完成。
+   - 6 家持仓批量（`ai-desk research batch --scope holdings`）：墙钟 **`≤ 180s`**，且单家挂起 `waiting_human` 不阻塞其他标的完成；
+   - **双额度调度、有序降级与观测门禁**（离线单测 + 接口验证 100% 必过）：
+     - 429 / 配额耗尽 / 连续失败触发 `fallback_chain` 有序降级（`pi_oauth → magpie → geminidock_web`）与熔断器开启/冷却恢复；
+     - 路由或降级切至 `geminidock` 时，并发度自动收敛至 `batch_budget=1`（严禁并发冲击 `Gemini.app`）；
+     - `quota_policy=balanced` 下高时效/持仓批量走 `pi_oauth`、例行/`primary_watch`/非紧急观察池走 `geminidock_web`；`quota_policy=quota_save` 下全量切回 `geminidock_web` 主跑且仍走通 `Risk-First Gate`；
+     - `run_manifest.json`、`timing_report.json`、`research_runs.timing_json` 均完整包含 `effective_engine`、`effective_provider`、`quota_pool`、`effective_model`、`fallback_events`、`rate_limit_hits`、`wall_ms`，且 `GET /api/research/quota-stats` 与 `ai-desk research quota-stats --json` 聚合统计准确。
 3. **Phase 2 外围门禁**：`primary_watch` 6 家干跑 `≤ 30s` 且 HTTP 响应 `< 200ms`；4 个慢接口暖命中 P95 `< 200ms`。
 
 ### 6.2 机器可执行验收命令
@@ -299,16 +361,20 @@ python3 skills/invest-shared/scripts/compile_dossier.py \
     sizes={k:os.path.getsize(v) for k,v in d['briefs'].items()}; print('brief_sizes:', sizes); \
     assert all(s<=30720 for s in sizes.values()), f'brief exceeds 30KB: {sizes}'"
 
-# [2] wiki-desk 全量后端测试（含 Migration v13、waiting_human 状态机、429 退避、批量并发单测）+ 前端构建
+# [2] wiki-desk 全量后端测试（含 Migration v13、waiting_human 状态机、双额度策略分流、429 有序降级与熔断、GD 并发收敛=1、批量并发单测）+ 前端构建
 cd /Users/Shared/workspace/wiki-desk
 uv run pytest -q
+uv run pytest -q -k "quota_policy or fallback_chain or circuit_breaker or geminidock_serial_cap or quota_stats"
 cd frontend && pnpm test && pnpm build
 
-# [3] 单家 10x 端到端实测（09961.HK 2026Q3, pi_fastpath + risk_first_gate, 目标 ≤ 70s）
-python3 -c "import subprocess,time,json; t0=time.monotonic(); \
+# [3] 单家 10x 端到端实测（09961.HK 2026Q3, pi_fastpath + risk_first_gate, 目标 ≤ 70s）并校验证书级渠道观测字段
+python3 -c "import subprocess,time,json,pathlib; t0=time.monotonic(); \
   out=subprocess.check_output(['docker','exec','ai-desk','ai-desk','research','run','09961.HK','--period','2026Q3','--rings','risk,3r,teardown','--engine','pi_fastpath','--wait','--json'], text=True); \
   dt=time.monotonic()-t0; res=json.loads(out); print(f'wall={dt:.1f}s status={res.get(\"status\")} l0={res.get(\"l0_passed\")}'); \
-  assert res.get('status')=='done' and res.get('l0_passed') is True and dt<=70"
+  assert res.get('status')=='done' and res.get('l0_passed') is True and dt<=70; \
+  tm=res.get('timing') or {}; \
+  for k in ('effective_engine','effective_provider','quota_pool','effective_model','fallback_events','rate_limit_hits','wall_ms'): \
+    assert k in tm, f'missing telemetry key: {k}'"
 
 # [4] 6 家持仓批量并发实测（目标 ≤ 180s；允许部分标的进入 waiting_human）
 python3 -c "import subprocess,time,json; t0=time.monotonic(); \
@@ -316,7 +382,14 @@ python3 -c "import subprocess,time,json; t0=time.monotonic(); \
   dt=time.monotonic()-t0; res=json.loads(out); print(f'batch_wall={dt:.1f}s status={res.get(\"status\")} done={res.get(\"done_count\")} waiting={res.get(\"waiting_count\")} err={res.get(\"error_count\")}'); \
   assert res.get('error_count',1)==0 and dt<=180"
 
-# [5] 慢接口 P95 实测（全部 < 0.2s）
+# [5] 渠道消耗观测接口与 CLI 验收
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+  curl -fsS "http://127.0.0.1:8785/api/research/quota-stats?days=14" \
+  | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'quota_policy' in d and 'pools' in d and 'circuit_breakers' in d; print('quota_stats_ok:', d['quota_policy'])"
+docker exec ai-desk ai-desk research quota-stats --days 14 --json \
+  | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'pools' in d and 'daily' in d"
+
+# [6] 慢接口 P95 实测（全部 < 0.2s）
 for ep in /api/config /api/wikis /api/desk/radar /api/agent/auth/status; do
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
     curl -fsS -o /dev/null -w "$ep -> %{time_total}s\n" "http://127.0.0.1:8785$ep"
