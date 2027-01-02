@@ -252,7 +252,7 @@ async def test_risk_first_gate_waiting_human_continue_and_stop_archive(tmp_path:
     )
     orch = ResearchOrchestrator(cfg, store, channel_router=router, fastpath_runner=runner)
 
-    # Case 1: medium -> auto-pass -> concurrent [3r // teardown] -> done + full telemetry
+    # Case 1: medium -> auto-completes Wave 1 + concurrent Wave 2 [3r // teardown] -> done + yellow signal
     r_ok = await orch.start_run(
         symbol="09961.HK", company_name="携程集团", period="2026Q3",
         steps=["risk", "3r", "teardown"], engine_override="pi_fastpath",
@@ -261,42 +261,64 @@ async def test_risk_first_gate_waiting_human_continue_and_stop_archive(tmp_path:
     fin_ok = store.get_research_run(r_ok["id"])
     assert fin_ok["status"] == "done"
     assert fin_ok["risk_gate"]["passed"] is True
+    assert fin_ok["risk_gate"]["signal"] == "yellow"
+    assert fin_ok["risk_gate"]["badge"] == "🟡 排雷中风险"
     tm = fin_ok["timing"]
     for k in ("effective_engine", "effective_provider", "quota_pool", "effective_model", "fallback_events", "rate_limit_hits", "wall_ms"):
         assert k in tm
     manifest = json.loads((Path(fin_ok["work_dir"]) / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest["quota_pool"] == "pi_oauth"
 
-    # Case 2: high -> waiting_human -> continue with human_note -> ONLY Wave 2 runs (no risk-scan rerun)
+    # Case 2: high -> NO human-loop pause; auto-completes Wave 2 with red traffic-light reminder
     executed_rings.clear()
     r_bad = await orch.start_run(
         symbol="BADCO", company_name="高风险公司", period="2026Q3",
         steps=["risk", "3r", "teardown"], engine_override="pi_fastpath",
     )
     await orch._tasks[r_bad["id"]]
-    mid_bad = store.get_research_run(r_bad["id"])
-    assert mid_bad["status"] == "waiting_human"
-    assert [x[0] for x in executed_rings] == ["risk-scan"]
-
-    executed_rings.clear()
-    await orch.submit_gate_decision(r_bad["id"], action="continue", rings=["3r", "teardown"], human_note="重点查抽佣率")
-    await orch._tasks[r_bad["id"]]
     fin_bad = store.get_research_run(r_bad["id"])
     assert fin_bad["status"] == "done"
-    assert sorted(x[0] for x in executed_rings) == ["3r", "teardown"]
-    assert "重点查抽佣率" in captured_human_notes
+    assert sorted(x[0] for x in executed_rings) == ["3r", "risk-scan", "teardown"]
+    assert fin_bad["risk_gate"]["passed"] is False
+    assert fin_bad["risk_gate"]["signal"] == "red"
+    assert fin_bad["risk_gate"]["badge"] == "🔴 排雷高风险"
 
-    # Case 3: exclude -> waiting_human -> stop_and_archive -> done_gated
+    # Verify desk radar and report reader expose risk_gate traffic-light payload
+    from ai_desk.desk_radar import load_recent_research
+
+    recent = load_recent_research(cfg, store, limit=10, dedupe=False)
+    bad_recent = next(it for it in recent if it["run_id"] == r_bad["id"])
+    assert bad_recent["risk_gate"]["signal"] == "red"
+    assert bad_recent["risk_gate"]["badge"] == "🔴 排雷高风险"
+    rep_view = orch.read_run_reports(r_bad["id"])
+    assert rep_view is not None
+    assert rep_view["risk_gate"]["signal"] == "red"
+    assert rep_view["risk_gate"]["badge"] == "🔴 排雷高风险"
+
+    # Case 3: exclude -> NO human-loop pause; auto-completes Wave 2 with red exclude badge
+    executed_rings.clear()
     r_stop = await orch.start_run(
         symbol="STOPCO", company_name="排除公司", period="2026Q3",
         steps=["risk", "3r", "teardown"], engine_override="pi_fastpath",
     )
     await orch._tasks[r_stop["id"]]
-    assert store.get_research_run(r_stop["id"])["status"] == "waiting_human"
-    gated = await orch.submit_gate_decision(r_stop["id"], action="stop_and_archive", human_note="确认排除")
+    fin_stop = store.get_research_run(r_stop["id"])
+    assert fin_stop["status"] == "done"
+    assert sorted(x[0] for x in executed_rings) == ["3r", "risk-scan", "teardown"]
+    assert fin_stop["risk_gate"]["signal"] == "red"
+    assert fin_stop["risk_gate"]["badge"] == "🔴 排雷排除"
+
+    # Case 4: backward-compat for legacy waiting_human:risk_gate rows via submit_gate_decision
+    legacy_run = store.create_research_run(
+        symbol="LEGACY", company_name="历史挂起公司", period="2026Q3",
+        steps=["risk", "3r", "teardown"], engine="pi_fastpath", status="waiting_human",
+    )
+    store.update_research_run(legacy_run["id"], current_step="waiting_human:risk_gate")
+    store.upsert_research_step(run_id=legacy_run["id"], step_key="3r", label="3R", status="paused")
+    gated = await orch.submit_gate_decision(legacy_run["id"], action="stop_and_archive", human_note="确认归档")
     assert gated["status"] == "done_gated"
     with pytest.raises(RuntimeError):
-        await orch.submit_gate_decision(r_stop["id"], action="continue")
+        await orch.submit_gate_decision(legacy_run["id"], action="continue")
 
 
 @pytest.mark.asyncio
@@ -354,10 +376,14 @@ async def test_batch_holdings_waiting_human_does_not_block_peers(tmp_path: Path)
     if bt is not None:
         await bt
     fin = store.get_research_batch(batch["id"])
-    assert fin["done_count"] == 2
-    assert fin["waiting_count"] == 1
+    assert fin["done_count"] == 3
+    assert fin["waiting_count"] == 0
     assert fin["error_count"] == 0
-    assert fin["status"] == "waiting_human"
+    assert fin["status"] == "done"
+    risky_runs = [store.get_research_run(rid) for rid in fin["run_ids"]]
+    risky = next(r for r in risky_runs if r and r["symbol"] == "RISKY")
+    assert risky["risk_gate"]["signal"] == "red"
+    assert risky["risk_gate"]["badge"] == "🔴 排雷高风险"
 
 
 def test_quota_stats_api_and_cli_and_settings_hot_update(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -568,6 +594,17 @@ async def test_phase1_review_regressions_gate_breaker_gd_skip_stats_and_batch_er
     )
     assert gate["passed"] is False
     assert gate["auto_pass_tiers"] == []
+    assert gate["signal"] == "green"
+    assert gate["badge"] == "🟢 排雷低风险"
+
+    # Traffic-light mapping across all tier_code + L0 fail states
+    assert evaluate_risk_gate({"tier_code": "medium"}, l0_passed=True, cfg={})["signal"] == "yellow"
+    assert evaluate_risk_gate({"tier_code": "medium_high"}, l0_passed=True, cfg={})["signal"] == "red"
+    assert evaluate_risk_gate({"tier_code": "high"}, l0_passed=True, cfg={})["signal"] == "red"
+    assert evaluate_risk_gate({"tier_code": "exclude"}, l0_passed=True, cfg={})["signal"] == "red"
+    gate_l0_fail = evaluate_risk_gate({"tier_code": "low"}, l0_passed=False, cfg={})
+    assert gate_l0_fail["signal"] == "yellow"
+    assert gate_l0_fail["badge"] == "🟡 排雷待核"
 
     # P1-2: tighter _QUOTA_EXHAUSTED_RE + single half-open probe + no silent fail-open when all open
     assert is_quota_exhausted_error("unauthorized api call") is False
