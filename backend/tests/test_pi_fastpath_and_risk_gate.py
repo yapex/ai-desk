@@ -1,0 +1,410 @@
+"""Phase 1 tests: Migration v13, Risk-First Gate state machine, dual-quota policy,
+ordered fallback_chain & circuit breaker, GeminiDock serial cap (batch_budget=1),
+batch concurrency, and quota-stats API/CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ai_desk.cli_client import run_service_cli
+from ai_desk.config import Settings
+from ai_desk.db import DeskStore as StateStore
+from ai_desk.research_fastpath import ChannelRouter, PiFastpathRunner, evaluate_risk_gate
+from ai_desk.research_orchestrator import ResearchOrchestrator
+from ai_desk.server import create_app
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    data_dir = tmp_path / "state"
+    return Settings(
+        data_dir=data_dir,
+        ir_materials_dir=tmp_path / "ir",
+        invest_db_dir=tmp_path / "db",
+        invest_skills_dir=tmp_path / "skills",
+        gemini_dock_enabled=True,
+    )
+
+
+def test_migration_v13_and_waiting_human_survives_restart(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = StateStore(cfg)
+    run_wait = store.create_research_run(
+        symbol="09961.HK",
+        company_name="携程集团",
+        period="2026Q3",
+        steps=["risk", "3r", "teardown"],
+        engine="pi_fastpath",
+        status="waiting_human",
+        work_dir=str(tmp_path / "w1"),
+        batch_id="batch-1",
+        topology="risk_first_gate",
+    )
+    run_active = store.create_research_run(
+        symbol="00700.HK",
+        company_name="腾讯控股",
+        period="2026Q3",
+        steps=["risk", "3r", "teardown"],
+        engine="pi_fastpath",
+        status="running",
+        work_dir=str(tmp_path / "w2"),
+    )
+
+    orch = ResearchOrchestrator(cfg, store)
+    reconciled = orch.reconcile_interrupted_runs()
+    assert reconciled == 1
+
+    # waiting_human MUST survive restart untouched; running becomes error
+    assert store.get_research_run(run_wait["id"])["status"] == "waiting_human"
+    assert store.get_research_run(run_wait["id"])["batch_id"] == "batch-1"
+    assert store.get_research_run(run_wait["id"])["topology"] == "risk_first_gate"
+    assert store.get_research_run(run_active["id"])["status"] == "error"
+
+
+def test_quota_policy_balanced_and_quota_save_routing() -> None:
+    router = ChannelRouter()
+    cfg = StateStore.default_research_fastpath_config()
+
+    # balanced: high-priority -> pi_oauth first; routine/primary_watch -> geminidock_web first
+    r_inter = router.resolve_route(cfg, task_class="interactive")
+    assert r_inter[0]["quota_pool"] == "pi_oauth"
+    r_hold = router.resolve_route(cfg, task_class="holdings_batch")
+    assert r_hold[0]["quota_pool"] == "pi_oauth"
+    r_watch = router.resolve_route(cfg, task_class="primary_watch")
+    assert r_watch[0]["quota_pool"] == "geminidock_web"
+    r_routine = router.resolve_route(cfg, task_class="watchlist_routine")
+    assert r_routine[0]["quota_pool"] == "geminidock_web"
+
+    # quota_save: all tasks route to geminidock_web unless explicit pi_fastpath override
+    cfg_save = {**cfg, "quota_policy": "quota_save"}
+    r_save = router.resolve_route(cfg_save, task_class="interactive")
+    assert [n["quota_pool"] for n in r_save] == ["geminidock_web"]
+
+    # speed_first: pi_oauth -> magpie -> geminidock_web
+    cfg_speed = {**cfg, "quota_policy": "speed_first"}
+    r_speed = router.resolve_route(cfg_speed, task_class="watchlist_routine")
+    assert [n["quota_pool"] for n in r_speed] == ["pi_oauth", "magpie", "geminidock_web"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_chain_429_and_circuit_breaker_cooldown(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = StateStore(cfg)
+    fp_cfg = store.get_research_fastpath_config()
+    fp_cfg["rate_limit_max_retries"] = 1
+    store.set_research_fastpath_config(fp_cfg)
+    router = ChannelRouter()
+
+    calls: list[str] = []
+
+    async def fake_pi_exec(*, prompt: str, provider: str, model: str, thinking: str, timeout_sec: int, **kw: Any) -> dict[str, Any]:
+        calls.append(f"pi:{provider}")
+        if provider == "google-ai-ultra":
+            return {"ok": False, "error": "HTTP 429 quota exceeded", "text": "", "wall_ms": 5}
+        if provider == "magpie":
+            return {"ok": False, "error": "magpie 503 unavailable", "text": "", "wall_ms": 5}
+        return {"ok": True, "text": "ok", "wall_ms": 10}
+
+    async def fake_gd_exec(*, ring: str, **kw: Any) -> dict[str, Any]:
+        calls.append("gd:gemini_dock")
+        return {"ok": True, "text": "gd fallback judgment", "wall_ms": 15, "effective_model": "gemini-app-current"}
+
+    runner = PiFastpathRunner(cfg, store, router, pi_exec_fn=fake_pi_exec, gd_exec_fn=fake_gd_exec)
+    route = router.resolve_route(fp_cfg, task_class="interactive")
+    fb_events: list[dict[str, Any]] = []
+    rl_hits = [0]
+
+    res = await runner._run_ring_with_fallback(
+        ring="risk-scan",
+        brief_text="test brief",
+        symbol="09961.HK",
+        period="2026Q3",
+        company_name="携程集团",
+        cfg=fp_cfg,
+        route=route,
+        fallback_events=fb_events,
+        rate_limit_hits_ref=rl_hits,
+    )
+    assert res["ok"] is True
+    assert res["quota_pool"] == "geminidock_web"
+    assert res["effective_engine"] == "geminidock"
+    assert rl_hits[0] >= 1
+    assert len(fb_events) == 2
+    assert fb_events[0]["from_pool"] == "pi_oauth" and fb_events[0]["to_pool"] == "magpie"
+    assert fb_events[0]["circuit_opened"] is True  # quota_exhausted opens circuit immediately
+    assert fb_events[1]["from_pool"] == "magpie" and fb_events[1]["to_pool"] == "geminidock_web"
+
+    # Circuit breaker for pi-ultra is now OPEN; after cooldown_sec it transitions to half_open
+    snaps = {b["id"]: b for b in router.snapshot_breakers(fp_cfg)}
+    assert snaps["pi-ultra"]["status"] == "open"
+    snaps_later = {b["id"]: b for b in router.snapshot_breakers(fp_cfg, now=1e12)}
+    assert snaps_later["pi-ultra"]["status"] == "half_open"
+
+
+@pytest.mark.asyncio
+async def test_geminidock_serial_cap_enforces_batch_budget_1(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = StateStore(cfg)
+    router = ChannelRouter()
+
+    fp_cfg = store.get_research_fastpath_config()
+    fp_cfg["quota_policy"] = "quota_save"
+    fp_cfg["company_concurrency"] = 6
+
+    conc, eng = router.effective_batch_concurrency(fp_cfg, task_class="holdings_batch", requested_concurrency=6)
+    assert eng == "geminidock"
+    assert conc == 1
+
+    # Also verify runtime semaphore serializes concurrent GeminiDock fallback calls
+    in_flight = 0
+    max_in_flight = 0
+
+    async def fake_gd_exec(*, ring: str, **kw: Any) -> dict[str, Any]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.03)
+        in_flight -= 1
+        return {"ok": True, "text": "ok", "wall_ms": 30}
+
+    runner = PiFastpathRunner(cfg, store, router, gd_exec_fn=fake_gd_exec)
+    route = router.resolve_route(fp_cfg, task_class="holdings_batch")
+    await asyncio.gather(
+        *(
+            runner._run_ring_with_fallback(
+                ring="risk-scan",
+                brief_text="b",
+                symbol=f"S{i}",
+                period="2026Q3",
+                company_name=f"C{i}",
+                cfg=fp_cfg,
+                route=route,
+                fallback_events=[],
+                rate_limit_hits_ref=[0],
+            )
+            for i in range(3)
+        )
+    )
+    assert max_in_flight == 1
+
+
+@pytest.mark.asyncio
+async def test_risk_first_gate_waiting_human_continue_and_stop_archive(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = StateStore(cfg)
+    router = ChannelRouter()
+
+    executed_rings: list[tuple[str, str]] = []
+    captured_human_notes: list[str] = []
+
+    async def fake_prepare(*, symbol: str, canonical_code: str, period: str, work_dir: Path):
+        bp = work_dir / "bundle.json"
+        bp.write_text("{}", encoding="utf-8")
+        return bp, None, None
+
+    async def fake_compile(*, out_dir: Path, rings: list[str], human_note: str = "", **kw: Any) -> dict[str, Any]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "dossier.json").write_text("{}", encoding="utf-8")
+        if human_note:
+            captured_human_notes.append(human_note)
+        briefs = {}
+        for r in rings:
+            bf = out_dir / f"brief_{r}.md"
+            bf.write_text(f"# brief {r}\n{human_note}", encoding="utf-8")
+            briefs[r] = str(bf)
+        return {"ok": True, "briefs": briefs}
+
+    async def fake_pi_exec(*, prompt: str, provider: str, model: str, thinking: str, timeout_sec: int, **kw: Any) -> dict[str, Any]:
+        ring = "risk-scan" if "brief risk-scan" in prompt else ("3r" if "brief 3r" in prompt else "teardown")
+        executed_rings.append((ring, model))
+        return {"ok": True, "text": f"judgment for {ring}", "wall_ms": 12}
+
+    tier_by_symbol = {"09961.HK": "medium", "BADCO": "high", "STOPCO": "exclude"}
+
+    async def fake_hydrate(*, ring: str, out_path: Path, **kw: Any) -> dict[str, Any]:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(f"# report {ring}\n", encoding="utf-8")
+        sym = "BADCO" if "BADCO" in out_path.name else ("STOPCO" if "STOPCO" in out_path.name else "09961.HK")
+        res: dict[str, Any] = {"ok": True, "report_path": str(out_path), "failed_codes": []}
+        if ring == "risk-scan":
+            tc = tier_by_symbol[sym]
+            res["risk_gate"] = {
+                "tier_code": tc,
+                "tier_label": f"tier:{tc}",
+                "headline": f"{sym} headline",
+                "red_flags": ["M5"] if tc != "medium" else [],
+                "top_doubt": "doubt",
+                "l0_passed": True,
+            }
+        return res
+
+    runner = PiFastpathRunner(
+        cfg, store, router,
+        pi_exec_fn=fake_pi_exec,
+        compile_fn=fake_compile,
+        hydrate_fn=fake_hydrate,
+        prepare_fn=fake_prepare,
+    )
+    orch = ResearchOrchestrator(cfg, store, channel_router=router, fastpath_runner=runner)
+
+    # Case 1: medium -> auto-pass -> concurrent [3r // teardown] -> done + full telemetry
+    r_ok = await orch.start_run(
+        symbol="09961.HK", company_name="携程集团", period="2026Q3",
+        steps=["risk", "3r", "teardown"], engine_override="pi_fastpath",
+    )
+    await orch._tasks[r_ok["id"]]
+    fin_ok = store.get_research_run(r_ok["id"])
+    assert fin_ok["status"] == "done"
+    assert fin_ok["risk_gate"]["passed"] is True
+    tm = fin_ok["timing"]
+    for k in ("effective_engine", "effective_provider", "quota_pool", "effective_model", "fallback_events", "rate_limit_hits", "wall_ms"):
+        assert k in tm
+    manifest = json.loads((Path(fin_ok["work_dir"]) / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["quota_pool"] == "pi_oauth"
+
+    # Case 2: high -> waiting_human -> continue with human_note -> ONLY Wave 2 runs (no risk-scan rerun)
+    executed_rings.clear()
+    r_bad = await orch.start_run(
+        symbol="BADCO", company_name="高风险公司", period="2026Q3",
+        steps=["risk", "3r", "teardown"], engine_override="pi_fastpath",
+    )
+    await orch._tasks[r_bad["id"]]
+    mid_bad = store.get_research_run(r_bad["id"])
+    assert mid_bad["status"] == "waiting_human"
+    assert [x[0] for x in executed_rings] == ["risk-scan"]
+
+    executed_rings.clear()
+    await orch.submit_gate_decision(r_bad["id"], action="continue", rings=["3r", "teardown"], human_note="重点查抽佣率")
+    await orch._tasks[r_bad["id"]]
+    fin_bad = store.get_research_run(r_bad["id"])
+    assert fin_bad["status"] == "done"
+    assert sorted(x[0] for x in executed_rings) == ["3r", "teardown"]
+    assert "重点查抽佣率" in captured_human_notes
+
+    # Case 3: exclude -> waiting_human -> stop_and_archive -> done_gated
+    r_stop = await orch.start_run(
+        symbol="STOPCO", company_name="排除公司", period="2026Q3",
+        steps=["risk", "3r", "teardown"], engine_override="pi_fastpath",
+    )
+    await orch._tasks[r_stop["id"]]
+    assert store.get_research_run(r_stop["id"])["status"] == "waiting_human"
+    gated = await orch.submit_gate_decision(r_stop["id"], action="stop_and_archive", human_note="确认排除")
+    assert gated["status"] == "done_gated"
+    with pytest.raises(RuntimeError):
+        await orch.submit_gate_decision(r_stop["id"], action="continue")
+
+
+@pytest.mark.asyncio
+async def test_batch_holdings_waiting_human_does_not_block_peers(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    store = StateStore(cfg)
+    router = ChannelRouter()
+
+    async def fake_prepare(*, work_dir: Path, **kw: Any):
+        bp = work_dir / "bundle.json"
+        bp.write_text("{}", encoding="utf-8")
+        return bp, None, None
+
+    async def fake_compile(*, out_dir: Path, rings: list[str], **kw: Any) -> dict[str, Any]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "dossier.json").write_text("{}", encoding="utf-8")
+        for r in rings:
+            (out_dir / f"brief_{r}.md").write_text(f"# {r}", encoding="utf-8")
+        return {"ok": True}
+
+    async def fake_pi_exec(**kw: Any) -> dict[str, Any]:
+        await asyncio.sleep(0.01)
+        return {"ok": True, "text": "ok", "wall_ms": 10}
+
+    async def fake_hydrate(*, ring: str, out_path: Path, **kw: Any) -> dict[str, Any]:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("# rep", encoding="utf-8")
+        is_risky = "RISKY" in out_path.name
+        res: dict[str, Any] = {"ok": True, "report_path": str(out_path), "failed_codes": []}
+        if ring == "risk-scan":
+            res["risk_gate"] = {
+                "tier_code": "high" if is_risky else "low",
+                "tier_label": "🔴 高风险" if is_risky else "🟢 低风险",
+                "headline": "h",
+                "red_flags": [],
+                "top_doubt": "",
+                "l0_passed": True,
+            }
+        return res
+
+    runner = PiFastpathRunner(
+        cfg, store, router,
+        pi_exec_fn=fake_pi_exec, compile_fn=fake_compile, hydrate_fn=fake_hydrate, prepare_fn=fake_prepare,
+    )
+    orch = ResearchOrchestrator(cfg, store, channel_router=router, fastpath_runner=runner)
+
+    batch = await orch.start_batch(
+        scope="custom",
+        symbols=["SAFE1", "RISKY", "SAFE2"],
+        rings=["risk", "3r", "teardown"],
+        engine="pi_fastpath",
+        concurrency=2,
+    )
+    bt = orch._batch_tasks.get(batch["id"])
+    if bt is not None:
+        await bt
+    fin = store.get_research_batch(batch["id"])
+    assert fin["done_count"] == 2
+    assert fin["waiting_count"] == 1
+    assert fin["error_count"] == 0
+    assert fin["status"] == "waiting_human"
+
+
+def test_quota_stats_api_and_cli_and_settings_hot_update(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # 1. Settings hot-update quota_policy
+        r_get = client.get("/api/settings")
+        assert r_get.status_code == 200
+        fp = r_get.json()["research_fastpath_config"]
+        assert fp["quota_policy"] == "balanced"
+        fp["quota_policy"] = "quota_save"
+        r_put = client.put("/api/settings", json={"research_fastpath_config": fp})
+        assert r_put.status_code == 200
+        assert r_put.json()["research_fastpath_config"]["quota_policy"] == "quota_save"
+
+        # 2. Seed a run with timing telemetry and verify GET /api/research/quota-stats
+        store = app.state.store
+        run = store.create_research_run(
+            symbol="09961.HK", company_name="携程集团", period="2026Q3",
+            steps=["risk", "3r", "teardown"], engine="pi_fastpath", status="done",
+        )
+        store.update_research_run(
+            run["id"],
+            timing={
+                "wall_ms": 42000,
+                "quota_policy": "balanced",
+                "effective_engine": "pi_fastpath",
+                "effective_provider": "google-ai-ultra",
+                "quota_pool": "pi_oauth",
+                "effective_model": "gemini-4-neon:medium",
+                "fallback_events": [{"from_pool": "pi_oauth", "to_pool": "magpie"}],
+                "rate_limit_hits": 1,
+                "rings": {"risk-scan": {"wall_ms": 15000}, "3r": {"wall_ms": 27000}},
+            },
+        )
+        r_qs = client.get("/api/research/quota-stats?days=14&group_by=day")
+        assert r_qs.status_code == 200
+        qs = r_qs.json()
+        assert qs["quota_policy"] == "quota_save"
+        assert qs["pools"]["pi_oauth"]["run_count"] == 1
+        assert qs["pools"]["pi_oauth"]["rate_limit_hits"] == 1
+        assert qs["pools"]["pi_oauth"]["fallback_count"] == 1
+        assert isinstance(qs["circuit_breakers"], list) and len(qs["circuit_breakers"]) >= 1
+
+        # 3. CLI quota-stats via TestClient
+        rc = run_service_cli(["research", "quota-stats", "--days", "14", "--json"], http_client=client)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert "pools" in out and "daily" in out and "circuit_breakers" in out

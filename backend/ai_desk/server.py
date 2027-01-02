@@ -238,6 +238,7 @@ class UpdateSettingsRequest(BaseModel):
     reader_prefs: dict[str, Any] | None = None
     filing_prefs: dict[str, Any] | None = None
     pi_agent_config: dict[str, Any] | None = None
+    research_fastpath_config: dict[str, Any] | None = None
 
 
 class TestLLMProfileRequest(BaseModel):
@@ -648,6 +649,26 @@ class StartResearchRunRequest(BaseModel):
     archive_root: str = ""
     export_audit_dir: str = ""
     dry_run: bool = False
+    topology: str = "risk_first_gate"
+    task_class: str = "interactive"
+    batch_id: str = ""
+
+
+class GateDecisionRequest(BaseModel):
+    action: str = "continue"
+    rings: list[str] = Field(default_factory=list)
+    human_note: str = ""
+
+
+class StartResearchBatchRequest(BaseModel):
+    title: str = ""
+    scope: str = "holdings"
+    symbols: list[str] = Field(default_factory=list)
+    period: str = ""
+    rings: list[str] = Field(default_factory=lambda: ["risk", "3r", "teardown"])
+    engine: str | None = None
+    topology: str = "risk_first_gate"
+    concurrency: int | None = None
 
 
 class PublishResearchRunRequest(BaseModel):
@@ -1203,6 +1224,10 @@ def create_app(
             "archive_root": req.archive_root,
             "export_audit_dir": req.export_audit_dir,
             "dry_run": bool(req.dry_run),
+            "topology": req.topology,
+            "task_class": req.task_class,
+            "batch_id": req.batch_id,
+            "explicit_engine": req.engine,
         }
         try:
             run = await research_orch.start_run(
@@ -1237,6 +1262,59 @@ def create_app(
         if run is None:
             raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
         return {"run": run}
+
+    @app.post("/api/research/runs/{run_id}/gate-decision")
+    async def submit_research_gate_decision(run_id: str, req: GateDecisionRequest) -> dict[str, Any]:
+        try:
+            run = await research_orch.submit_gate_decision(
+                run_id,
+                action=req.action,
+                rings=req.rings or None,
+                human_note=req.human_note,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"run": run}
+
+    @app.post("/api/research/batches")
+    async def start_research_batch(req: StartResearchBatchRequest) -> dict[str, Any]:
+        try:
+            batch = await research_orch.start_batch(
+                title=req.title,
+                scope=req.scope,
+                symbols=req.symbols,
+                period=req.period,
+                rings=req.rings,
+                engine=req.engine,
+                topology=req.topology,
+                concurrency=req.concurrency,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"batch": batch}
+
+    @app.get("/api/research/batches")
+    async def list_research_batches(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+        return {"batches": store.list_research_batches(limit=limit)}
+
+    @app.get("/api/research/batches/{batch_id}")
+    async def get_research_batch(batch_id: str) -> dict[str, Any]:
+        batch = store.get_research_batch(batch_id)
+        if batch is None:
+            raise HTTPException(status_code=404, detail=f"未找到批量投研任务：{batch_id}")
+        runs = store.list_research_runs_by_batch(batch_id)
+        return {"batch": batch, "runs": runs}
+
+    @app.get("/api/research/quota-stats")
+    async def get_research_quota_stats(
+        days: int = Query(default=14, ge=1, le=365),
+        group_by: str = Query(default="day"),
+    ) -> dict[str, Any]:
+        return research_orch.get_quota_stats(days=days, group_by=group_by)
 
     @app.get("/api/research/runs/{run_id}/reports")
     async def get_research_run_reports(run_id: str) -> dict[str, Any]:
@@ -1934,6 +2012,7 @@ def create_app(
                 ],
                 "inbox_history_limit": cfg.inbox_history_limit,
                 "inbox_retention_limit": cfg.inbox_retention_limit,
+                "research_fastpath_config": store.get_research_fastpath_config(),
             }
         )
         return pub
@@ -1953,6 +2032,8 @@ def create_app(
             store.save_filing_prefs(req.filing_prefs)
         if req.pi_agent_config is not None:
             store.save_pi_agent_config(req.pi_agent_config)
+        if req.research_fastpath_config is not None:
+            store.set_research_fastpath_config(req.research_fastpath_config)
         return await get_settings()
 
     def _resolve_transient_profile(req: TestLLMProfileRequest | ListLLMModelsRequest) -> dict[str, Any]:

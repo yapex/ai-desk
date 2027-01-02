@@ -50,7 +50,10 @@ import type {
   QAMode,
   QAThread,
   ReaderPrefs,
+  ResearchBatchRecord,
+  ResearchFastpathConfig,
   ResearchRunRecord,
+  QuotaStatsResponse,
   PriceLineEntry,
   PriceLineRule,
   PriceWatchResult,
@@ -136,6 +139,7 @@ export const api = {
     reader_prefs?: Partial<ReaderPrefs>
     filing_prefs?: Partial<FilingPrefs>
     pi_agent_config?: Partial<PiAgentConfig>
+    research_fastpath_config?: Partial<ResearchFastpathConfig>
   }) =>
     reqJson<AppConfig>('/api/settings', {
       method: 'PUT',
@@ -859,6 +863,41 @@ export const api = {
     reqJson<{ run: ResearchRunRecord }>(`/api/research/runs/${encodeURIComponent(runId)}/cancel`, {
       method: 'POST',
     }),
+
+  submitResearchGateDecision: (
+    runId: string,
+    payload: { action: 'continue' | 'continue_partial' | 'stop_and_archive'; rings?: string[]; human_note?: string }
+  ) =>
+    reqJson<{ run: ResearchRunRecord }>(`/api/research/runs/${encodeURIComponent(runId)}/gate-decision`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  startResearchBatch: (payload: {
+    title?: string
+    scope?: 'holdings' | 'custom'
+    symbols?: string[]
+    period?: string
+    rings?: string[]
+    engine?: string
+    topology?: string
+    concurrency?: number
+  }) =>
+    reqJson<{ batch: ResearchBatchRecord }>('/api/research/batches', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listResearchBatches: (limit = 20) =>
+    reqJson<{ batches: ResearchBatchRecord[] }>(`/api/research/batches?limit=${limit}`),
+
+  getResearchBatch: (batchId: string) =>
+    reqJson<{ batch: ResearchBatchRecord; runs: ResearchRunRecord[] }>(
+      `/api/research/batches/${encodeURIComponent(batchId)}`
+    ),
+
+  getResearchQuotaStats: (days = 14) =>
+    reqJson<QuotaStatsResponse>(`/api/research/quota-stats?days=${days}`),
 
   getResearchRunReports: (runId: string) =>
     reqJson<ArchiveRunReports>(`/api/research/runs/${encodeURIComponent(runId)}/reports`),

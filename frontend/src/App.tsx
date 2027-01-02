@@ -644,7 +644,7 @@ export default function App() {
             intent_kind: (r.intent_kind === 'precise' || r.intent_kind === 'vic' ? r.intent_kind : 'broad'),
             selected_steps: r.steps,
             available_steps: [],
-            recommended_engine: r.engine,
+            recommended_engine: r.engine === 'pi_fastpath' ? 'pi' : r.engine,
             engine_note: '',
           },
           activeRun: r,
