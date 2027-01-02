@@ -1120,6 +1120,36 @@ export interface AgentReauthJob {
   error: string
 }
 
+export interface DataQualityItem {
+  footnote_no?: number
+  field: string
+  field_label?: string
+  period?: string
+  severity: 'blocking' | 'warning' | 'info' | string
+  reason_code: 'missed_extract' | 'undisclosed' | 'basis_anomaly' | 'industry_na' | string
+  reason_zh?: string
+  affected_rings?: string[]
+  affected_tables?: string[]
+  action?: string
+}
+
+export interface DataQualitySummary {
+  grade: 'green' | 'yellow' | 'red' | string
+  badge: string
+  gate_passed: boolean
+  headline?: string
+  summary_counts?: {
+    blocking?: number
+    warning?: number
+    info?: number
+    by_reason?: Record<string, number>
+  }
+  report_path?: string
+  auto_reprepared?: boolean
+  sanity_checks?: { id: string; name: string; status: string; period?: string; detail?: string }[]
+  items?: DataQualityItem[]
+}
+
 export interface RecentResearchItem {
   id: string
   source: 'local' | 'geminidock'
@@ -1134,6 +1164,7 @@ export interface RecentResearchItem {
   status: string
   current_step?: string
   l0_passed: boolean | null
+  data_quality?: DataQualitySummary | null
   created_at: string
   updated_at: string
   archive_dir: string

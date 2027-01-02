@@ -62,6 +62,32 @@ export function ResearchFlowCard({
   const [gateNote, setGateNote] = useState('')
   const [gateSubmitting, setGateSubmitting] = useState(false)
   const [gateError, setGateError] = useState<string | null>(null)
+  const [dqExpanded, setDqExpanded] = useState(false)
+  const [dqDetail, setDqDetail] = useState<import('../types').DataQualitySummary | null>(null)
+
+  const activeDqSnap = (activeRun?.l0_summary as Record<string, unknown> | undefined)?.data_quality as
+    | import('../types').DataQualitySummary
+    | undefined
+  const isDqGate = activeRun?.status === 'waiting_human' && activeRun?.current_step === 'waiting_human:data_quality_gate'
+
+  useEffect(() => {
+    setDqExpanded(false)
+    setDqDetail(null)
+    if (!activeRun?.id) return
+    if (isDqGate || activeDqSnap?.badge) {
+      let alive = true
+      api.getResearchRunDataQuality(activeRun.id)
+        .then((res) => {
+          if (alive && res.available && res.data_quality) {
+            setDqDetail(res.data_quality)
+          }
+        })
+        .catch(() => {})
+      return () => {
+        alive = false
+      }
+    }
+  }, [activeRun?.id, isDqGate, activeDqSnap?.badge])
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
@@ -120,7 +146,7 @@ export function ResearchFlowCard({
   }
 
   const handleGateDecision = async (
-    action: 'continue' | 'continue_partial' | 'stop_and_archive',
+    action: 'continue' | 'continue_partial' | 'stop_and_archive' | 'retry_prepare' | 'continue_with_gaps',
     rings?: string[]
   ) => {
     if (!activeRun) return
@@ -179,9 +205,20 @@ export function ResearchFlowCard({
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h2 className="text-sm font-bold sm:text-base">
-                {activeRun ? '投研流水线执行中' : '确认投研流程'} · {plan.company_name}
-                {plan.symbol ? `（${plan.symbol}${plan.period ? ` · ${plan.period}` : ''}）` : ''}
+              <h2 className="flex flex-wrap items-center gap-2 text-sm font-bold sm:text-base">
+                <span>
+                  {activeRun ? '投研流水线执行中' : '确认投研流程'} · {plan.company_name}
+                  {plan.symbol ? `（${plan.symbol}${plan.period ? ` · ${plan.period}` : ''}）` : ''}
+                </span>
+                {(dqDetail || activeDqSnap)?.badge && (
+                  <span
+                    title={(dqDetail || activeDqSnap)?.headline || ''}
+                    className="rounded-full border px-2 py-0.5 text-[11px] font-semibold"
+                    style={{ borderColor: 'var(--wd-border)' }}
+                  >
+                    {(dqDetail || activeDqSnap)?.badge}
+                  </span>
+                )}
               </h2>
               <p className="mt-1 text-xs opacity-65">{reason}</p>
             </div>
@@ -410,7 +447,84 @@ export function ResearchFlowCard({
                 ))}
               </div>
 
-              {activeRun.status === 'waiting_human' && (
+              {activeRun.status === 'waiting_human' && isDqGate && (
+                <div className="space-y-3 rounded-xl border border-rose-400/70 bg-rose-50/80 p-3.5 text-xs dark:border-rose-700 dark:bg-rose-950/30">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-rose-900 dark:text-rose-200">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span>Wave 0 数据体检闸门已拦截（0 Token）· 等待人工决策</span>
+                    </div>
+                    <span className="rounded-full bg-rose-200/80 px-2.5 py-0.5 text-[11px] font-bold text-rose-950 dark:bg-rose-900/60 dark:text-rose-100">
+                      {(dqDetail || activeDqSnap)?.badge || '🔴 数据阻断'}
+                    </span>
+                  </div>
+                  {(dqDetail || activeDqSnap)?.headline && (
+                    <div className="leading-relaxed opacity-90">{(dqDetail || activeDqSnap)?.headline}</div>
+                  )}
+                  {(dqDetail?.items || []).length > 0 && (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setDqExpanded((v) => !v)}
+                        className="text-[11px] font-semibold underline opacity-85 hover:opacity-100"
+                      >
+                        {dqExpanded ? '收起缺口明细' : `展开缺口与异常明细（${dqDetail?.items?.length || 0} 项）`}
+                      </button>
+                      {dqExpanded && (
+                        <div className="max-h-48 space-y-1 overflow-y-auto rounded-lg border border-rose-300/60 bg-white/80 p-2 text-[11px] dark:border-rose-800 dark:bg-black/20">
+                          {(dqDetail?.items || []).map((it, idx) => (
+                            <div key={`${it.field}-${it.period}-${idx}`} className="leading-snug">
+                              <span className="font-semibold">
+                                [{it.severity}] {it.field_label || it.field}@{it.period || '当期'}
+                              </span>
+                              ：{it.reason_zh || it.reason_code}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <textarea
+                    rows={2}
+                    value={gateNote}
+                    onChange={(e) => setGateNote(e.target.value)}
+                    placeholder="可选：填写人工确认备注（如确认带缺口放行，备注将透传给后续分析环）"
+                    className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
+                    style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                  />
+                  {gateError && <div className="text-[11px] text-rose-600">{gateError}</div>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={gateSubmitting}
+                      onClick={() => void handleGateDecision('retry_prepare')}
+                      className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                      style={{ backgroundColor: 'var(--wd-accent)' }}
+                    >
+                      重抽数据并重试
+                    </button>
+                    <button
+                      type="button"
+                      disabled={gateSubmitting}
+                      onClick={() => void handleGateDecision('continue_with_gaps')}
+                      className="rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:bg-black/5 disabled:opacity-50"
+                      style={{ borderColor: 'var(--wd-border)' }}
+                    >
+                      确认带缺口继续跑
+                    </button>
+                    <button
+                      type="button"
+                      disabled={gateSubmitting}
+                      onClick={() => void handleGateDecision('stop_and_archive')}
+                      className="rounded-lg border border-rose-300 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                    >
+                      中止并归档
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {activeRun.status === 'waiting_human' && !isDqGate && (
                 <div className="space-y-3 rounded-xl border border-amber-400/70 bg-amber-50/80 p-3.5 text-xs dark:border-amber-700 dark:bg-amber-950/30">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-200">

@@ -325,6 +325,9 @@ def parse_pi_json_stream(stdout_text: str) -> tuple[str, dict[str, Any], str]:
     return "\n".join(text_parts).strip(), usage, stop_reason
 
 
+_FY_CANONICAL_STEM_RE = re.compile(r"^FY\d{4}(?:Q[1-4]|H[12])?$", re.I)
+
+
 def find_existing_bundle(
     settings: Settings,
     *,
@@ -332,34 +335,49 @@ def find_existing_bundle(
     symbol: str,
     period: str = "",
 ) -> tuple[Path | None, Path | None]:
-    """Check invest-db for an existing warm bundle.json & manifest.json."""
+    """Check invest-db across all candidate company dirs and pick the newest canonical bundle."""
     db_root = settings.invest_db_dir
     if not db_root.is_dir():
         return None, None
     short_code = re.sub(r"^(?:hk|sh|sz|us)", "", canonical_code or "", flags=re.I)
     sym_clean = symbol.split(".")[0].strip() if symbol else ""
-    candidates: list[Path] = []
+    all_candidates: list[Path] = []
+    seen_paths: set[Path] = set()
     for dname in dict.fromkeys(x for x in (canonical_code, short_code, sym_clean) if x):
         cdir = db_root / dname
         if not cdir.is_dir():
             continue
-        if (cdir / "bundle.json").is_file():
-            candidates.append(cdir / "bundle.json")
+        top_bundle = cdir / "bundle.json"
+        if top_bundle.is_file() and top_bundle not in seen_paths:
+            seen_paths.add(top_bundle)
+            all_candidates.append(top_bundle)
         bdir = cdir / "bundles"
         if bdir.is_dir():
-            bfiles = sorted(
-                [p for p in bdir.glob("*.json") if not p.name.endswith("_manifest.json")],
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if period:
-                p_norm = period.upper().lstrip("FY")
-                matched = [p for p in bfiles if p_norm in p.stem.upper()]
-                candidates.extend(matched)
-            candidates.extend(bfiles)
-    if not candidates:
+            for p in bdir.glob("*.json"):
+                if p.name.endswith("_manifest.json") or p in seen_paths:
+                    continue
+                seen_paths.add(p)
+                all_candidates.append(p)
+    if not all_candidates:
         return None, None
-    bundle = candidates[0]
+
+    pool = all_candidates
+    if period:
+        p_norm = period.upper().lstrip("FY")
+        matched = [p for p in all_candidates if p_norm in p.stem.upper()]
+        if matched:
+            pool = matched
+
+    def _sort_key(p: Path) -> tuple[int, float]:
+        is_fy = 1 if _FY_CANONICAL_STEM_RE.match(p.stem) else 0
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            mt = 0.0
+        return (is_fy, mt)
+
+    pool.sort(key=_sort_key, reverse=True)
+    bundle = pool[0]
     manifest = bundle.with_name(f"{bundle.stem}_manifest.json")
     if not manifest.is_file():
         alt = bundle.parent / "manifest.json"
@@ -440,7 +458,7 @@ async def _default_pi_exec(
     err = err_b.decode("utf-8", errors="replace")
     text, usage, stop_reason = parse_pi_json_stream(out)
     ok = proc.returncode == 0 and bool(text)
-    err_msg = "" if ok else (err.strip() or out[-400:].strip() or f"pi exit {proc.returncode}")
+    err_msg = "" if ok else (err.strip() or out[-2000:].strip() or f"pi exit {proc.returncode}")
     return {
         "ok": ok,
         "rc": proc.returncode,
@@ -512,13 +530,15 @@ class PiFastpathRunner:
         canonical_code: str,
         period: str,
         work_dir: Path,
+        force_refresh: bool = False,
     ) -> tuple[Path, Path | None, Path | None]:
-        bundle, manifest = find_existing_bundle(
-            self._settings, canonical_code=canonical_code, symbol=symbol, period=period
-        )
-        mat_dir = find_materials_dir(self._settings, canonical_code=canonical_code, symbol=symbol)
-        if bundle and bundle.is_file():
-            return bundle, manifest, mat_dir
+        if not force_refresh:
+            bundle, manifest = find_existing_bundle(
+                self._settings, canonical_code=canonical_code, symbol=symbol, period=period
+            )
+            mat_dir = find_materials_dir(self._settings, canonical_code=canonical_code, symbol=symbol)
+            if bundle and bundle.is_file():
+                return bundle, manifest, mat_dir
         dp_py = self._settings.invest_skills_dir / "data-pipeline" / "scripts" / "data_pipeline.py"
         if not dp_py.is_file():
             raise FileNotFoundError(f"找不到 data_pipeline.py：{dp_py}")
@@ -533,7 +553,7 @@ class PiFastpathRunner:
         ]
         rc, _, out, err = await _run_subprocess_json(cmd, timeout_sec=300)
         if rc != 0 or not out_bundle.is_file():
-            raise RuntimeError(f"确定性备料失败 (rc={rc}): {(err or out)[-300:]}")
+            raise RuntimeError(f"确定性备料失败 (rc={rc}): {(err or out)[-2000:]}")
         man = out_bundle.with_name("bundle_manifest.json")
         return out_bundle, (man if man.is_file() else None), find_materials_dir(
             self._settings, canonical_code=canonical_code, symbol=symbol
@@ -572,7 +592,7 @@ class PiFastpathRunner:
             cmd.extend(["--human-note", human_note])
         rc, parsed, out, err = await _run_subprocess_json(cmd, timeout_sec=120)
         if not parsed:
-            return {"ok": False, "error": (err or out)[-400:], "returncode": rc}
+            return {"ok": False, "error": (err or out)[-2000:], "returncode": rc}
         return parsed
 
     async def _default_hydrate(
@@ -599,7 +619,7 @@ class PiFastpathRunner:
             cmd.append("--run-lint")
         rc, parsed, out, err = await _run_subprocess_json(cmd, timeout_sec=120)
         if not parsed:
-            return {"ok": False, "error": (err or out)[-400:], "returncode": rc}
+            return {"ok": False, "error": (err or out)[-2000:], "returncode": rc}
         return parsed
 
     async def _run_ring_with_fallback(
@@ -947,6 +967,102 @@ class PiFastpathRunner:
             json.dumps(timing, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
+    def _format_compile_error(self, comp: dict[str, Any], compiled_dir: Path, stage: str) -> str:
+        """Persist full compile payload to compile_error.log and return a <=2000-char root-cause summary."""
+        try:
+            compiled_dir.mkdir(parents=True, exist_ok=True)
+            (compiled_dir / "compile_error.log").write_text(
+                json.dumps(comp, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        reasons: list[str] = []
+        if comp.get("error"):
+            reasons.append(str(comp["error"]))
+        val = comp.get("validation")
+        if isinstance(val, dict) and not val.get("passed", True):
+            for rname, rinfo in (val.get("rings") or {}).items():
+                if isinstance(rinfo, dict) and not rinfo.get("ok", True):
+                    out = str(rinfo.get("output") or "")
+                    err_lines = [ln.strip() for ln in out.splitlines() if "[ERROR]" in ln or "ERROR" in ln]
+                    snippet = "; ".join(err_lines[:6]) if err_lines else out[-400:]
+                    reasons.append(f"validation[{rname}]: {snippet}")
+        for rname, rinfo in (comp.get("rings") or {}).items():
+            if isinstance(rinfo, dict) and not rinfo.get("ok", True):
+                detail = str(rinfo.get("error") or rinfo.get("stderr") or rinfo.get("stdout") or "ring failed")
+                reasons.append(f"ring[{rname}]: {detail[-400:]}")
+        joined = " | ".join(reasons) if reasons else json.dumps(comp, ensure_ascii=False)
+        return f"{stage} 编译失败: {joined}"[:2000]
+
+    @staticmethod
+    def _extract_dq_summary(comp: dict[str, Any], compiled_dir: Path) -> dict[str, Any] | None:
+        dq = comp.get("data_quality") if isinstance(comp.get("data_quality"), dict) else None
+        dq_path = compiled_dir / "data_quality_report.json"
+        if dq is None and dq_path.is_file():
+            try:
+                raw = json.loads(dq_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("grade"):
+                    dq = raw
+            except Exception:
+                dq = None
+        if not isinstance(dq, dict) or not dq.get("grade"):
+            return None
+        sc = dq.get("summary_counts") if isinstance(dq.get("summary_counts"), dict) else {}
+        return {
+            "grade": str(dq.get("grade") or ""),
+            "badge": str(dq.get("badge") or ""),
+            "gate_passed": bool(dq.get("gate_passed", True)),
+            "headline": str(dq.get("headline") or ""),
+            "summary_counts": sc,
+            "report_path": str(comp.get("data_quality_json") or (dq_path if dq_path.is_file() else "")),
+        }
+
+    @staticmethod
+    def _dq_blocks_gate(dq: dict[str, Any] | None, cfg: dict[str, Any]) -> bool:
+        if not isinstance(dq, dict):
+            return False
+        if dq.get("gate_passed", True):
+            return False
+        if bool(cfg.get("missed_core_blocks", True)):
+            return True
+        sc = dq.get("summary_counts") if isinstance(dq.get("summary_counts"), dict) else {}
+        by_reason = sc.get("by_reason") if isinstance(sc.get("by_reason"), dict) else {}
+        # When missed_core_blocks=False, only block on basis_anomaly / hard_fail
+        return int(by_reason.get("basis_anomaly") or 0) > 0 or int(sc.get("hard_fail") or 0) > 0
+
+    async def _call_prepare(
+        self,
+        *,
+        symbol: str,
+        canonical_code: str,
+        period: str,
+        work_dir: Path,
+        force_refresh: bool = False,
+    ) -> tuple[Path, Path | None, Path | None]:
+        if force_refresh:
+            try:
+                return await self._prepare_fn(
+                    symbol=symbol,
+                    canonical_code=canonical_code,
+                    period=period,
+                    work_dir=work_dir,
+                    force_refresh=True,
+                )
+            except TypeError:
+                return await self._prepare_fn(
+                    symbol=symbol,
+                    canonical_code=canonical_code,
+                    period=period,
+                    work_dir=work_dir,
+                )
+        return await self._prepare_fn(
+            symbol=symbol,
+            canonical_code=canonical_code,
+            period=period,
+            work_dir=work_dir,
+        )
+
     async def execute_pipeline(
         self,
         *,
@@ -962,8 +1078,10 @@ class PiFastpathRunner:
         resume_wave2_only: bool = False,
         human_note: str = "",
         batch_id: str = "",
+        skip_dq_gate: bool = False,
+        force_reprepare: bool = False,
     ) -> dict[str, Any]:
-        """Run Risk-First Gate pipeline (Wave 1 risk-scan -> Gate -> Wave 2 [3r // teardown])."""
+        """Run Wave 0 DQ Gate -> Wave 1 risk-scan -> Risk-First Gate -> Wave 2 [3r // teardown]."""
         t_all = time.monotonic()
         cfg = self._store.get_research_fastpath_config()
         route = self._router.resolve_route(
@@ -982,13 +1100,21 @@ class PiFastpathRunner:
         if not req_rings:
             req_rings = ["risk-scan", "3r", "teardown"]
 
-        bundle_path, manifest_path, mat_dir = await self._prepare_fn(
-            symbol=symbol, canonical_code=canonical_code, period=period, work_dir=work_dir
+        bundle_path, manifest_path, mat_dir = await self._call_prepare(
+            symbol=symbol,
+            canonical_code=canonical_code,
+            period=period,
+            work_dir=work_dir,
+            force_refresh=force_reprepare,
         )
 
-        # Preserve prior timing if resuming from waiting_human
+        # Preserve prior timing & data_quality if resuming from waiting_human
         prev_run = self._store.get_research_run(run_id) or {}
         prev_timing = prev_run.get("timing") if isinstance(prev_run.get("timing"), dict) else {}
+        prev_l0 = prev_run.get("l0_summary") if isinstance(prev_run.get("l0_summary"), dict) else {}
+        dq_summary: dict[str, Any] | None = (
+            dict(prev_l0["data_quality"]) if isinstance(prev_l0.get("data_quality"), dict) else None
+        )
         fallback_events: list[dict[str, Any]] = list(prev_timing.get("fallback_events") or [])
         rate_limit_hits_ref = [int(prev_timing.get("rate_limit_hits") or 0)]
         ring_timings: dict[str, Any] = dict(prev_timing.get("rings") or {})
@@ -1003,7 +1129,7 @@ class PiFastpathRunner:
         eff_model = ""
         risk_gate_snap: dict[str, Any] = dict(prev_run.get("risk_gate") or {})
 
-        # ---- Wave 1: risk-scan ----
+        # ---- Wave 0 + Wave 1: compile -> Data Quality Gate (0 Token) -> risk-scan ----
         risk_report_path: Path | None = None
         if not resume_wave2_only and "risk-scan" in req_rings:
             self._store.update_research_run(run_id, current_step="risk")
@@ -1018,8 +1144,79 @@ class PiFastpathRunner:
                 out_dir=compiled_dir,
                 rings=["risk-scan"],
             )
+            dq_summary = self._extract_dq_summary(comp_w1, compiled_dir) or dq_summary
+            auto_reprepared = False
+            if (
+                not skip_dq_gate
+                and self._dq_blocks_gate(dq_summary, cfg)
+                and bool(cfg.get("auto_reprepare_once", True))
+                and not force_reprepare
+            ):
+                auto_reprepared = True
+                try:
+                    bundle_path, manifest_path, mat_dir = await self._call_prepare(
+                        symbol=symbol,
+                        canonical_code=canonical_code,
+                        period=period,
+                        work_dir=work_dir,
+                        force_refresh=True,
+                    )
+                    comp_w1 = await self._compile_fn(
+                        bundle_path=bundle_path,
+                        manifest_path=manifest_path,
+                        materials_dir=mat_dir,
+                        period=period,
+                        out_dir=compiled_dir,
+                        rings=["risk-scan"],
+                    )
+                    dq_summary = self._extract_dq_summary(comp_w1, compiled_dir) or dq_summary
+                except Exception:
+                    pass
+
+            if not skip_dq_gate and self._dq_blocks_gate(dq_summary, cfg):
+                assert dq_summary is not None
+                dq_summary["auto_reprepared"] = auto_reprepared
+                for s_key in ("risk", "3r", "teardown"):
+                    if s_key in steps:
+                        lbl = {"risk": "财报排雷（v2.0）", "3r": "3R 框架与估值", "teardown": "财报拆解（v4.0）"}[s_key]
+                        self._store.upsert_research_step(run_id=run_id, step_key=s_key, label=lbl, status="paused")
+                timing_dq = {
+                    "wall_ms": int((time.monotonic() - t_all) * 1000) + int(prev_timing.get("wall_ms") or 0),
+                    "quota_policy": cfg.get("quota_policy", "balanced"),
+                    "effective_engine": eff_engine,
+                    "effective_provider": eff_provider,
+                    "quota_pool": eff_pool,
+                    "effective_model": eff_model,
+                    "fallback_events": fallback_events,
+                    "rate_limit_hits": rate_limit_hits_ref[0],
+                    "rings": ring_timings,
+                }
+                self.write_telemetry_artifacts(
+                    work_dir=work_dir,
+                    run_id=run_id,
+                    symbol=symbol,
+                    period=period,
+                    status="waiting_human",
+                    timing=timing_dq,
+                    reports=reports,
+                    risk_gate=risk_gate_snap,
+                )
+                l0_dq = dict(prev_l0)
+                l0_dq.update({"engine": eff_engine, "data_quality": dq_summary})
+                self._store.update_research_run(
+                    run_id,
+                    status="waiting_human",
+                    current_step="waiting_human:data_quality_gate",
+                    engine=eff_engine,
+                    timing=timing_dq,
+                    l0_summary=l0_dq,
+                )
+                if batch_id:
+                    self._store.refresh_research_batch_counts(batch_id)
+                return self._store.get_research_run(run_id) or {}
+
             if not comp_w1.get("ok"):
-                raise RuntimeError(f"Wave 1 编译失败: {comp_w1.get('error') or comp_w1}")
+                raise RuntimeError(self._format_compile_error(comp_w1, compiled_dir, "Wave 1"))
 
             r_res = await self.execute_ring(
                 ring="risk-scan",
@@ -1098,13 +1295,17 @@ class PiFastpathRunner:
                     reports=reports,
                     risk_gate=risk_gate_snap,
                 )
+                l0_w1 = dict(prev_l0)
+                l0_w1.update({"all_passed": bool(r_res.get("l0_passed")), "engine": eff_engine})
+                if dq_summary:
+                    l0_w1["data_quality"] = dq_summary
                 self._store.update_research_run(
                     run_id,
                     status="waiting_human",
                     current_step="waiting_human:risk_gate",
                     engine=eff_engine,
                     timing=timing_snap,
-                    l0_summary={"all_passed": bool(r_res.get("l0_passed")), "engine": eff_engine},
+                    l0_summary=l0_w1,
                 )
                 if batch_id:
                     self._store.refresh_research_batch_counts(batch_id)
@@ -1137,7 +1338,7 @@ class PiFastpathRunner:
                 human_note=human_note,
             )
             if not comp_w2.get("ok"):
-                raise RuntimeError(f"Wave 2 编译失败: {comp_w2.get('error') or comp_w2}")
+                raise RuntimeError(self._format_compile_error(comp_w2, compiled_dir, "Wave 2"))
 
             w2_tasks = [
                 asyncio.create_task(
@@ -1218,6 +1419,10 @@ class PiFastpathRunner:
             reports=reports,
             risk_gate=risk_gate_snap,
         )
+        l0_final = dict(prev_l0)
+        l0_final.update({"all_passed": all_l0_ok, "engine": eff_engine})
+        if dq_summary:
+            l0_final["data_quality"] = dq_summary
         self._store.update_research_run(
             run_id,
             status="done",
@@ -1225,7 +1430,7 @@ class PiFastpathRunner:
             engine=eff_engine,
             archive_dir=str(work_dir),
             timing=timing_final,
-            l0_summary={"all_passed": all_l0_ok, "engine": eff_engine},
+            l0_summary=l0_final,
             finished_at=utc_now_iso(),
         )
         if batch_id:

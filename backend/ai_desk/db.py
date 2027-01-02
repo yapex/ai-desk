@@ -2396,6 +2396,8 @@ class DeskStore:
             },
             "risk_gate_auto_pass_tiers": ["low", "medium"],
             "require_l0_for_gate_pass": True,
+            "missed_core_blocks": True,
+            "auto_reprepare_once": True,
             "company_concurrency": 3,
             "llm_concurrency": 6,
             "rate_limit_max_retries": 2,
@@ -2498,6 +2500,10 @@ class DeskStore:
 
         if "require_l0_for_gate_pass" in src:
             out["require_l0_for_gate_pass"] = bool(src["require_l0_for_gate_pass"])
+        if "missed_core_blocks" in src:
+            out["missed_core_blocks"] = bool(src["missed_core_blocks"])
+        if "auto_reprepare_once" in src:
+            out["auto_reprepare_once"] = bool(src["auto_reprepare_once"])
         for ik, lo, hi in (
             ("company_concurrency", 1, 10),
             ("llm_concurrency", 1, 20),

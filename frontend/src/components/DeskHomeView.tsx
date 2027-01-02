@@ -159,12 +159,17 @@ export function DeskHomeView({
             <div className="flex items-center justify-between gap-2 font-semibold">
               <span className="inline-flex items-center gap-1.5">
                 <Bell className="h-3.5 w-3.5 text-amber-600" />
-                排雷闸门待人工决策（{waitingRuns.length} 家）
+                投研闸门待人工决策（{waitingRuns.length} 家）
               </span>
-              <span className="text-[11px] font-normal opacity-75">点击进入可先看排雷报告，再拍板继续或归档</span>
+              <span className="text-[11px] font-normal opacity-75">点击进入查看数据体检或排雷报告，再拍板继续或归档</span>
             </div>
             <div className="space-y-1.5">
-              {waitingRuns.map((run) => (
+              {waitingRuns.map((run) => {
+                const isDqGate = run.current_step === 'waiting_human:data_quality_gate'
+                const dqSnap = (run.l0_summary as Record<string, unknown> | undefined)?.data_quality as
+                  | { badge?: string; headline?: string }
+                  | undefined
+                return (
                 <div
                   key={run.id}
                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/60 bg-white/80 px-3 py-2 dark:border-amber-800/70 dark:bg-black/20"
@@ -173,11 +178,15 @@ export function DeskHomeView({
                     <div className="flex items-center gap-2 font-semibold">
                       <span>{run.company_name}（{run.symbol}）</span>
                       <span className="rounded-full bg-amber-200/80 px-2 py-0.5 text-[10px] font-bold text-amber-950 dark:bg-amber-900/70 dark:text-amber-100">
-                        {run.risk_gate?.tier_label || run.risk_gate?.tier_code || '待核验'}
+                        {isDqGate
+                          ? dqSnap?.badge || '🔴 数据体检拦截'
+                          : run.risk_gate?.tier_label || run.risk_gate?.tier_code || '待核验'}
                       </span>
                     </div>
-                    {run.risk_gate?.headline && (
-                      <div className="mt-0.5 truncate text-[11px] opacity-75">{run.risk_gate.headline}</div>
+                    {(isDqGate ? dqSnap?.headline : run.risk_gate?.headline) && (
+                      <div className="mt-0.5 truncate text-[11px] opacity-75">
+                        {isDqGate ? dqSnap?.headline : run.risk_gate?.headline}
+                      </div>
                     )}
                   </div>
                   {onOpenWaitingRun && (
@@ -192,7 +201,8 @@ export function DeskHomeView({
                     </button>
                   )}
                 </div>
-              ))}
+                )
+              })}
             </div>
           </div>
         )}
@@ -412,25 +422,40 @@ export function DeskHomeView({
                       <span className="truncate text-xs font-bold">
                         {item.company_name} {item.period}
                       </span>
-                      <span
-                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                          item.status === 'running'
-                            ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'
-                            : item.status === 'error'
-                              ? 'bg-rose-100 text-rose-800'
-                              : item.status === 'cancelled'
-                                ? 'bg-slate-200/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                                : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
-                        }`}
-                      >
-                        {item.status === 'running'
-                          ? '运行中'
-                          : item.status === 'error'
-                            ? '失败'
-                            : item.status === 'cancelled'
-                              ? '已取消'
-                              : '可追问'}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {item.data_quality?.badge && (
+                          <span
+                            title={item.data_quality.headline || item.data_quality.badge}
+                            className="rounded-full border px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{ borderColor: 'var(--wd-border)' }}
+                          >
+                            {item.data_quality.badge}
+                          </span>
+                        )}
+                        <span
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                            item.status === 'running'
+                              ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'
+                              : item.status === 'waiting_human'
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
+                                : item.status === 'error'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : item.status === 'cancelled'
+                                    ? 'bg-slate-200/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                          }`}
+                        >
+                          {item.status === 'running'
+                            ? '运行中'
+                            : item.status === 'waiting_human'
+                              ? '待决策'
+                              : item.status === 'error'
+                                ? '失败'
+                                : item.status === 'cancelled'
+                                  ? '已取消'
+                                  : '可追问'}
+                        </span>
+                      </div>
                     </div>
                     <div className="truncate text-[11px] opacity-60">
                       {item.engine === 'hybrid'
