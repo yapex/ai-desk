@@ -460,6 +460,46 @@ async def test_orchestrator_real_geminidock_single_ring_fallback_handler(tmp_pat
     assert seen_payloads[0]["payload"]["rings"] == ["risk-scan"]
 
 
+def test_desk_radar_surfaces_waiting_human_runs_and_sorts_utc_vs_offset(tmp_path: Path) -> None:
+    from ai_desk.desk_radar import _parse_iso_epoch
+
+    # 03:14:18Z == 11:14:18+08:00, which MUST sort newer than 10:08:43+08:00
+    assert _parse_iso_epoch("2027-01-02T03:14:18Z") > _parse_iso_epoch("2027-01-02T10:08:43+08:00")
+
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        store = app.state.store
+        w_run = store.create_research_run(
+            symbol="09992.HK",
+            company_name="泡泡玛特",
+            period="2026H1",
+            steps=["risk", "3r", "teardown"],
+            engine="pi_fastpath",
+            status="waiting_human",
+            work_dir=str(tmp_path / "popmart"),
+        )
+        store.update_research_run(
+            w_run["id"],
+            risk_gate={"tier_code": "unknown", "tier_label": "🟢 低风险", "headline": "待人工核验", "passed": False},
+        )
+        r1 = client.get("/api/desk/radar")
+        assert r1.status_code == 200
+        waiting = r1.json().get("waiting_human_runs") or []
+        assert len(waiting) == 1 and waiting[0]["id"] == w_run["id"]
+
+        # Submitting stop_and_archive invalidates radar cache and clears waiting_human_runs
+        dec = client.post(
+            f"/api/research/runs/{w_run['id']}/gate-decision",
+            json={"action": "stop_and_archive", "human_note": "已复核"},
+        )
+        assert dec.status_code == 200
+        r2 = client.get("/api/desk/radar")
+        assert r2.status_code == 200
+        assert (r2.json().get("waiting_human_runs") or []) == []
+
+
+
 def test_migration_v13_upgrades_real_v12_db_with_existing_runs(tmp_path: Path) -> None:
     import sqlite3
 

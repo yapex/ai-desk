@@ -1265,6 +1265,7 @@ export interface VicItemDetail {
 
 export interface DeskRadarResponse {
   recent_research: RecentResearchItem[]
+  waiting_human_runs?: ResearchRunRecord[]
   earnings: {
     explicit_alerts: EarningsReminderItem[]
     calendar_items: EarningsReminderItem[]

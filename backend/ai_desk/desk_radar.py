@@ -216,13 +216,16 @@ def load_recent_research(
                     }
                 )
 
-    items.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+    items.sort(
+        key=lambda x: _parse_iso_epoch(str(x.get("updated_at") or x.get("created_at") or "")),
+        reverse=True,
+    )
     if dedupe:
         deduped: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
         seen_archives: set[str] = set()
         for item in items:
-            if item.get("status") == "running":
+            if item.get("status") in ("running", "waiting_human"):
                 deduped.append(item)
                 continue
             arch_raw = resolve_geminidock_archive_dir(settings, str(item.get("archive_dir") or "").strip())
@@ -248,6 +251,38 @@ def load_recent_research(
             deduped.append(item)
         items = deduped
     return items[:limit]
+
+
+def _parse_iso_epoch(raw: str) -> float:
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        norm = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def load_waiting_human_runs(store: Any | None, *, limit: int = 20) -> list[dict[str, Any]]:
+    """Return all research_runs currently paused at Risk-First Gate (`waiting_human`), newest first."""
+    if store is None or not hasattr(store, "list_research_runs"):
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for r in store.list_research_runs(limit=100):
+            if str(r.get("status") or "") == "waiting_human":
+                out.append(r)
+    except Exception:
+        return []
+    out.sort(
+        key=lambda x: _parse_iso_epoch(str(x.get("updated_at") or x.get("created_at") or "")),
+        reverse=True,
+    )
+    return out[: max(1, int(limit))]
 
 
 def _normalize_period_for_dedupe(raw: str) -> str:

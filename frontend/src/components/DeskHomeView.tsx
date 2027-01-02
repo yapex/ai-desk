@@ -13,6 +13,7 @@ import type {
   EarningsReminderItem,
   KnowledgeCardItemData,
   RecentResearchItem,
+  ResearchRunRecord,
   StaleWikiPageItem,
   VicCatalogItem,
   VicOpportunityItem,
@@ -33,6 +34,7 @@ interface DeskHomeViewProps {
   onManageTracked?: () => void
   onSubmitNaturalLanguage: (text: string) => void | boolean | Promise<void | boolean>
   onOpenRecentResearch: (item: RecentResearchItem) => void
+  onOpenWaitingRun?: (run: ResearchRunRecord) => void
   onOpenVicWorkbench: (initialIdeaId?: string) => void
   onConvertVicItem: (item: VicCatalogItem | VicOpportunityItem) => void
   onLaunchEarningsUpdate: (item: EarningsReminderItem) => void
@@ -52,6 +54,7 @@ export function DeskHomeView({
   onManageTracked,
   onSubmitNaturalLanguage,
   onOpenRecentResearch,
+  onOpenWaitingRun,
   onOpenVicWorkbench,
   onConvertVicItem,
   onLaunchEarningsUpdate,
@@ -116,6 +119,7 @@ export function DeskHomeView({
   const vicTopItems = radar?.vic.top_items || []
   const vicBadgeCount = vicCounts ? vicCounts.actionable : vicYesItems.length
   const recentItems = (radar?.recent_research || []).slice(0, 6)
+  const waitingRuns = radar?.waiting_human_runs || []
   const calendarItems = (radar?.earnings.calendar_items || []).slice(0, 9)
 
   return (
@@ -146,6 +150,50 @@ export function DeskHomeView({
                 立即配置 1 个模型
               </button>
             )}
+          </div>
+        )}
+
+        {/* Waiting Human Risk-First Gate Banner */}
+        {waitingRuns.length > 0 && (
+          <div className="space-y-2 rounded-xl border border-amber-400/80 bg-amber-50/90 p-3 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100">
+            <div className="flex items-center justify-between gap-2 font-semibold">
+              <span className="inline-flex items-center gap-1.5">
+                <Bell className="h-3.5 w-3.5 text-amber-600" />
+                排雷闸门待人工决策（{waitingRuns.length} 家）
+              </span>
+              <span className="text-[11px] font-normal opacity-75">点击进入可先看排雷报告，再拍板继续或归档</span>
+            </div>
+            <div className="space-y-1.5">
+              {waitingRuns.map((run) => (
+                <div
+                  key={run.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/60 bg-white/80 px-3 py-2 dark:border-amber-800/70 dark:bg-black/20"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 font-semibold">
+                      <span>{run.company_name}（{run.symbol}）</span>
+                      <span className="rounded-full bg-amber-200/80 px-2 py-0.5 text-[10px] font-bold text-amber-950 dark:bg-amber-900/70 dark:text-amber-100">
+                        {run.risk_gate?.tier_label || run.risk_gate?.tier_code || '待核验'}
+                      </span>
+                    </div>
+                    {run.risk_gate?.headline && (
+                      <div className="mt-0.5 truncate text-[11px] opacity-75">{run.risk_gate.headline}</div>
+                    )}
+                  </div>
+                  {onOpenWaitingRun && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenWaitingRun(run)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold text-white"
+                      style={{ backgroundColor: 'var(--wd-accent)' }}
+                    >
+                      进入决策
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

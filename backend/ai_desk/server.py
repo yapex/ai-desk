@@ -66,6 +66,7 @@ from .desk_radar import (
     load_earnings_reminders,
     load_recent_research,
     load_vic_opportunities,
+    load_waiting_human_runs,
     read_archive_reports,
     read_vic_digest,
 )
@@ -1114,8 +1115,9 @@ def create_app(
         if hit:
             return cached
 
-        def _sync_radar_parts() -> tuple[Any, Any, Any, Any, Any]:
+        def _sync_radar_parts() -> tuple[Any, Any, Any, Any, Any, Any]:
             recent = load_recent_research(cfg, store)
+            waiting_runs = load_waiting_human_runs(store)
             yapex_snap = _get_yapex_snapshot()
             earnings = load_earnings_reminders(cfg, recent, store=store, yapex_snapshot=yapex_snap)
             vic = load_vic_opportunities(cfg, store=store, yapex_snapshot=yapex_snap)
@@ -1127,9 +1129,9 @@ def create_app(
                 index_mgr,
                 wiki_id="yapex_ob",
             )
-            return recent, earnings, vic, tracking, kloop
+            return recent, waiting_runs, earnings, vic, tracking, kloop
 
-        recent, earnings, vic, tracking, kloop = await asyncio.to_thread(_sync_radar_parts)
+        recent, waiting_runs, earnings, vic, tracking, kloop = await asyncio.to_thread(_sync_radar_parts)
         auth_status = await get_agent_auth_status(provider=None)
         if cfg.gemini_dock_enabled:
             gd_sched = await get_gemini_dock_scheduler_snapshot(cfg, transport=eff_gd_transport)
@@ -1152,6 +1154,7 @@ def create_app(
             "desk_radar",
             {
                 "recent_research": recent,
+                "waiting_human_runs": waiting_runs,
                 "earnings": earnings,
                 "tracking": tracking,
                 "vic": vic,
@@ -1302,6 +1305,7 @@ def create_app(
         run = await research_orch.cancel_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"未找到投研任务：{run_id}")
+        _cache_invalidate("desk_radar")
         return {"run": run}
 
     @app.post("/api/research/runs/{run_id}/gate-decision")
@@ -1319,6 +1323,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _cache_invalidate("desk_radar")
         return {"run": run}
 
     @app.post("/api/research/batches")
@@ -1336,6 +1341,7 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _cache_invalidate("desk_radar")
         return {"batch": batch}
 
     @app.get("/api/research/batches")
