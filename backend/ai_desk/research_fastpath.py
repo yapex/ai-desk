@@ -268,6 +268,27 @@ class ChannelRouter:
         return out
 
 
+def _risk_gate_signal_and_badge(tier_code: str, *, l0_passed: bool) -> tuple[str, str]:
+    """Map risk-scan tier_code + L0 status to unified green/yellow/red traffic-light signal and badge.
+
+    Red-tier risk findings (medium_high/high/exclude) always take precedence over L0 failure so
+    severe risk flags are never downgraded to yellow.
+    """
+    if tier_code == "medium_high":
+        return "red", "🔴 排雷中高风险"
+    if tier_code == "high":
+        return "red", "🔴 排雷高风险"
+    if tier_code == "exclude":
+        return "red", "🔴 排雷排除"
+    if not l0_passed or tier_code == "unknown":
+        return "yellow", "🟡 排雷待核"
+    if tier_code == "low":
+        return "green", "🟢 排雷低风险"
+    if tier_code == "medium":
+        return "yellow", "🟡 排雷中风险"
+    return "yellow", "🟡 排雷待核"
+
+
 def evaluate_risk_gate(
     risk_gate: dict[str, Any] | None,
     *,
@@ -275,7 +296,7 @@ def evaluate_risk_gate(
     cfg: dict[str, Any],
     report_path: str = "",
 ) -> dict[str, Any]:
-    """Deterministic Fail-Closed evaluator for Wave 1 risk-scan gate."""
+    """Deterministic evaluator for Wave 1 risk-scan result and traffic-light signal."""
     rg = risk_gate if isinstance(risk_gate, dict) else {}
     tier_code = str(rg.get("tier_code") or "unknown").strip().lower()
     if tier_code not in ("low", "medium", "medium_high", "high", "exclude"):
@@ -287,9 +308,12 @@ def evaluate_risk_gate(
         auto_pass = ["low", "medium"]
     req_l0 = bool(cfg.get("require_l0_for_gate_pass", True))
     passed = (tier_code in auto_pass) and (bool(l0_passed) if req_l0 else True)
+    signal, badge = _risk_gate_signal_and_badge(tier_code, l0_passed=bool(l0_passed))
     return {
         "evaluated_at": utc_now_iso(),
         "passed": passed,
+        "signal": signal,
+        "badge": badge,
         "tier_code": tier_code,
         "tier_label": str(rg.get("tier_label") or "未知"),
         "headline": str(rg.get("headline") or ""),
@@ -1296,8 +1320,8 @@ class PiFastpathRunner:
                 finished_at=utc_now_iso(),
             )
 
-            # Evaluate Risk-First Gate if Wave 2 rings remain
-            wave2_rings = [r for r in ("3r", "teardown") if r in req_rings]
+            # Evaluate Wave 1 risk-scan traffic-light signal and persist for UI reminder.
+            # No human-loop pause here: Wave 2 [3r // teardown] continues automatically.
             risk_gate_snap = evaluate_risk_gate(
                 r_res.get("risk_gate"),
                 l0_passed=bool(r_res.get("l0_passed")),
@@ -1305,52 +1329,6 @@ class PiFastpathRunner:
                 report_path=str(r_res.get("report_path") or ""),
             )
             self._store.update_research_run(run_id, risk_gate=risk_gate_snap)
-
-            if wave2_rings and not risk_gate_snap["passed"]:
-                for w2 in wave2_rings:
-                    sk = "3r" if w2 == "3r" else "teardown"
-                    self._store.upsert_research_step(
-                        run_id=run_id,
-                        step_key=sk,
-                        label="3R 框架与估值" if sk == "3r" else "财报拆解（v4.0）",
-                        status="paused",
-                    )
-                timing_snap = {
-                    "wall_ms": int((time.monotonic() - t_all) * 1000) + int(prev_timing.get("wall_ms") or 0),
-                    "quota_policy": cfg.get("quota_policy", "balanced"),
-                    "effective_engine": eff_engine,
-                    "effective_provider": eff_provider,
-                    "quota_pool": eff_pool,
-                    "effective_model": eff_model,
-                    "fallback_events": fallback_events,
-                    "rate_limit_hits": rate_limit_hits_ref[0],
-                    "rings": ring_timings,
-                }
-                self.write_telemetry_artifacts(
-                    work_dir=work_dir,
-                    run_id=run_id,
-                    symbol=symbol,
-                    period=period,
-                    status="waiting_human",
-                    timing=timing_snap,
-                    reports=reports,
-                    risk_gate=risk_gate_snap,
-                )
-                l0_w1 = dict(prev_l0)
-                l0_w1.update({"all_passed": bool(r_res.get("l0_passed")), "engine": eff_engine})
-                if dq_summary:
-                    l0_w1["data_quality"] = dq_summary
-                self._store.update_research_run(
-                    run_id,
-                    status="waiting_human",
-                    current_step="waiting_human:risk_gate",
-                    engine=eff_engine,
-                    timing=timing_snap,
-                    l0_summary=l0_w1,
-                )
-                if batch_id:
-                    self._store.refresh_research_batch_counts(batch_id)
-                return self._store.get_research_run(run_id) or {}
         elif reports.get("risk"):
             risk_report_path = Path(reports["risk"])
 

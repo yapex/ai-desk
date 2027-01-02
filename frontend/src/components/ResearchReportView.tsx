@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, CheckCircle2, FileCheck2, Loader2, Sparkles, Upload } from 'lucide-react'
+import { ArrowLeft, AlertTriangle, CheckCircle2, FileCheck2, Loader2, Sparkles, Upload } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { ArchiveRunReports, ReaderPrefs } from '../types'
 import { GFM_MARKDOWN_COMPONENTS } from '../utils/markdownComponents'
+import { resolveRiskGateDisplay } from '../utils/riskGateBadge'
 
 interface ResearchReportViewProps {
   data: ArchiveRunReports | null
@@ -43,6 +44,7 @@ export function ResearchReportView({
 
   const activeDoc =
     data?.reports.find((r) => `${r.key}:${r.filename}` === activeKey) || data?.reports[0] || null
+  const riskDisp = resolveRiskGateDisplay(data?.risk_gate)
 
   useEffect(() => {
     const onSelectionChange = () => {
@@ -112,6 +114,23 @@ export function ResearchReportView({
         </div>
 
         <div className="flex items-center gap-2">
+          {data?.data_quality?.badge && (
+            <span
+              title={data.data_quality.headline || data.data_quality.badge}
+              className="rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+              style={{ borderColor: 'var(--wd-border)' }}
+            >
+              {data.data_quality.badge}
+            </span>
+          )}
+          {riskDisp && (
+            <span
+              title={riskDisp.tooltip}
+              className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${riskDisp.pillClass}`}
+            >
+              {riskDisp.badge}
+            </span>
+          )}
           {data?.l0_passed === true && (
             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
               <CheckCircle2 className="h-3 w-3" />
@@ -145,6 +164,32 @@ export function ResearchReportView({
       {/* Full-width editorial report body */}
       <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-4 py-6 pb-28 sm:px-6" onMouseUp={handleMouseUp}>
         <div className="mx-auto w-full min-w-0 max-w-3xl">
+          {riskDisp?.needsAttention && (
+            <div className={`mb-4 space-y-1 rounded-xl border px-3.5 py-2.5 text-xs ${riskDisp.bannerClass}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  排雷灯号提醒
+                </span>
+                <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${riskDisp.pillClass}`}>
+                  {riskDisp.badge}
+                </span>
+              </div>
+              {data?.risk_gate?.headline && (
+                <div className="leading-relaxed opacity-90">{data.risk_gate.headline}</div>
+              )}
+              {(data?.risk_gate?.red_flags || []).length > 0 && (
+                <div className="text-[11px] font-medium">
+                  命中红灯：{(data?.risk_gate?.red_flags || []).join('；')}
+                </div>
+              )}
+              {data?.risk_gate?.top_doubt && (
+                <div className="text-[11px] opacity-80">
+                  最大未排除疑点：{data.risk_gate.top_doubt}
+                </div>
+              )}
+            </div>
+          )}
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-20 text-xs opacity-65">
               <Loader2 className="h-4 w-4 animate-spin" />

@@ -1796,6 +1796,9 @@ class ResearchOrchestrator:
                             audit_meta = parsed_meta
                     except (OSError, json.JSONDecodeError):
                         pass
+                l0_summary = run.get("l0_summary") if isinstance(run.get("l0_summary"), dict) else {}
+                dq_snap = l0_summary.get("data_quality") if isinstance(l0_summary.get("data_quality"), dict) else None
+                rg_snap = run.get("risk_gate") if isinstance(run.get("risk_gate"), dict) and run.get("risk_gate") else None
                 res_obj: dict[str, Any] = {
                     "run_id": run_id,
                     "symbol": run["symbol"],
@@ -1805,12 +1808,17 @@ class ResearchOrchestrator:
                     "as_of": (run.get("updated_at") or "")[:10],
                     "model": run["engine"],
                     "l0_passed": run.get("l0_passed"),
+                    "data_quality": dq_snap,
+                    "risk_gate": rg_snap,
                     "archive_dir": str(ap),
                     "reports": reports,
                 }
                 if audit_meta is not None:
                     res_obj["audit_meta"] = audit_meta
                 return res_obj
+        l0_summary = run.get("l0_summary") if isinstance(run.get("l0_summary"), dict) else {}
+        dq_snap = l0_summary.get("data_quality") if isinstance(l0_summary.get("data_quality"), dict) else None
+        rg_snap = run.get("risk_gate") if isinstance(run.get("risk_gate"), dict) and run.get("risk_gate") else None
         return {
             "run_id": run_id,
             "symbol": run["symbol"],
@@ -1820,6 +1828,8 @@ class ResearchOrchestrator:
             "as_of": (run.get("updated_at") or "")[:10],
             "model": run["engine"],
             "l0_passed": run.get("l0_passed"),
+            "data_quality": dq_snap,
+            "risk_gate": rg_snap,
             "archive_dir": arch,
             "reports": [],
         }

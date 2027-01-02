@@ -22,6 +22,7 @@ import {
   computeAutoGrowHeight,
   resolveHomeInputAfterSubmit,
 } from '../utils/aiDeskLayout'
+import { resolveRiskGateDisplay } from '../utils/riskGateBadge'
 import { QuestionTankPanel } from './QuestionTankPanel'
 
 interface DeskHomeViewProps {
@@ -432,6 +433,18 @@ export function DeskHomeView({
                             {item.data_quality.badge}
                           </span>
                         )}
+                        {(() => {
+                          const riskDisp = resolveRiskGateDisplay(item.risk_gate)
+                          if (!riskDisp) return null
+                          return (
+                            <span
+                              title={riskDisp.tooltip}
+                              className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${riskDisp.pillClass}`}
+                            >
+                              {riskDisp.badge}
+                            </span>
+                          )
+                        })()}
                         <span
                           className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
                             item.status === 'running'

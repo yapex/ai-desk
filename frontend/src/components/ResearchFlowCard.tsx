@@ -20,6 +20,7 @@ import {
   resolveAvailableEngines,
   type ResearchEngineOption,
 } from '../utils/researchEngine'
+import { resolveRiskGateDisplay } from '../utils/riskGateBadge'
 
 interface ResearchFlowCardProps {
   query: string
@@ -68,6 +69,7 @@ export function ResearchFlowCard({
   const activeDqSnap = (activeRun?.l0_summary as Record<string, unknown> | undefined)?.data_quality as
     | import('../types').DataQualitySummary
     | undefined
+  const activeRiskDisp = resolveRiskGateDisplay(activeRun?.risk_gate)
   const isDqGate = activeRun?.status === 'waiting_human' && activeRun?.current_step === 'waiting_human:data_quality_gate'
 
   useEffect(() => {
@@ -217,6 +219,14 @@ export function ResearchFlowCard({
                     style={{ borderColor: 'var(--wd-border)' }}
                   >
                     {(dqDetail || activeDqSnap)?.badge}
+                  </span>
+                )}
+                {activeRiskDisp && (
+                  <span
+                    title={activeRiskDisp.tooltip}
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${activeRiskDisp.pillClass}`}
+                  >
+                    {activeRiskDisp.badge}
                   </span>
                 )}
               </h2>
@@ -421,6 +431,14 @@ export function ResearchFlowCard({
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
+                      {st.step_key === 'risk' && st.status === 'done' && activeRiskDisp && (
+                        <span
+                          title={activeRiskDisp.tooltip}
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${activeRiskDisp.pillClass}`}
+                        >
+                          {activeRiskDisp.badge}
+                        </span>
+                      )}
                       {st.l0_passed === true && (
                         <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
                           L0 PASS
@@ -446,6 +464,33 @@ export function ResearchFlowCard({
                   </div>
                 ))}
               </div>
+
+              {activeRun.status !== 'waiting_human' && activeRiskDisp?.needsAttention && (
+                <div className={`space-y-1.5 rounded-xl border p-3 text-xs ${activeRiskDisp.bannerClass}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>排雷灯号提醒 · 后续流程已自动继续（无需人工审批）</span>
+                    </div>
+                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${activeRiskDisp.pillClass}`}>
+                      {activeRiskDisp.badge}
+                    </span>
+                  </div>
+                  {activeRun.risk_gate?.headline && (
+                    <div className="leading-relaxed opacity-90">{activeRun.risk_gate.headline}</div>
+                  )}
+                  {(activeRun.risk_gate?.red_flags || []).length > 0 && (
+                    <div className="text-[11px] font-medium">
+                      命中红灯：{(activeRun.risk_gate?.red_flags || []).join('；')}
+                    </div>
+                  )}
+                  {activeRun.risk_gate?.top_doubt && (
+                    <div className="text-[11px] opacity-80">
+                      最大未排除疑点：{activeRun.risk_gate.top_doubt}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {activeRun.status === 'waiting_human' && isDqGate && (
                 <div className="space-y-3 rounded-xl border border-rose-400/70 bg-rose-50/80 p-3.5 text-xs dark:border-rose-700 dark:bg-rose-950/30">

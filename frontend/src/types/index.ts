@@ -1165,6 +1165,7 @@ export interface RecentResearchItem {
   current_step?: string
   l0_passed: boolean | null
   data_quality?: DataQualitySummary | null
+  risk_gate?: RiskGateSnapshot | null
   created_at: string
   updated_at: string
   archive_dir: string
@@ -1355,6 +1356,8 @@ export interface ArchiveRunReports {
   as_of: string
   model: string
   l0_passed: boolean | null
+  data_quality?: DataQualitySummary | null
+  risk_gate?: RiskGateSnapshot | null
   archive_dir: string
   reports: ArchiveReportDoc[]
 }
@@ -1425,6 +1428,8 @@ export interface ResearchStepRecord {
 export interface RiskGateSnapshot {
   evaluated_at?: string
   passed?: boolean
+  signal?: 'green' | 'yellow' | 'red'
+  badge?: string
   tier_code?: 'low' | 'medium' | 'medium_high' | 'high' | 'exclude' | 'unknown'
   tier_label?: string
   headline?: string

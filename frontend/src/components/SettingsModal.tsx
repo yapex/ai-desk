@@ -1955,7 +1955,7 @@ export function SettingsModal({
                   style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-semibold">投研快路径与双额度调度（Risk-First Gate）</div>
+                    <div className="font-semibold">投研快路径与双额度调度</div>
                     <span className="font-mono text-[11px] opacity-65">
                       策略={fastpathConfig.quota_policy} · 并发={fastpathConfig.company_concurrency}/{fastpathConfig.llm_concurrency}
                     </span>
@@ -2014,32 +2014,11 @@ export function SettingsModal({
                       />
                     </label>
                   </div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <span className="text-[11px] opacity-70">排雷自动放行档位：</span>
-                    {(['low', 'medium'] as const).map((tierKey) => {
-                      const checked = fastpathConfig.risk_gate_auto_pass_tiers.includes(tierKey)
-                      return (
-                        <label key={tierKey} className="inline-flex items-center gap-1 text-[11px]">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              const next = e.target.checked
-                                ? Array.from(new Set([...fastpathConfig.risk_gate_auto_pass_tiers, tierKey]))
-                                : fastpathConfig.risk_gate_auto_pass_tiers.filter((x) => x !== tierKey)
-                              setFastpathConfig({ ...fastpathConfig, risk_gate_auto_pass_tiers: next })
-                            }}
-                          />
-                          {tierKey === 'low' ? '🟢 低风险 (low)' : '🟡 中风险 (medium)'}
-                        </label>
-                      )
-                    })}
-                    {fastpathConfig.risk_gate_auto_pass_tiers.length === 0 && (
-                      <span className="text-[11px] text-amber-600">（当前为全部挂起人工审核）</span>
-                    )}
-                    {!fastpathConfig.require_l0_for_gate_pass && (
-                      <span className="text-[11px] text-red-600">⚠️ 已关闭 L0 门禁要求，失败报告可能自动放行</span>
-                    )}
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] opacity-75">
+                    <span>排雷提醒策略：</span>
+                    <span>
+                      Wave 1 排雷完成后以红绿黄灯（🟢 低风险 / 🟡 中风险或待核 / 🔴 中高·高风险·排除）展示提醒，自动继续并发跑完 3R 与财报拆解（不再挂起人工审批）。
+                    </span>
                   </div>
                   {quotaStats && (
                     <div className="rounded-lg border px-3 py-2 text-[11px] opacity-80" style={{ borderColor: 'var(--wd-border)' }}>
