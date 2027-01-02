@@ -85,7 +85,12 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `HTTP ${resp.status}`
     try {
       const data = await resp.json()
-      msg = data.detail || data.error || msg
+      const rawDetail = data.detail ?? data.error
+      if (typeof rawDetail === 'string' && rawDetail.trim()) {
+        msg = rawDetail
+      } else if (rawDetail !== undefined && rawDetail !== null) {
+        msg = JSON.stringify(rawDetail)
+      }
     } catch {
       // ignore non-json error
     }
@@ -870,6 +875,7 @@ export const api = {
   ) =>
     reqJson<{ run: ResearchRunRecord }>(`/api/research/runs/${encodeURIComponent(runId)}/gate-decision`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
 
@@ -885,6 +891,7 @@ export const api = {
   }) =>
     reqJson<{ batch: ResearchBatchRecord }>('/api/research/batches', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
 
