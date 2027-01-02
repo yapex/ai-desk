@@ -627,34 +627,41 @@ export default function App() {
     }
   }, [])
 
+  const openWaitingRun = useCallback((r: ResearchRunRecord) => {
+    setSidebarOpen(false)
+    setFlowState({
+      query: r.user_prompt || `研究 ${r.company_name}`,
+      reason:
+        r.status === 'waiting_human'
+          ? 'Wave 1 排雷闸门已拦截，等待你确认是否继续并发跑 3R + 拆解或终止归档。'
+          : '任务正在后台执行中，可实时查看进度或停止。',
+      plan: {
+        symbol: r.symbol,
+        canonical_code: r.canonical_code,
+        company_name: r.company_name,
+        period: r.period,
+        intent_kind: (r.intent_kind === 'precise' || r.intent_kind === 'vic' ? r.intent_kind : 'broad'),
+        selected_steps: r.steps,
+        available_steps: [],
+        recommended_engine: r.engine === 'pi_fastpath' ? 'pi' : r.engine,
+        engine_note: '',
+      },
+      activeRun: r,
+      starting: false,
+      error: null,
+    })
+    setActiveTab('flow')
+  }, [])
+
   const openRecentResearch = useCallback(async (item: RecentResearchItem) => {
     setSidebarOpen(false)
-    if (item.source === 'local' && item.status === 'running') {
+    if (item.source === 'local' && (item.status === 'running' || item.status === 'waiting_human')) {
       try {
         const res = await api.getResearchRun(item.run_id)
-        const r = res.run
-        setFlowState({
-          query: r.user_prompt || `研究 ${r.company_name}`,
-          reason: '任务正在后台执行中，可实时查看进度或停止。',
-          plan: {
-            symbol: r.symbol,
-            canonical_code: r.canonical_code,
-            company_name: r.company_name,
-            period: r.period,
-            intent_kind: (r.intent_kind === 'precise' || r.intent_kind === 'vic' ? r.intent_kind : 'broad'),
-            selected_steps: r.steps,
-            available_steps: [],
-            recommended_engine: r.engine === 'pi_fastpath' ? 'pi' : r.engine,
-            engine_note: '',
-          },
-          activeRun: r,
-          starting: false,
-          error: null,
-        })
-        setActiveTab('flow')
+        openWaitingRun(res.run)
         return
       } catch (err) {
-        reportError('加载进行中任务失败', err)
+        reportError('加载任务失败', err)
       }
     }
     setActiveTab('research')
@@ -1824,6 +1831,12 @@ export default function App() {
             onManageTracked={() => setTrackedModalOpen(true)}
             onSubmitNaturalLanguage={handleHomeSubmit}
             onOpenRecentResearch={(item) => void openRecentResearch(item)}
+            onOpenWaitingRun={(run) => {
+              void api
+                .getResearchRun(run.id)
+                .then((res) => openWaitingRun(res.run))
+                .catch(() => openWaitingRun(run))
+            }}
             onOpenVicWorkbench={(ideaId) => {
               setVicInitialIdeaId(ideaId || null)
               setSidebarOpen(false)
@@ -1887,7 +1900,12 @@ export default function App() {
             }}
             onRunUpdated={(run) => {
               setFlowState((prev) => (prev ? { ...prev, activeRun: run } : prev))
-              if (run.status === 'done' || run.status === 'error' || run.status === 'cancelled') {
+              if (
+                run.status === 'done' ||
+                run.status === 'done_gated' ||
+                run.status === 'error' ||
+                run.status === 'cancelled'
+              ) {
                 void loadRadar()
               }
             }}
@@ -1903,7 +1921,7 @@ export default function App() {
                 as_of: (run.updated_at || '').slice(0, 10),
                 engine: run.engine,
                 model: run.engine,
-                status: run.status,
+                status: 'done',
                 l0_passed: typeof run.l0_summary?.all_passed === 'boolean' ? run.l0_summary.all_passed : null,
                 created_at: run.created_at,
                 updated_at: run.updated_at,
