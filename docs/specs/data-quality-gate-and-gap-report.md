@@ -1,9 +1,9 @@
 # Spec：数据完整性防线（Wave 0 数据体检闸门）与确定性显式缺口报告
 
-- **状态**：Draft（待用户确认闸门阈值与实施清单后派发 @产品研发）
+- **状态**：已拍板（2027-01-02，`g-dev-ai-desk#349`）：`missed_core_blocks=true`、`auto_reprepare_once=true`
 - **作者**：@架构调研员
-- **基线**：`wiki-desk` `main@88de548`、`invest-skills` `main@2357316`
-- **触发依据**：`g-dev-ai-desk#331`（腾讯缺季度 TTM 同比/环比、泡泡玛特表 1 缺核心利润）、`#333`（6 家持仓全景体检：分众 `002027.SZ` 错数致毛利率 `-51.6%` 与 `FY2025<Q3`；茅台 `600519.SH` 编译报错被截断；6 家包内 `8–55` 条 `issues` 被下游静默吞掉）、`#336`（YaPEX 拍板启动 Spec + P0 止血）
+- **基线**：`wiki-desk` `main@88de548`、`invest-skills` `main@2357316`（P0 止血已落 `fix/p0-002027-and-600519@3f3c0db`）
+- **触发依据**：`g-dev-ai-desk#331`（腾讯缺季度 TTM 同比/环比、泡泡玛特表 1 缺核心利润）、`#333/#346`（6 家持仓根因定位：分众 `002027.SZ` `operating_revenue` 误抽 Q1 列致毛利率 `-51.6%`；茅台 `600519.SH` `find_existing_bundle` 跨目录误选旧残包且报错被截断；腾讯 `00700.HK` `westock` 币种隔离与 L1 未抽比较列；泡泡玛特 `09992.HK` 中报未回退 `finance_expense`；6 家包内 `8–55` 条 `issues` 被下游静默吞掉）、`#336/#349`（YaPEX 拍板按默认严控方案落地）
 - **涉及仓库**：
   1. `invest-skills`（`/Users/yapex/workspace/invest-skills`）：单一真源校验引擎 `invest-shared/scripts/data_quality.py`、`validate_bundle.py` 扩展、`compile_dossier.py` 与 `hydrate_report.py` / `hydrate_core.py` / 三环 `hydrate_ring.py` 确定性渲染、`data-pipeline` 入库前断言复用
   2. `wiki-desk`（`/Users/Shared/workspace/wiki-desk`）：Wave 0 闸门接入 `research_fastpath.py` / `research_orchestrator.py`、编译报错防截断、UI `🟢/🟡/🔴` 数据健康角标与缺口展开面板
@@ -16,11 +16,12 @@
 
 | 既有模块（源码位置） | 已有能力（直接复用） | 真实缺口（本次补齐） |
 |---|---|---|
-| `invest-shared/scripts/validate_bundle.py`（1,299 行） | Schema v1.0、`standard-fields.json`（87 字段）、币种/单位、`period_end`、`fiscal_year_end`、`single_quarter`、`sga` 互斥、`requirements.md` 缺口与 `severity`（`blocking`/`degraded`/`optional`） | ① **橡皮图章漏洞（`L1218–1231`）**：只要 `data-pipeline` 把缺失写进 `issues`，`blocking` 缺口即以 `0 ERROR` 放行；② 仅按 `market`（`cn/hk/us`）分单，无**行业豁免**（金融/交易所）与**披露节奏**（半年报 `min_periods=8`）适配；③ **零跨字段/跨期合理性断言**（漏过分众 `-51.6%` 毛利率与 `FY2025<Q3`）；④ 仅有纯文本 `issues: list[str]`，无结构化归因与下游表列影响映射 |
-| `data-pipeline/scripts/builders/`（`bundle_builder.py`、`filings_fallback.py`、`core/validator.py`） | 取数、L1 原件回填、写 `bundle.issues`、调用 `validate_bundle` | 入库前未执行硬性合理性断言与日期新鲜度校验；写入 `issues` 时未区分「漏抓」「原件未披露」「口径异常」「行业不适用」四类原因 |
+| `invest-shared/scripts/validate_bundle.py`（1,299 行） | Schema v1.0、`standard-fields.json`（87 字段）、币种/单位、`period_end`、`fiscal_year_end`、`single_quarter`、`sga` 互斥、`requirements.md` 缺口与 `severity`（`blocking`/`degraded`/`optional`） | ① **橡皮图章漏洞（`L1218–1231`）**：只要 `data-pipeline` 把缺失写进 `issues`，`blocking` 缺口即以 `0 ERROR` 放行；② 仅按 `market`（`cn/hk/us`）分单，无**行业豁免**（金融/交易所）与**披露节奏**（半年报 `min_periods=8`）适配；③ **零跨字段/跨期合理性断言**（漏过分众 `operating_revenue` 误抽致 `-51.6%` 毛利率与 TTM < Q3 单季）；④ 仅有纯文本 `issues: list[str]`，无结构化归因与下游表列影响映射 |
+| `data-pipeline/scripts/builders/`（`bundle_builder.py`、`filings_fallback.py`、`core/validator.py`） | 取数、L1 原件回填、写 `bundle.issues`、调用 `validate_bundle` | ① 入库前未执行硬性合理性断言与日期新鲜度校验；写入 `issues` 时未区分四类原因；② **腾讯 `00700.HK` 根因**：`westock` 实返 11 期完整利润表，但港股 `westock` 标 `HKD` 而腾讯原币 `CNY`，`bundle_builder.py:1491–1506` 触发币种隔离将整包 L2 丢弃；退回 L1 后 `2025_q3.pdf`/`2026Q1.pdf` 未转 `.txt`，且 `filings_fallback.py` 仅抽当期列未抽比较列（原件比较列印有 `192,869`） |
+| `earnings-teardown/scripts/`（`market_specs.py`、`_rolling_window.py`、`_calc_core.py`） | 港股市场豁免与三层滚动核心利润计算 | **泡泡玛特 `09992.HK` 根因**：`market_specs.py:156–164` 对港股豁免了 `tax_surcharge`/`rd`，但未豁免 `interest_expense` 且下游未在 `interest_expense` 缺失时回退 `finance_expense`（年报有 `interest_expense`、中报仅有 `finance_expense`），致 `FY2026H1` 与 `TTM` 核心利润为 `—（—）`（回退前须核验正负号口径一致） |
 | `invest-shared/scripts/compile_dossier.py` + `dossier_core.py` | `_run_validate_all`、`dossier.json`、`precalc/` | 未产出单一机器清单 `data_quality_report.json`；未向三环骨架透传缺口归因与受影响列 |
 | `invest-shared/scripts/hydrate_report.py` + `hydrate_core.py` + 三环 `hydrate_ring.py` | `earnings-teardown/scripts/hydrate_ring.py:92` 已有 `核心利润缺项回退营业利润` 示范；`risk-scan/scripts/hydrate_ring.py:195` 有 `## 数据口径` 段落 | ① 报告顶部无统一数据完整度徽章；② 表格 `—` 无原因角标（读者无法区分「缺基期」还是「行业不适用」）；③ 拆解与 3R 文末无固定《数据缺失与口径异常清单》，三件套汇总页无去重总表 |
-| `wiki-desk/backend/ai_desk/research_fastpath.py` + `research_orchestrator.py` + `migrations.py`（v13） | 已有 `Risk-First Gate`、`waiting_human` 状态机、`POST /api/research/runs/{id}/gate-decision`、`l0_summary_json`、`timing_json`、`desk_radar.py` 首页横幅 | ① 缺 0 Token 的 **Wave 0 数据体检闸门**；② `research_orchestrator.py:433,679,685,1159,1165` 对异常执行 `[:400]`/`[:300]` 截断，叠加 `research_fastpath.py:1022` 直接把大 dict 拼进错误串，导致茅台 `600519.SH` 编译报错根因被截断；③ 前端无 `🟢/🟡/🔴` 数据健康角标与缺口明细抽屉 |
+| `wiki-desk/backend/ai_desk/research_fastpath.py` + `research_orchestrator.py` + `migrations.py`（v13） | 已有 `Risk-First Gate`、`waiting_human` 状态机、`POST /api/research/runs/{id}/gate-decision`、`l0_summary_json`、`timing_json`、`desk_radar.py` 首页横幅 | ① 缺 0 Token 的 **Wave 0 数据体检闸门**；② **茅台 `600519.SH` 跨目录选包缺陷**：`research_fastpath.py:328–364` `find_existing_bundle()` 按 `(canonical_code, short_code, sym_clean)` 顺序取 `candidates[0]` 未跨目录按 `mtime` 排序，误选 Dec 4 旧残包 `sh600519/bundles/2026Q3.json` 而非 Jan 2 新包 `600519/bundles/FY2026Q3.json`；③ `research_orchestrator.py:433,679,685,1159,1165` `[:400]`/`[:300]` 截断 + `research_fastpath.py:1022` 拼大 dict，吃掉编译报错根因；④ 前端无 `🟢/🟡/🔴` 数据健康角标与缺口明细抽屉 |
 
 > **单一真源原则**：所有「按市场/行业必填契约 + 合理性断言 + 原因归类 + `data_quality_report.json` 生成」统一收敛于纯标准库模块 **`invest-shared/scripts/data_quality.py`**（零三方依赖），`data-pipeline` 入库前、`validate_bundle.py`、`compile_dossier.py` 与 `wiki-desk` Wave 0 **四处调用同一套代码**，严禁维护双套规则。
 
@@ -48,7 +49,7 @@
 |---|---|---|---|
 | `missed_extract` | **漏抓 / 取数缺口** | 必填字段缺失，且 `ir-materials` 存在对应期次财报原件（或同行/同期其他核心科目有值，如腾讯有 `FY2026Q3` 却缺同公告里的比较期 `FY2025Q3`） | 计入核心缺口；若影响主表/同比/TTM 则触发 `🔴` 或触发 1 次回源重抽 |
 | `undisclosed` | **原件未披露** | 法定/自愿披露边界内未披露（如港股 Q3 自愿公告未附现金流量表/资产负债表、半年报公司无 Q1/Q3、或 `manifest` 明确核验原件无此行） | 不判错、不阻断；表内标角标并在文末注明「原件未披露」 |
-| `basis_anomaly` | **口径异常 / 错数** | 命中 §2.2 任一硬性合理性断言（如分众 `operating_revenue` 与 `total_revenue` 偏离 `78%`、毛利率 `-51.6%`、`FY2025 < Q3`） | **直接阻断（`🔴 DEGRADED_OR_CORRUPT`）**，严禁溜进 LLM 推理 |
+| `basis_anomaly` | **口径异常 / 错数** | 命中 §2.2 任一硬性合理性断言（如分众 `operating_revenue` 与 `total_revenue` 偏离 `78%`、毛利率 `-51.6%`、TTM 营收小于最新单季） | **直接阻断（`🔴 DEGRADED_OR_CORRUPT`）**，严禁溜进 LLM 推理 |
 | `industry_na` | **行业不适用** | 命中行业/市场豁免表（如港交所无营业成本/毛利、港股无税金及附加） | 不扣健康分、不阻断；表内标角标注明「行业不适用」 |
 
 ---
@@ -62,9 +63,9 @@
 | **S1** | **双收入口径偏离** | 非金融公司同期 `operating_revenue` 与 `total_revenue` 均非空时：`abs(operating_revenue / total_revenue - 1.0) > 0.05`（5%） | **`HARD_FAIL`（`🔴`）** | **专杀分众 `002027.SZ`**：`FY2024` `27.30` vs `122.62`（偏离 `77.7%`）、`FY2025` `28.58` vs `127.59`（偏离 `77.6%`）直接拦截；同时规定下游计算遇到 S1 异常时禁止默默优先取错字段 |
 | **S2** | **TTM ≥ 最新单季下界** | 当最新单季营收 `sq_rev > 0` 且 `ttm_rev` 非空时：`ttm_rev < sq_rev * 0.99`（容 1% 舍入） | **`HARD_FAIL`（`🔴`）** | **专杀分众 `002027.SZ`**：TTM 营收 `24.36 亿 < Q3 单季 31.93 亿` 100% 拦截 |
 | **S3** | **利润率物理边界** | 非金融/非极端初创期：① `gross_margin < -50%` 或 `gross_margin > 99.5%` → **`HARD_FAIL`**；② `core_margin < -100%` 或 `core_margin > 95%` → **`HARD_FAIL`**；③ `net_margin > 100%`（或 `< -200%`）→ 若 `issues`/`other_income`/`investment_income` 未能解释一次性大额非经常损益（`|投资收益+公允价值变动+营业外| / 营收 < 30%`）则 **`HARD_FAIL`**，否则 **`WARN`** | **`HARD_FAIL` / `WARN`** | **专杀分众 `002027.SZ`**：年报毛利率 `-51.6%`、核心利润率 `-168.8%`、归母净利率 `188.9%` 全部当场拦截 |
-| **S4** | **年内累计单调性** | 同一财年累计值（非单季）：① 营收 `FY < Q3 * 0.99` 或 `Q3 < H1 * 0.99` 或 `H1 < Q1 * 0.99` → **`HARD_FAIL`**；② 归母净利润 `FY < Q3 * 0.95` 且 `Q3 > 0` 且 `FY > 0`（单季 Q4 隐含巨亏 > 前三季累计 `5%` 以上，排除正常全季亏损公司）→ 若无 `Q4` 大额减值/一次性损失字段佐证（如资产/商誉减值）则 **`HARD_FAIL`**，有佐证则 **`WARN`** | **`HARD_FAIL` / `WARN`** | **专杀分众 `002027.SZ`**：`FY2025` 归母净利 `29.46 亿 < FY2025Q3 42.40 亿` 当场拦截 |
-| **S5** | **核心派生链自洽** | ① 存在 `gross_profit`（或 `total_revenue - operating_cost`）且 `sell/admin/finance` 全齐但 `core_profit` 算得 `None` → **`WARN`（漏算告警，提示公式回退缺陷）**；② `gross_profit` 与 `total_revenue - operating_cost` 相对偏差 `> 3%` → **`HARD_FAIL`** | **`HARD_FAIL` / `WARN`** | **捕获泡泡玛特 `09992.HK` 类公式漏算**：`FY2026H1` 费用全齐却 `core_profit` 全空时立即暴露 |
-| **S6** | **日期新鲜度哨兵** | 对比 `bundle.meta.data_through` 与：① 目标请求 `period`（不一致且未显式允许回退 → **`HARD_FAIL`**）；② `ir-materials/<company>` 内已落盘最新财报文件名期次（若原件已有更新期次如 `2026Q3` 而 bundle 仍停留在 `2026Q1/H1` → **`HARD_FAIL`**）；③ `meta.as_of` 距当前日 `> stale_days`（默认 `14` 天，隔离回测 `as_of` 豁免）→ **`WARN`** | **`HARD_FAIL` / `WARN`** | **禁止静默复用过期旧包**（防用旧季报悄悄跑出“最新财报拆解”） |
+| **S4** | **年内累计单调性（仅非负流量）** | **严格限定于非负流量指标（`total_revenue`、`operating_revenue`、`operating_cost`）**的同一财年累计值（非单季）：`FY < Q3 * 0.99` 或 `Q3 < H1 * 0.99` 或 `H1 < Q1 * 0.99` → **`HARD_FAIL`**。<br>**明确排除**：`net_profit`、`parent_net_profit`、`operating_cash_flow` 等可为负的损益/现金流指标（严禁对净利润/OCF 硬拦，防止误杀真实单季亏损或负现金流） | **`HARD_FAIL`（`🔴`）** | 捕获年内收入/成本累计值倒挂（如把 Q1 误抽为全年）；**事实纠偏**：核验 `002027_分众传媒_2025_an.txt` L333–337 & L6230，分众 `2025Q4` 单季真实亏损 `-12.94 亿`，`FY2025` 归母净利 `29.46 亿 < FY2025Q3 42.40 亿` 属真实数据而非错数，故 S4 严禁覆盖净利润与 OCF |
+| **S5** | **核心派生链自洽** | ① 存在 `gross_profit`（或 `total_revenue - operating_cost`）且 `sell/admin/finance` 全齐但 `core_profit` 算得 `None` → **`WARN`（漏算告警，提示公式回退缺陷）**；② `gross_profit` 与 `total_revenue - operating_cost` 相对偏差 `> 3%` → **`HARD_FAIL`** | **`HARD_FAIL` / `WARN`** | **捕获泡泡玛特 `09992.HK` 类公式漏算**：`market_specs.py:156–164` 未豁免 `interest_expense` 且未回退 `finance_expense`（中报仅有 `finance_expense`），导致 `FY2026H1` 费用全齐却 `core_profit` 全空 |
+| **S6** | **日期新鲜度哨兵** | 对比 `bundle.meta.data_through` 与：① 目标请求 `period`（不一致且未显式允许回退 → **`HARD_FAIL`**）；② `ir-materials/<company>` 内已落盘最新财报文件名期次（若原件已有更新期次如 `2026Q3` 而 bundle 仍停留在 `2026Q1/H1` → **`HARD_FAIL`**）；③ `meta.as_of` 距当前日 `> stale_days`（默认 `14` 天，隔离回测 `as_of` 豁免）→ **`WARN`** | **`HARD_FAIL` / `WARN`** | **禁止静默复用过期旧包**（并与 `wiki-desk` `find_existing_bundle()` 跨目录按 `mtime` 选最新 `FY*` 包联动，彻底杜绝茅台 `600519.SH` 误选 `sh600519/bundles/2026Q3.json` 旧残包） |
 
 ---
 
@@ -96,12 +97,12 @@ flowchart LR
 | **`DEGRADED_OR_CORRUPT`** | `🔴` | 触发以下**任一**条件：<br>① 任一合理性断言 **`HARD_FAIL`**（S1/S2/S3/S4/S5-②/S6-期次过期）；<br>② 核心主表出现 `missed_extract`（原件有但未抓到）：`total_revenue`（当期或同比基期）、`parent_net_profit`（当期或同比基期）、导致表 1 同比/TTM 整列为空的缺失；<br>③ `validate_bundle.py` 存在未解决 `ERROR`（`blocking` 项不得再因 `issues` 自动登记而被静默降级为 0 ERROR，须改为结构化核验：`missed_extract` 的 `blocking` 项仍判 `🔴`，仅 `undisclosed`/`industry_na` 允许豁免） | **硬阻断（0 LLM Token 消耗）**：若配置允许 `auto_reprepare_once=true` 且属 `missed_extract`/`S6 过期`，先自动触发 1 次 `data-pipeline prepare --refresh` 并复检；若仍为 `🔴`（或属 S1–S4 错数），立即挂起至 **`waiting_human`（`current_step = 'waiting_human:data_quality_gate'`）**，释放批量并发槽，等待人工介入 |
 
 > **典型 6 家持仓按新规则的精准归类验证**：
-> - `002027.SZ` 分众（修复前）→ 命中 S1/S2/S3/S4 → **`🔴 DEGRADED_OR_CORRUPT`**（直接拦住，绝不产出 `-51.6%` 毛利率报告）；
-> - `00700.HK` 腾讯（修复前）→ `total_revenue@FY2025Q3` 属 `missed_extract`（原件已有 `1928.69 亿`）致同比/TTM 整列空白 → **`🔴 DEGRADED_OR_CORRUPT`**（拦住提示补抓比较期）；
-> - `09992.HK` 泡泡玛特（修复前）→ 半年报 `min_periods=8` 不再假报 46 条，但 `FY2026H1` 命中 S5-① 核心利润漏算 → **`🟡 PARTIAL`**（修复公式后升 **`🟢 COMPLETE`**）；
+> - `002027.SZ` 分众（修复前）→ `operating_revenue` 误抽 Q1 列命中 S1/S2/S3/S4（非负收入倒挂）→ **`🔴 DEGRADED_OR_CORRUPT`**（直接拦住，绝不产出 `-51.6%` 毛利率报告；且修复后 `FY2025` 归母净利 `29.46 < Q3 42.40` 属真实 Q4 亏损 `-12.94 亿`，不再被 S4 误杀）；
+> - `00700.HK` 腾讯（修复前）→ 因 `westock` 标 `HKD` 致 `CNY` 包丢弃 L2 + `2025_q3`/`2026Q1` 未转 txt + L1 未抽比较列，`total_revenue@FY2025Q3` 属 `missed_extract`（原件已有 `192,869` 百万）致同比/TTM 整列空白 → **`🔴 DEGRADED_OR_CORRUPT`**（拦住提示补抓比较期）；
+> - `09992.HK` 泡泡玛特（修复前）→ 半年报 `min_periods=8` 不再假报 46 条，但中报缺 `interest_expense` 未回退 `finance_expense` 命中 S5-① 核心利润漏算 → **`🟡 PARTIAL`**（修复回退逻辑后升 **`🟢 COMPLETE`**）；
 > - `00388.HK` 港交所 → `operating_cost/gross_profit` 标 `industry_na`，`Q3 OCF/capex` 标 `undisclosed`，核心利润已回退营业利润 → **`🟡 PARTIAL`**（放行并在表内带角标 + 文末清单）；
 > - `09961.HK` 携程 → 港股 Q3 `OCF/capex` 原件未披露标 `undisclosed`，若 `Q1/Q2` 缺致环比空标 `undisclosed`（港股不强制季报），当期+同比+TTM 齐备 → **`🟡 PARTIAL`**；
-> - `600519.SH` 茅台 → 仅 8 条次要缺口，修复编译后 → **`🟢 COMPLETE` / `🟡 PARTIAL`**。
+> - `600519.SH` 茅台 → 修复 `find_existing_bundle()` 跨目录选包缺陷后命中 `600519/bundles/FY2026Q3.json` → **`🟢 COMPLETE` / `🟡 PARTIAL`**。
 
 #### 3) 状态机与数据库零迁移复用（**无需 Migration v14**）
 
@@ -199,16 +200,17 @@ flowchart LR
 
 ### 2.5 AI Desk UI 透出与编译报错防截断
 
-#### 1) 编译报错防截断（解决茅台 `600519.SH` `run-9ae5414012` 报错被截断）
+#### 1) `find_existing_bundle` 跨目录选包修复与编译报错防截断（根治茅台 `600519.SH` `run-9ae5414012`）
 - **根因代码**：
-  - `backend/ai_desk/research_fastpath.py:1022, 1157`：`raise RuntimeError(f"Wave 1 编译失败: {comp_w1.get('error') or comp_w1}")`（直接 `str(dict)` 把前缀元数据放最前面）；
-  - `backend/ai_desk/research_orchestrator.py:433, 679, 685, 1159, 1165`：`err_msg = str(exc)[:400]` 硬截断。
+  - **跨目录选包缺陷**：`backend/ai_desk/research_fastpath.py:328–364` `find_existing_bundle()` 按 `(canonical_code, short_code, sym_clean)` 顺序收集候选并直接取 `candidates[0]`，未跨目录按 `mtime` 降序排序，导致命中 Dec 4 遗留残包 `sh600519/bundles/2026Q3.json`（缺 4 项 blocking 字段）而非 Jan 2 新鲜合规包 `600519/bundles/FY2026Q3.json`；
+  - **报错截断缺陷**：`backend/ai_desk/research_fastpath.py:1022, 1157` 直接拼大 dict `raise RuntimeError(f"Wave 1 编译失败: {comp_w1.get('error') or comp_w1}")` + `backend/ai_desk/research_orchestrator.py:433, 679, 685, 1159, 1165` `err_msg = str(exc)[:400]` 硬截断。
 - **改动规格**：
-  1. 在 `research_fastpath.py` 新增 `_extract_compile_error_summary(comp_res: dict, stderr_text: str) -> str`：
+  1. 修复 `find_existing_bundle()`：收集所有候选目录（`canonical_code` / `short_code` / `sym_clean`）下匹配目标期次的 bundle 后，按 **`(is_fy_canonical_key, mtime)` 降序排序**选取最新合规包（优先 `FY2026Q3.json` 与最新 `mtime`，彻底消除跨目录旧残包遮挡）；
+  2. 在 `research_fastpath.py` 新增 `_extract_compile_error_summary(comp_res: dict, stderr_text: str) -> str`：
      - 按优先级提取真正根因：`comp_res["error"]` → `validation` 中首个 `errors` 列表 → `rings` 中 `ok == False` 的子环 `error`/`stderr` → `stderr_text` 末 20 行；
      - 完整原始 JSON 与 `stdout/stderr` 落盘至 `work_dir/steps/compile_error.log`，并在 `step.log_tail` 保留末 2,000 字；
-  2. `research_orchestrator.py` 将 `research_runs.error` 截断上限由 `400` 放宽至 **`2000`** 字符，确保结构化根因（含失败脚本名、退出码、具体缺失/报错字段）完整可见；
-  3. 前端 `ResearchFlowCard.tsx` 在 `status === 'error'` 时展示完整根因摘要 + 「查看完整编译日志」折叠按钮（调用既有 `GET /api/research/runs/{id}/steps/{step}/log`）。
+  3. `research_orchestrator.py` 将 `research_runs.error` 截断上限由 `400` 放宽至 **`2000`** 字符，确保结构化根因（含失败脚本名、退出码、具体缺失/报错字段）完整可见；
+  4. 前端 `ResearchFlowCard.tsx` 在 `status === 'error'` 时展示完整根因摘要 + 「查看完整编译日志」折叠按钮（调用既有 `GET /api/research/runs/{id}/steps/{step}/log`）。
 
 #### 2) AI Desk 界面 `🟢 / 🟡 / 🔴` 数据健康角标
 - **后端透传**：
@@ -235,11 +237,11 @@ flowchart LR
 ## 四、完成验收标准（Definition of Done & 机器可执行验收命令）
 
 ### 4.1 必过红线
-1. **P0 错数 100% 拦截**：对未修复的分众错数样本（`operating_revenue=2857.74` vs `total_revenue=12758.70`、`FY2025<Q3`），`data_quality.py` 必须命中 `S1`/`S2`/`S3`/`S4` 并输出 `grade == "DEGRADED_OR_CORRUPT"`、`gate_passed == False`；
-2. **行业与节奏零误伤**：`00388.HK` 港交所的 `operating_cost`/`gross_profit` 归类为 `industry_na`（不触发 `🔴`）；`09992.HK` 泡泡玛特半年报 `8` 期不触发 `8<12` 缺口；
+1. **P0 错数 100% 拦截且不误杀真实亏损**：对未修复的分众错数样本（`operating_revenue=2857.74` vs `total_revenue=12758.70`、`TTM营收 < Q3单季`），`data_quality.py` 必须命中 `S1`/`S2`/`S3`/`S4`（非负收入倒挂）并输出 `grade == "DEGRADED_OR_CORRUPT"`、`gate_passed == False`；同时对分众真实 `2025Q4` 单季亏损（`FY2025 parent_net_profit=29.46 亿 < FY2025Q3=42.40 亿`），**S4 必须放行零误拦**；
+2. **行业与节奏零误伤**：`00388.HK` 港交所的 `operating_cost`/`gross_profit` 归类为 `industry_na`（不触发 `🔴`）；`09992.HK` 泡泡玛特半年报 `8` 期不触发 `8<12` 缺口，且中报 `interest_expense` 缺失回退 `finance_expense`（核验正负号一致）后表 1 `FY2026H1` 核心利润正常出数；
 3. **四类归因与确定性报告透传**：`compile_dossier.py` 在 `/tmp` 编译真实持仓包后必须产出合规 `data_quality_report.json`；三环 `hydrate_report.py` 产出的报告必须包含顶部完整度徽章、表内 `—⁽ⁿ⁾` 角标（当存在空值时）及文末 `## 数据缺失与口径异常清单`，且原版 `lint_report.py --mode local` 保持 **`0 FAIL`**；
 4. **Wave 0 闸门与 0 Token 止损**：单测验证 `DEGRADED_OR_CORRUPT` 包在 Wave 0 即挂起 `waiting_human:data_quality_gate`，LLM 调用次数 **`== 0`**；调用 `gate-decision`（`retry_prepare` / `continue_with_gaps` / `stop_and_archive`）流转正确，服务重启后 `waiting_human` 不丢失；
-5. **编译报错防截断**：模拟 `compile_dossier` 返回含 `validation_errors` 的大 JSON 失败响应时，`research_runs.error` 必须完整包含根因摘要而非被截断在 400 字前缀；
+5. **跨目录选包与编译报错防截断**：单测验证同时存在 `sh600519/bundles/2026Q3.json`（旧 mtime）与 `600519/bundles/FY2026Q3.json`（新 mtime）时，`find_existing_bundle()` 稳定选中后者；模拟 `compile_dossier` 返回含 `validation_errors` 的大 JSON 失败响应时，`research_runs.error` 必须完整包含根因摘要而非被截断在 400 字前缀；
 6. **零 Schema 变更**：确认 `wiki-desk` 数据库迁移版本仍为 `v13`（无新增表或列破坏）。
 
 ### 4.2 机器可执行验收命令（均经核验为本机真实路径）
@@ -300,7 +302,7 @@ cd frontend && pnpm test && pnpm build
 
 ---
 
-## 五、待确认项（供 lead 汇总确认）
+## 五、已拍板闸门策略（2027-01-02，`g-dev-ai-desk#349` 锁定）
 
-1. **Wave 0 对「核心同比基期漏抓」的默认处置**：本 Spec 建议归入 **`🔴 DEGRADED_OR_CORRUPT`**（先自动触发 1 次确定性 `prepare --refresh` 自愈，仍缺则挂起 `waiting_human:data_quality_gate` 不白烧 LLM），而非仅标 `🟡` 放行；若用户更倾向“仅错数 S1–S4 硬阻断，漏抓一律 `🟡` 放行”，只需调低 `data-quality-profiles.json` 中 `missed_core_blocks` 布尔开关即可。
-2. **Wave 0 自动回源重抽开关**：默认 `auto_reprepare_once = true`（仅对 `missed_extract` / `S6 过期` 生效，单次超时受配置限制，避免无限重试），请确认是否保留自动重抽 1 次或直接挂起人工确认。
+1. **`missed_core_blocks = true`**（已确认）：核心同比基期漏抓（如腾讯 `total_revenue@FY2025Q3` 致表 1 同比/TTM 全空）归入 **`🔴 DEGRADED_OR_CORRUPT`**，不白烧 LLM 出残缺报告（仍保留 `data-quality-profiles.json` 配置开关供未来按需热调）。
+2. **`auto_reprepare_once = true`**（已确认）：Wave 0 遇 `missed_extract` / `S6 过期` 时先自动确定性重抽 1 次，仍失败再挂起 `waiting_human:data_quality_gate` 等待人工决策。
