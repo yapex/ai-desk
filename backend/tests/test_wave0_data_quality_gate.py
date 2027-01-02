@@ -22,12 +22,14 @@ def _make_settings(tmp_path: Path) -> Settings:
     data_dir = tmp_path / "state"
     ir_dir = tmp_path / "ir-materials"
     db_dir = tmp_path / "invest-db"
-    for d in (data_dir, ir_dir, db_dir):
+    skills_dir = tmp_path / "skills"
+    for d in (data_dir, ir_dir, db_dir, skills_dir):
         d.mkdir(parents=True, exist_ok=True)
     return Settings(
         data_dir=data_dir,
         ir_materials_dir=ir_dir,
         invest_db_dir=db_dir,
+        invest_skills_dir=skills_dir,
     )
 
 
