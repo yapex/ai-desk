@@ -30,10 +30,13 @@ const BANNER_CLASS_BY_SIGNAL: Record<RiskTrafficSignal, string> = {
 function inferSignalAndBadge(rg: RiskGateSnapshot): { signal: RiskTrafficSignal; badge: string } {
   const tier = (rg.tier_code || '').toLowerCase()
   const l0Ok = rg.l0_passed !== false
+  const isRedTier = tier === 'medium_high' || tier === 'high' || tier === 'exclude'
 
   let signal: RiskTrafficSignal
   if (rg.signal === 'green' || rg.signal === 'yellow' || rg.signal === 'red') {
     signal = rg.signal
+  } else if (isRedTier) {
+    signal = 'red'
   } else if (!l0Ok || !tier || tier === 'unknown') {
     signal = 'yellow'
   } else if (tier === 'low') {
@@ -41,23 +44,23 @@ function inferSignalAndBadge(rg: RiskGateSnapshot): { signal: RiskTrafficSignal;
   } else if (tier === 'medium') {
     signal = 'yellow'
   } else {
-    signal = 'red'
+    signal = 'yellow'
   }
 
   let badge = (rg.badge || '').trim()
   if (!badge) {
-    if (!l0Ok || !tier || tier === 'unknown') {
-      badge = '🟡 排雷待核'
-    } else if (tier === 'low') {
-      badge = '🟢 排雷低风险'
-    } else if (tier === 'medium') {
-      badge = '🟡 排雷中风险'
-    } else if (tier === 'medium_high') {
+    if (tier === 'medium_high') {
       badge = '🔴 排雷中高风险'
     } else if (tier === 'high') {
       badge = '🔴 排雷高风险'
     } else if (tier === 'exclude') {
       badge = '🔴 排雷排除'
+    } else if (!l0Ok || !tier || tier === 'unknown') {
+      badge = '🟡 排雷待核'
+    } else if (tier === 'low') {
+      badge = '🟢 排雷低风险'
+    } else if (tier === 'medium') {
+      badge = '🟡 排雷中风险'
     } else {
       badge = '🟡 排雷待核'
     }

@@ -309,6 +309,31 @@ async def test_risk_first_gate_waiting_human_continue_and_stop_archive(tmp_path:
     assert fin_stop["risk_gate"]["badge"] == "🔴 排雷排除"
 
     # Case 4: backward-compat for legacy waiting_human:risk_gate rows via submit_gate_decision
+    # 4a) continue resumes Wave 2 only (no risk-scan rerun) and forwards human_note
+    executed_rings.clear()
+    captured_human_notes.clear()
+    legacy_cont = store.create_research_run(
+        symbol="LEGACY_CONT", company_name="历史续跑公司", period="2026Q3",
+        steps=["risk", "3r", "teardown"], engine="pi_fastpath", status="waiting_human",
+    )
+    store.update_research_run(
+        legacy_cont["id"],
+        current_step="waiting_human:risk_gate",
+        risk_gate={"tier_code": "high", "signal": "red", "badge": "🔴 排雷高风险", "passed": False},
+    )
+    store.upsert_research_step(run_id=legacy_cont["id"], step_key="3r", label="3R", status="paused")
+    store.upsert_research_step(run_id=legacy_cont["id"], step_key="teardown", label="拆解", status="paused")
+    await orch.submit_gate_decision(
+        legacy_cont["id"], action="continue", rings=["3r", "teardown"], human_note="重点查抽佣率"
+    )
+    await orch._tasks[legacy_cont["id"]]
+    fin_legacy = store.get_research_run(legacy_cont["id"])
+    assert fin_legacy["status"] == "done"
+    assert sorted(x[0] for x in executed_rings) == ["3r", "teardown"]
+    assert "重点查抽佣率" in captured_human_notes
+    assert fin_legacy["risk_gate"]["signal"] == "red"
+
+    # 4b) stop_and_archive transitions to done_gated and rejects further decisions
     legacy_run = store.create_research_run(
         symbol="LEGACY", company_name="历史挂起公司", period="2026Q3",
         steps=["risk", "3r", "teardown"], engine="pi_fastpath", status="waiting_human",
@@ -605,6 +630,10 @@ async def test_phase1_review_regressions_gate_breaker_gd_skip_stats_and_batch_er
     gate_l0_fail = evaluate_risk_gate({"tier_code": "low"}, l0_passed=False, cfg={})
     assert gate_l0_fail["signal"] == "yellow"
     assert gate_l0_fail["badge"] == "🟡 排雷待核"
+    # Red-tier findings take precedence over L0 failure (never downgraded to yellow)
+    gate_high_l0_fail = evaluate_risk_gate({"tier_code": "high"}, l0_passed=False, cfg={})
+    assert gate_high_l0_fail["signal"] == "red"
+    assert gate_high_l0_fail["badge"] == "🔴 排雷高风险"
 
     # P1-2: tighter _QUOTA_EXHAUSTED_RE + single half-open probe + no silent fail-open when all open
     assert is_quota_exhausted_error("unauthorized api call") is False

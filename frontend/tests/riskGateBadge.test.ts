@@ -44,7 +44,7 @@ test('resolveRiskGateDisplay infers red signal for legacy high/exclude records w
   assert.equal(excl.badge, '🔴 排雷排除')
 })
 
-test('resolveRiskGateDisplay maps L0 failure or unknown tier to yellow 待核', () => {
+test('resolveRiskGateDisplay maps L0 failure or unknown tier to yellow 待核, keeping red-tier precedence', () => {
   const res = resolveRiskGateDisplay({
     tier_code: 'low',
     l0_passed: false,
@@ -54,4 +54,20 @@ test('resolveRiskGateDisplay maps L0 failure or unknown tier to yellow 待核', 
   assert.equal(res.signal, 'yellow')
   assert.equal(res.badge, '🟡 排雷待核')
   assert.equal(res.needsAttention, true)
+
+  const highL0Fail = resolveRiskGateDisplay({
+    tier_code: 'high',
+    l0_passed: false,
+  })
+  assert.ok(highL0Fail)
+  assert.equal(highL0Fail.signal, 'red')
+  assert.equal(highL0Fail.badge, '🔴 排雷高风险')
+
+  const bogus = resolveRiskGateDisplay({
+    tier_code: 'corrupted_tier' as never,
+    l0_passed: true,
+  })
+  assert.ok(bogus)
+  assert.equal(bogus.signal, 'yellow')
+  assert.equal(bogus.badge, '🟡 排雷待核')
 })

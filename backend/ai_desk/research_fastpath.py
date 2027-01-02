@@ -269,19 +269,23 @@ class ChannelRouter:
 
 
 def _risk_gate_signal_and_badge(tier_code: str, *, l0_passed: bool) -> tuple[str, str]:
-    """Map risk-scan tier_code + L0 status to unified green/yellow/red traffic-light signal and badge."""
-    if not l0_passed or tier_code == "unknown":
-        return "yellow", "🟡 排雷待核"
-    if tier_code == "low":
-        return "green", "🟢 排雷低风险"
-    if tier_code == "medium":
-        return "yellow", "🟡 排雷中风险"
+    """Map risk-scan tier_code + L0 status to unified green/yellow/red traffic-light signal and badge.
+
+    Red-tier risk findings (medium_high/high/exclude) always take precedence over L0 failure so
+    severe risk flags are never downgraded to yellow.
+    """
     if tier_code == "medium_high":
         return "red", "🔴 排雷中高风险"
     if tier_code == "high":
         return "red", "🔴 排雷高风险"
     if tier_code == "exclude":
         return "red", "🔴 排雷排除"
+    if not l0_passed or tier_code == "unknown":
+        return "yellow", "🟡 排雷待核"
+    if tier_code == "low":
+        return "green", "🟢 排雷低风险"
+    if tier_code == "medium":
+        return "yellow", "🟡 排雷中风险"
     return "yellow", "🟡 排雷待核"
 
 
