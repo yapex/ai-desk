@@ -37,6 +37,7 @@ from .gemini_dock_bridge import (
     get_gemini_dock_job,
 )
 from .intent_router import recommend_engine_for_steps
+from .research_fastpath import ChannelRouter, PiFastpathRunner, aggregate_quota_stats
 from .ir_materials_qa import normalize_symbol_to_canonical
 from .pi_auth import ensure_pi_route_ready
 from .pi_invest_agent import (
@@ -105,6 +106,8 @@ class ResearchOrchestrator:
         pi_runner_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         l0_gate_fn: Callable[[Settings, str, Path], Awaitable[dict[str, Any]]] | None = None,
         pi_auth_check_runner: Callable[[str, str], Awaitable[tuple[int, str, str]]] | None = None,
+        channel_router: ChannelRouter | None = None,
+        fastpath_runner: PiFastpathRunner | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -115,7 +118,15 @@ class ResearchOrchestrator:
         self._pi_runner_fn = pi_runner_fn
         self._l0_gate_fn = l0_gate_fn
         self._pi_auth_check_runner = pi_auth_check_runner
+        self._channel_router = channel_router or ChannelRouter()
+        self._fastpath_runner = fastpath_runner or PiFastpathRunner(
+            settings,
+            store,
+            self._channel_router,
+            gd_exec_fn=self._run_geminidock_single_ring,
+        )
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._batch_tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
 
     def _trace_env(self, run_id: str, work_dir: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -251,7 +262,7 @@ class ResearchOrchestrator:
         skip_tracking = isolated or is_dry_run
 
         rec_engine, _ = recommend_engine_for_steps(clean_steps, settings=self._settings, store=self._store)
-        eff_engine = engine_override if engine_override in ("hybrid", "geminidock", "pi") else rec_engine
+        eff_engine = engine_override if engine_override in ("pi_fastpath", "hybrid", "geminidock", "pi") else rec_engine
         if not self._settings.gemini_dock_enabled and eff_engine in ("hybrid", "geminidock"):
             eff_engine = "pi"
         if is_dry_run and eff_engine == "pi":
@@ -269,6 +280,8 @@ class ResearchOrchestrator:
         run_id = f"run-{uuid.uuid4().hex[:10]}"
         work_dir = self._settings.research_runs_dir / run_id
         work_dir.mkdir(parents=True, exist_ok=True)
+        batch_id = str(opts.get("batch_id") or "").strip()
+        topology = str(opts.get("topology") or "risk_first_gate").strip()
         run = self._store.create_research_run(
             run_id=run_id,
             symbol=cli_sym,
@@ -281,6 +294,8 @@ class ResearchOrchestrator:
             engine=eff_engine,
             status="running",
             work_dir=str(work_dir),
+            batch_id=batch_id,
+            topology=topology,
         )
         for sk in EXEC_ORDER:
             if sk in clean_steps:
@@ -361,7 +376,21 @@ class ResearchOrchestrator:
             detail={"engine": engine, "steps": list(steps), "company_name": company_name},
         )
         try:
-            if engine == "hybrid":
+            if engine == "pi_fastpath":
+                await self._fastpath_runner.execute_pipeline(
+                    run_id=run_id,
+                    symbol=symbol,
+                    canonical_code=canonical_code,
+                    company_name=company_name,
+                    period=period,
+                    steps=steps,
+                    work_dir=work_dir,
+                    task_class=str(opts.get("task_class") or "interactive"),
+                    explicit_engine=opts.get("explicit_engine"),
+                    human_note=str(opts.get("human_note") or ""),
+                    batch_id=str(opts.get("batch_id") or ""),
+                )
+            elif engine == "hybrid":
                 await self._execute_hybrid_pipeline(
                     run_id, symbol, canonical_code, company_name, period, user_prompt, steps, work_dir, allow_fallback, cancel_ev, opts
                 )
@@ -1839,6 +1868,337 @@ class ResearchOrchestrator:
         payload["run_id"] = run_id
         return payload
 
+    async def _run_geminidock_single_ring(
+        self,
+        *,
+        ring: str,
+        brief_text: str,
+        symbol: str,
+        period: str,
+        company_name: str,
+        node: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Real single-ring GeminiDock fallback handler bound to `enqueue_invest_workup_job(..., rings=[ring])`."""
+        t0 = time.monotonic()
+        try:
+            enq = await enqueue_invest_workup_job(
+                self._settings,
+                symbol=symbol,
+                company_name=company_name,
+                period=period,
+                rings=[ring],
+                submit_companion=False,
+                transport=self._gd_transport,
+            )
+            job_id = str((enq.get("job") or {}).get("job_id") or enq.get("job_id") or "").strip()
+            if not job_id:
+                return {"ok": False, "error": "GeminiDock 未返回 job_id", "text": "", "wall_ms": int((time.monotonic() - t0) * 1000)}
+            deadline = time.monotonic() + 900.0
+            last_job: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                poll = await get_gemini_dock_job(self._settings, job_id, transport=self._gd_transport)
+                last_job = poll.get("job") if isinstance(poll.get("job"), dict) else poll
+                st = str(last_job.get("status") or "")
+                if st in ("done", "failed", "cancelled", "error"):
+                    break
+                await asyncio.sleep(self._gd_poll_interval_sec)
+            if str(last_job.get("status") or "") != "done":
+                return {
+                    "ok": False,
+                    "error": str(last_job.get("error") or f"GeminiDock job {job_id} status={last_job.get('status')}"),
+                    "text": "",
+                    "wall_ms": int((time.monotonic() - t0) * 1000),
+                }
+            res_obj = last_job.get("result") if isinstance(last_job.get("result"), dict) else {}
+            reports_map = (res_obj.get("artifacts") or {}).get("reports") or {}
+            report_path = ""
+            if isinstance(reports_map, dict):
+                cand = reports_map.get(ring) or next(iter(reports_map.values()), "")
+                if cand:
+                    report_path = str(cand)
+            l0_ok = bool(res_obj.get("l0_passed", res_obj.get("ok", True)))
+            risk_gate = res_obj.get("risk_gate") if isinstance(res_obj.get("risk_gate"), dict) else None
+            return {
+                "ok": True,
+                "completed_by_gd": True,
+                "report_path": report_path,
+                "l0_passed": l0_ok,
+                "failed_codes": list(res_obj.get("failed_codes") or []),
+                "risk_gate": risk_gate,
+                "text": str(res_obj.get("reply") or ""),
+                "wall_ms": int((time.monotonic() - t0) * 1000),
+                "effective_model": str(res_obj.get("model") or "gemini-app-current"),
+                "gd_job_id": job_id,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"GeminiDock single-ring fallback error: {exc}",
+                "text": "",
+                "wall_ms": int((time.monotonic() - t0) * 1000),
+            }
+
+    async def submit_gate_decision(
+        self,
+        run_id: str,
+        *,
+        action: str,
+        rings: list[str] | None = None,
+        human_note: str = "",
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        run = self._store.get_research_run(run_id)
+        if run is None:
+            raise LookupError(f"未找到投研任务：{run_id}")
+        if str(run.get("status") or "") != "waiting_human":
+            raise RuntimeError(f"任务 {run_id} 当前状态为 {run.get('status')}，仅 waiting_human 状态允许提交闸门决策。")
+
+        act = str(action or "").strip().lower()
+        if act == "stop":
+            act = "stop_and_archive"
+        if act not in ("continue", "continue_partial", "stop_and_archive"):
+            raise ValueError(f"不支持的闸门决策 action={action!r}，应为 continue / continue_partial / stop_and_archive。")
+
+        work_dir = Path(str(run.get("work_dir") or self._settings.research_runs_dir / run_id))
+        work_dir.mkdir(parents=True, exist_ok=True)
+        batch_id = str(run.get("batch_id") or "")
+
+        if act == "stop_and_archive":
+            for st in run.get("step_records") or []:
+                if str(st.get("status") or "") in ("paused", "pending"):
+                    self._store.upsert_research_step(
+                        run_id=run_id,
+                        step_key=str(st["step_key"]),
+                        label=str(st.get("label") or STEP_LABELS.get(str(st["step_key"]), st["step_key"])),
+                        status="skipped",
+                        finished_at=utc_now_iso(),
+                    )
+            decision = {
+                "decided_at": utc_now_iso(),
+                "action": "stop_and_archive",
+                "selected_rings": [],
+                "human_note": str(human_note or "").strip(),
+                "actor": actor,
+            }
+            reports = {
+                str(st["step_key"]): str(st["report_path"])
+                for st in (run.get("step_records") or [])
+                if st.get("report_path")
+            }
+            self._fastpath_runner.write_telemetry_artifacts(
+                work_dir=work_dir,
+                run_id=run_id,
+                symbol=str(run.get("symbol") or ""),
+                period=str(run.get("period") or ""),
+                status="done_gated",
+                timing=run.get("timing") or {},
+                reports=reports,
+                risk_gate=run.get("risk_gate") or {},
+            )
+            updated = self._store.update_research_run(
+                run_id,
+                status="done_gated",
+                current_step="done_gated",
+                archive_dir=str(work_dir),
+                human_decision=decision,
+                finished_at=utc_now_iso(),
+            )
+            if batch_id:
+                self._store.refresh_research_batch_counts(batch_id)
+            return updated or run
+
+        # continue / continue_partial -> resume Wave 2 ONLY (never re-run risk-scan)
+        raw_rings = list(rings or [])
+        norm_steps: list[str] = []
+        for r in raw_rings:
+            k = str(r).strip().lower()
+            if k in ("3r", "teardown") and k not in norm_steps:
+                norm_steps.append(k)
+        if not norm_steps:
+            norm_steps = [s for s in ("3r", "teardown") if s in (run.get("steps") or ["3r", "teardown"])]
+        if not norm_steps:
+            norm_steps = ["3r", "teardown"]
+
+        for sk in ("3r", "teardown"):
+            if sk not in norm_steps and sk in (run.get("steps") or []):
+                self._store.upsert_research_step(
+                    run_id=run_id,
+                    step_key=sk,
+                    label=STEP_LABELS[sk],
+                    status="skipped",
+                    finished_at=utc_now_iso(),
+                )
+
+        decision = {
+            "decided_at": utc_now_iso(),
+            "action": act,
+            "selected_rings": norm_steps,
+            "human_note": str(human_note or "").strip(),
+            "actor": actor,
+        }
+        updated = self._store.update_research_run(
+            run_id,
+            status="running",
+            current_step=",".join(norm_steps),
+            human_decision=decision,
+            finished_at=None,
+        )
+        if batch_id:
+            self._store.refresh_research_batch_counts(batch_id)
+
+        async def _resume() -> None:
+            try:
+                await self._fastpath_runner.execute_pipeline(
+                    run_id=run_id,
+                    symbol=str(run.get("symbol") or ""),
+                    canonical_code=str(run.get("canonical_code") or ""),
+                    company_name=str(run.get("company_name") or run.get("symbol") or ""),
+                    period=str(run.get("period") or ""),
+                    steps=norm_steps,
+                    work_dir=work_dir,
+                    resume_wave2_only=True,
+                    human_note=str(human_note or "").strip(),
+                    batch_id=batch_id,
+                )
+            except Exception as exc:
+                self._store.update_research_run(
+                    run_id,
+                    status="error",
+                    current_step="failed",
+                    error=str(exc),
+                    finished_at=utc_now_iso(),
+                )
+                if batch_id:
+                    self._store.refresh_research_batch_counts(batch_id)
+            finally:
+                self._tasks.pop(run_id, None)
+
+        self._tasks[run_id] = asyncio.create_task(_resume())
+        return updated or self._store.get_research_run(run_id) or run
+
+    async def start_batch(
+        self,
+        *,
+        title: str = "",
+        scope: str = "holdings",
+        symbols: list[str] | None = None,
+        period: str = "",
+        rings: list[str] | None = None,
+        engine: str | None = None,
+        topology: str = "risk_first_gate",
+        concurrency: int | None = None,
+    ) -> dict[str, Any]:
+        eff_scope = str(scope or "holdings").strip().lower()
+        target_items: list[dict[str, str]] = []
+        if eff_scope == "holdings":
+            tracked = self._store.list_tracked_companies() if hasattr(self._store, "list_tracked_companies") else []
+            for tc in tracked:
+                if tc.get("tracking_enabled", True) and str(tc.get("tier") or "") == "持仓":
+                    target_items.append({
+                        "symbol": str(tc.get("symbol") or tc.get("canonical_code") or ""),
+                        "company_name": str(tc.get("name") or tc.get("symbol") or ""),
+                        "period": period or "",
+                    })
+        else:
+            for s in symbols or []:
+                sc = str(s or "").strip()
+                if sc:
+                    target_items.append({"symbol": sc, "company_name": sc, "period": period or ""})
+        if not target_items:
+            raise ValueError("批量投研未解析到任何目标公司（请确认持仓列表非空或传入 symbols）。")
+
+        ring_alias = {"risk-scan": "risk", "risk": "risk", "3r": "3r", "teardown": "teardown"}
+        steps = [ring_alias[str(r).strip().lower()] for r in (rings or ["risk", "3r", "teardown"]) if str(r).strip().lower() in ring_alias]
+        if not steps:
+            steps = ["risk", "3r", "teardown"]
+
+        cfg = self._store.get_research_fastpath_config()
+        task_class = "holdings_batch" if eff_scope == "holdings" else "watchlist_routine"
+        eff_conc, eff_eng = self._channel_router.effective_batch_concurrency(
+            cfg,
+            task_class=task_class,
+            requested_concurrency=concurrency,
+            explicit_engine=engine,
+            gd_enabled=self._settings.gemini_dock_enabled,
+        )
+        batch_title = title.strip() or (f"全持仓三件套（{len(target_items)} 家）" if eff_scope == "holdings" else f"批量投研（{len(target_items)} 家）")
+        batch = self._store.create_research_batch(
+            title=batch_title,
+            scope=eff_scope,
+            rings=steps,
+            engine=eff_eng,
+            topology=topology,
+            concurrency=eff_conc,
+            total_count=len(target_items),
+        )
+        batch_id = str(batch["id"])
+
+        async def _run_batch() -> None:
+            sem = asyncio.Semaphore(eff_conc)
+
+            async def _one(item: dict[str, str]) -> None:
+                async with sem:
+                    try:
+                        run = await self.start_run(
+                            symbol=item["symbol"],
+                            company_name=item["company_name"],
+                            period=item["period"],
+                            steps=steps,
+                            engine_override=eff_eng,
+                            workup_options={
+                                "batch_id": batch_id,
+                                "topology": topology,
+                                "task_class": task_class,
+                                "explicit_engine": engine,
+                            },
+                        )
+                    except Exception as exc:
+                        # Record failed placeholder run so batch_counts reaches terminal state instead of hanging in running
+                        err_run = self._store.create_research_run(
+                            symbol=item["symbol"],
+                            company_name=item["company_name"],
+                            period=item["period"],
+                            steps=steps,
+                            engine=eff_eng,
+                            status="error",
+                            batch_id=batch_id,
+                            topology=topology,
+                        )
+                        self._store.update_research_run(
+                            err_run["id"],
+                            status="error",
+                            current_step="error",
+                            error=f"启动批次子任务失败: {exc}",
+                            finished_at=utc_now_iso(),
+                        )
+                        self._store.refresh_research_batch_counts(batch_id)
+                        return
+                    rid = str(run["id"])
+                    self._store.refresh_research_batch_counts(batch_id)
+                    t = self._tasks.get(rid)
+                    if t is not None:
+                        try:
+                            await t
+                        except Exception:
+                            pass
+                    # Once run reaches done / waiting_human / error, release semaphore slot immediately
+                    self._store.refresh_research_batch_counts(batch_id)
+
+            try:
+                await asyncio.gather(*(_one(it) for it in target_items))
+            finally:
+                self._store.refresh_research_batch_counts(batch_id)
+                self._batch_tasks.pop(batch_id, None)
+
+        self._batch_tasks[batch_id] = asyncio.create_task(_run_batch())
+        return self._store.get_research_batch(batch_id) or batch
+
+    def get_quota_stats(self, *, days: int = 14, group_by: str = "day") -> dict[str, Any]:
+        return aggregate_quota_stats(self._store, self._channel_router, days=days, group_by=group_by)
+
     async def shutdown(self) -> None:
+        for bt in list(self._batch_tasks.values()):
+            bt.cancel()
+        self._batch_tasks.clear()
         for rid in list(self._tasks.keys()):
             await self.cancel_run(rid)

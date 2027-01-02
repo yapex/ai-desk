@@ -227,6 +227,11 @@ CREATE TABLE IF NOT EXISTS research_runs (
     work_dir TEXT NOT NULL DEFAULT '',
     archive_dir TEXT NOT NULL DEFAULT '',
     l0_summary_json TEXT NOT NULL DEFAULT '{}',
+    batch_id TEXT NOT NULL DEFAULT '',
+    topology TEXT NOT NULL DEFAULT 'risk_first_gate',
+    risk_gate_json TEXT NOT NULL DEFAULT '{}',
+    human_decision_json TEXT NOT NULL DEFAULT '{}',
+    timing_json TEXT NOT NULL DEFAULT '{}',
     error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -235,6 +240,28 @@ CREATE TABLE IF NOT EXISTS research_runs (
 
 CREATE INDEX IF NOT EXISTS idx_research_runs_updated
 ON research_runs(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS research_batches (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'custom',
+    rings_json TEXT NOT NULL DEFAULT '[]',
+    engine TEXT NOT NULL DEFAULT 'pi_fastpath',
+    topology TEXT NOT NULL DEFAULT 'risk_first_gate',
+    concurrency INTEGER NOT NULL DEFAULT 3,
+    status TEXT NOT NULL DEFAULT 'running',
+    total_count INTEGER NOT NULL DEFAULT 0,
+    done_count INTEGER NOT NULL DEFAULT 0,
+    waiting_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    run_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_research_batches_updated
+ON research_batches(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS research_steps (
     id TEXT PRIMARY KEY,
@@ -2012,6 +2039,15 @@ class DeskStore:
                 l0_summary = {}
         except (TypeError, json.JSONDecodeError):
             l0_summary = {}
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        def _json_dict(col: str) -> dict[str, Any]:
+            if col not in keys:
+                return {}
+            try:
+                val = json.loads(row[col] or "{}")
+                return val if isinstance(val, dict) else {}
+            except (TypeError, json.JSONDecodeError):
+                return {}
         out = {
             "id": row["id"],
             "symbol": row["symbol"],
@@ -2030,6 +2066,11 @@ class DeskStore:
             "archive_dir": row["archive_dir"] or "",
             "l0_summary": l0_summary,
             "l0_passed": l0_summary.get("all_passed"),
+            "batch_id": str(row["batch_id"] or "") if "batch_id" in keys else "",
+            "topology": str(row["topology"] or "risk_first_gate") if "topology" in keys else "risk_first_gate",
+            "risk_gate": _json_dict("risk_gate_json"),
+            "human_decision": _json_dict("human_decision_json"),
+            "timing": _json_dict("timing_json"),
             "error": row["error"] or "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -2054,6 +2095,8 @@ class DeskStore:
         status: str = "running",
         work_dir: str = "",
         pi_session_id: str = "",
+        batch_id: str = "",
+        topology: str = "risk_first_gate",
     ) -> dict[str, Any]:
         rid = run_id or f"run-{uuid.uuid4().hex[:10]}"
         now = utc_now_iso()
@@ -2065,8 +2108,9 @@ class DeskStore:
                     id, symbol, canonical_code, company_name, period, user_prompt,
                     intent_kind, steps_json, engine, status, current_step,
                     gd_job_id, pi_session_id, work_dir, archive_dir, l0_summary_json,
+                    batch_id, topology, risk_gate_json, human_decision_json, timing_json,
                     error, created_at, updated_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '', '{}', '', ?, ?, NULL)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '', '{}', ?, ?, '{}', '{}', '{}', '', ?, ?, NULL)
                 """,
                 (
                     rid,
@@ -2081,6 +2125,8 @@ class DeskStore:
                     (status or "running").strip(),
                     (pi_session_id or "").strip(),
                     (work_dir or "").strip(),
+                    (batch_id or "").strip(),
+                    (topology or "risk_first_gate").strip(),
                     now,
                     now,
                 ),
@@ -2101,6 +2147,8 @@ class DeskStore:
             "finished_at": "finished_at",
             "period": "period",
             "company_name": "company_name",
+            "batch_id": "batch_id",
+            "topology": "topology",
         }
         sets: list[str] = ["updated_at = ?"]
         params: list[Any] = [utc_now_iso()]
@@ -2109,9 +2157,15 @@ class DeskStore:
                 sets.append(f"{col} = ?")
                 val = fields[key]
                 params.append(None if val is None and key == "finished_at" else str(val or ""))
-        if "l0_summary" in fields:
-            sets.append("l0_summary_json = ?")
-            params.append(json.dumps(fields["l0_summary"] or {}, ensure_ascii=False))
+        for jkey, jcol in (
+            ("l0_summary", "l0_summary_json"),
+            ("risk_gate", "risk_gate_json"),
+            ("human_decision", "human_decision_json"),
+            ("timing", "timing_json"),
+        ):
+            if jkey in fields:
+                sets.append(f"{jcol} = ?")
+                params.append(json.dumps(fields[jkey] or {}, ensure_ascii=False))
         if "steps" in fields and isinstance(fields["steps"], list):
             sets.append("steps_json = ?")
             params.append(json.dumps([str(s) for s in fields["steps"]], ensure_ascii=False))
@@ -2121,6 +2175,351 @@ class DeskStore:
             if cur.rowcount == 0:
                 return None
         return self.get_research_run(run_id)
+
+    def list_research_runs_by_batch(self, batch_id: str) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM research_runs WHERE batch_id = ? ORDER BY created_at ASC",
+                (str(batch_id or "").strip(),),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                srows = conn.execute(
+                    "SELECT * FROM research_steps WHERE run_id = ? ORDER BY rowid ASC",
+                    (r["id"],),
+                ).fetchall()
+                out.append(self._serialize_research_run(r, [self._serialize_research_step(sr) for sr in srows]))
+        return out
+
+    def list_research_runs_since(self, *, since_iso: str, limit: int = 500) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM research_runs WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
+                (str(since_iso), max(1, min(int(limit), 2000))),
+            ).fetchall()
+        return [self._serialize_research_run(r, None) for r in rows]
+
+    @staticmethod
+    def _serialize_research_batch(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        try:
+            rings = json.loads(row["rings_json"] or "[]")
+            if not isinstance(rings, list):
+                rings = []
+        except (TypeError, json.JSONDecodeError):
+            rings = []
+        try:
+            run_ids = json.loads(row["run_ids_json"] or "[]")
+            if not isinstance(run_ids, list):
+                run_ids = []
+        except (TypeError, json.JSONDecodeError):
+            run_ids = []
+        return {
+            "id": row["id"],
+            "title": row["title"] or "",
+            "scope": row["scope"] or "custom",
+            "rings": [str(r) for r in rings],
+            "engine": row["engine"] or "pi_fastpath",
+            "topology": row["topology"] or "risk_first_gate",
+            "concurrency": int(row["concurrency"] or 1),
+            "status": row["status"] or "running",
+            "total_count": int(row["total_count"] or 0),
+            "done_count": int(row["done_count"] or 0),
+            "waiting_count": int(row["waiting_count"] or 0),
+            "error_count": int(row["error_count"] or 0),
+            "run_ids": [str(x) for x in run_ids],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "finished_at": row["finished_at"],
+        }
+
+    def create_research_batch(
+        self,
+        *,
+        batch_id: str | None = None,
+        title: str = "",
+        scope: str = "custom",
+        rings: list[str] | None = None,
+        engine: str = "pi_fastpath",
+        topology: str = "risk_first_gate",
+        concurrency: int = 3,
+        total_count: int = 0,
+        run_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        bid = batch_id or f"batch-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO research_batches (
+                    id, title, scope, rings_json, engine, topology, concurrency,
+                    status, total_count, done_count, waiting_count, error_count,
+                    run_ids_json, created_at, updated_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, 0, ?, ?, ?, NULL)
+                """,
+                (
+                    bid,
+                    (title or "").strip(),
+                    (scope or "custom").strip(),
+                    json.dumps([str(r) for r in (rings or [])], ensure_ascii=False),
+                    (engine or "pi_fastpath").strip(),
+                    (topology or "risk_first_gate").strip(),
+                    max(1, int(concurrency or 1)),
+                    max(0, int(total_count or 0)),
+                    json.dumps([str(x) for x in (run_ids or [])], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM research_batches WHERE id = ?", (bid,)).fetchone()
+        return self._serialize_research_batch(row)
+
+    def update_research_batch(self, batch_id: str, **fields: Any) -> dict[str, Any] | None:
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        for key in ("title", "scope", "engine", "topology", "status", "finished_at"):
+            if key in fields:
+                sets.append(f"{key} = ?")
+                val = fields[key]
+                params.append(None if val is None and key == "finished_at" else str(val or ""))
+        for key in ("concurrency", "total_count", "done_count", "waiting_count", "error_count"):
+            if key in fields:
+                sets.append(f"{key} = ?")
+                params.append(int(fields[key] or 0))
+        if "run_ids" in fields and isinstance(fields["run_ids"], list):
+            sets.append("run_ids_json = ?")
+            params.append(json.dumps([str(x) for x in fields["run_ids"]], ensure_ascii=False))
+        params.append(batch_id)
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f"UPDATE research_batches SET {', '.join(sets)} WHERE id = ?", params)
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM research_batches WHERE id = ?", (batch_id,)).fetchone()
+        return self._serialize_research_batch(row) if row else None
+
+    def get_research_batch(self, batch_id: str) -> dict[str, Any] | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM research_batches WHERE id = ?", (batch_id,)).fetchone()
+        return self._serialize_research_batch(row) if row else None
+
+    def list_research_batches(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM research_batches ORDER BY updated_at DESC LIMIT ?",
+                (max(1, min(int(limit), 100)),),
+            ).fetchall()
+        return [self._serialize_research_batch(r) for r in rows]
+
+    def refresh_research_batch_counts(self, batch_id: str) -> dict[str, Any] | None:
+        batch = self.get_research_batch(batch_id)
+        if not batch:
+            return None
+        runs = self.list_research_runs_by_batch(batch_id)
+        run_ids = [str(r["id"]) for r in runs]
+        total = max(int(batch.get("total_count") or 0), len(runs))
+        done_c = sum(1 for r in runs if str(r.get("status") or "") in ("done", "done_gated"))
+        wait_c = sum(1 for r in runs if str(r.get("status") or "") == "waiting_human")
+        err_c = sum(1 for r in runs if str(r.get("status") or "") == "error")
+        cancel_c = sum(1 for r in runs if str(r.get("status") or "") == "cancelled")
+        running_c = sum(1 for r in runs if str(r.get("status") or "") == "running")
+        pending_not_created = max(0, total - len(runs))
+
+        finished_at = batch.get("finished_at")
+        if running_c > 0 or pending_not_created > 0:
+            status = "running"
+            finished_at = None
+        elif wait_c > 0:
+            status = "waiting_human"
+            finished_at = None
+        elif cancel_c == total and total > 0:
+            status = "cancelled"
+            finished_at = finished_at or utc_now_iso()
+        elif err_c > 0:
+            status = "partial_error"
+            finished_at = finished_at or utc_now_iso()
+        else:
+            status = "done"
+            finished_at = finished_at or utc_now_iso()
+        return self.update_research_batch(
+            batch_id,
+            total_count=total,
+            done_count=done_c,
+            waiting_count=wait_c,
+            error_count=err_c,
+            run_ids=run_ids,
+            status=status,
+            finished_at=finished_at,
+        )
+
+    @staticmethod
+    def default_research_fastpath_config() -> dict[str, Any]:
+        return {
+            "default_engine": "pi_fastpath",
+            "topology": "risk_first_gate",
+            "quota_policy": "balanced",
+            "provider": "google-ai-ultra",
+            "fallback_chain": [
+                {
+                    "id": "pi-ultra",
+                    "engine": "pi_fastpath",
+                    "provider": "google-ai-ultra",
+                    "quota_pool": "pi_oauth",
+                    "enabled": True,
+                    "max_company_concurrency": 3,
+                    "max_llm_concurrency": 6,
+                    "circuit_breaker": {"fail_threshold": 3, "cooldown_sec": 900},
+                },
+                {
+                    "id": "magpie-backup",
+                    "engine": "pi_fastpath",
+                    "provider": "magpie",
+                    "quota_pool": "magpie",
+                    "enabled": True,
+                    "max_company_concurrency": 3,
+                    "max_llm_concurrency": 6,
+                    "circuit_breaker": {"fail_threshold": 3, "cooldown_sec": 600},
+                },
+                {
+                    "id": "geminidock-floor",
+                    "engine": "geminidock",
+                    "provider": "gemini_dock",
+                    "quota_pool": "geminidock_web",
+                    "enabled": True,
+                    "max_company_concurrency": 1,
+                    "max_llm_concurrency": 2,
+                    "circuit_breaker": {"fail_threshold": 2, "cooldown_sec": 300},
+                },
+            ],
+            "ring_models": {
+                "risk-scan": {"model": "gemini-4-hydrogen", "thinking": "medium", "timeout_sec": 120},
+                "3r": {"model": "gemini-4-neon", "thinking": "medium", "timeout_sec": 180},
+                "teardown": {"model": "gemini-4-neon", "thinking": "medium", "timeout_sec": 180},
+            },
+            "risk_gate_auto_pass_tiers": ["low", "medium"],
+            "require_l0_for_gate_pass": True,
+            "company_concurrency": 3,
+            "llm_concurrency": 6,
+            "rate_limit_max_retries": 2,
+            "max_autofix_retries": 1,
+            "brief_max_bytes": 30720,
+        }
+
+    @classmethod
+    def sanitize_research_fastpath_config(cls, raw: dict[str, Any] | None) -> dict[str, Any]:
+        defaults = cls.default_research_fastpath_config()
+        src = raw if isinstance(raw, dict) else {}
+        out = json.loads(json.dumps(defaults))
+
+        eng = str(src.get("default_engine") or defaults["default_engine"]).strip()
+        if eng in ("pi_fastpath", "geminidock", "pi", "hybrid"):
+            out["default_engine"] = eng
+        topo = str(src.get("topology") or defaults["topology"]).strip()
+        if topo in ("risk_first_gate", "a2_safe", "legacy_serial"):
+            out["topology"] = topo
+        qp = str(src.get("quota_policy") or defaults["quota_policy"]).strip()
+        if qp in ("speed_first", "balanced", "quota_save"):
+            out["quota_policy"] = qp
+        if str(src.get("provider") or "").strip():
+            out["provider"] = str(src["provider"]).strip()
+
+        raw_chain = src.get("fallback_chain")
+        if isinstance(raw_chain, list) and raw_chain:
+            clean_chain: list[dict[str, Any]] = []
+            for idx, node in enumerate(raw_chain):
+                if not isinstance(node, dict):
+                    continue
+                n_eng = str(node.get("engine") or "pi_fastpath").strip()
+                if n_eng not in ("pi_fastpath", "geminidock", "pi"):
+                    n_eng = "pi_fastpath"
+                n_prov = str(node.get("provider") or "").strip() or ("gemini_dock" if n_eng == "geminidock" else "google-ai-ultra")
+                n_pool = str(node.get("quota_pool") or "").strip()
+                if n_pool not in ("pi_oauth", "developer_credits_api", "geminidock_web", "magpie"):
+                    if n_eng == "geminidock":
+                        n_pool = "geminidock_web"
+                    elif n_prov == "magpie":
+                        n_pool = "magpie"
+                    elif n_prov in ("google", "gemini"):
+                        n_pool = "developer_credits_api"
+                    else:
+                        n_pool = "pi_oauth"
+                cb = node.get("circuit_breaker") if isinstance(node.get("circuit_breaker"), dict) else {}
+                max_co = 1 if n_eng == "geminidock" else max(1, min(int(node.get("max_company_concurrency") or 3), 10))
+                max_llm = min(2, max(1, int(node.get("max_llm_concurrency") or 2))) if n_eng == "geminidock" else max(1, min(int(node.get("max_llm_concurrency") or 6), 20))
+                clean_chain.append({
+                    "id": str(node.get("id") or f"chan-{idx + 1}").strip(),
+                    "engine": n_eng,
+                    "provider": n_prov,
+                    "quota_pool": n_pool,
+                    "enabled": bool(node.get("enabled", True)),
+                    "max_company_concurrency": max_co,
+                    "max_llm_concurrency": max_llm,
+                    "circuit_breaker": {
+                        "fail_threshold": max(1, min(int(cb.get("fail_threshold") or 3), 20)),
+                        "cooldown_sec": max(10, min(int(cb.get("cooldown_sec") or 600), 86400)),
+                    },
+                })
+            if clean_chain:
+                out["fallback_chain"] = clean_chain
+        elif str(src.get("fallback_provider") or "").strip():
+            # Backward-compat single fallback_provider -> fallback_chain
+            fp = str(src["fallback_provider"]).strip()
+            out["fallback_chain"] = [
+                out["fallback_chain"][0],
+                {
+                    "id": f"compat-{fp}",
+                    "engine": "geminidock" if fp == "gemini_dock" else "pi_fastpath",
+                    "provider": fp,
+                    "quota_pool": "geminidock_web" if fp == "gemini_dock" else ("magpie" if fp == "magpie" else "developer_credits_api"),
+                    "enabled": True,
+                    "max_company_concurrency": 1 if fp == "gemini_dock" else 3,
+                    "max_llm_concurrency": 2 if fp == "gemini_dock" else 6,
+                    "circuit_breaker": {"fail_threshold": 3, "cooldown_sec": 600},
+                },
+            ]
+
+        raw_rm = src.get("ring_models")
+        if isinstance(raw_rm, dict):
+            for rk in ("risk-scan", "3r", "teardown"):
+                if isinstance(raw_rm.get(rk), dict):
+                    item = raw_rm[rk]
+                    cur = out["ring_models"][rk]
+                    if str(item.get("model") or "").strip():
+                        cur["model"] = str(item["model"]).strip()
+                    th = str(item.get("thinking") or cur["thinking"]).strip()
+                    if th in ("", "off", "minimal", "low", "medium", "high", "xhigh", "max"):
+                        cur["thinking"] = th
+                    if item.get("timeout_sec") is not None:
+                        cur["timeout_sec"] = max(30, min(int(item["timeout_sec"]), 1200))
+
+        raw_tiers = src.get("risk_gate_auto_pass_tiers")
+        if isinstance(raw_tiers, list):
+            valid_tiers = {"low", "medium", "medium_high", "high", "exclude"}
+            cleaned = [str(t).strip() for t in raw_tiers if str(t).strip() in valid_tiers]
+            out["risk_gate_auto_pass_tiers"] = cleaned
+
+        if "require_l0_for_gate_pass" in src:
+            out["require_l0_for_gate_pass"] = bool(src["require_l0_for_gate_pass"])
+        for ik, lo, hi in (
+            ("company_concurrency", 1, 10),
+            ("llm_concurrency", 1, 20),
+            ("rate_limit_max_retries", 0, 5),
+            ("max_autofix_retries", 0, 3),
+            ("brief_max_bytes", 10240, 131072),
+        ):
+            if ik in src and src[ik] is not None:
+                try:
+                    out[ik] = max(lo, min(int(src[ik]), hi))
+                except (TypeError, ValueError):
+                    pass
+        return out
+
+    def get_research_fastpath_config(self) -> dict[str, Any]:
+        saved = self.get_setting("research_fastpath_config", {})
+        return self.sanitize_research_fastpath_config(saved if isinstance(saved, dict) else {})
+
+    def set_research_fastpath_config(self, raw: dict[str, Any]) -> dict[str, Any]:
+        clean = self.sanitize_research_fastpath_config(raw)
+        self.set_setting("research_fastpath_config", clean)
+        return clean
 
     def get_research_run(self, run_id: str) -> dict[str, Any] | None:
         with self._lock, self._conn() as conn:

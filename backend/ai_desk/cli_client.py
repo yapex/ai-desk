@@ -88,6 +88,66 @@ def _handle_research(args: argparse.Namespace, *, http_client: Any | None = None
     client, owns_client = _open_client(server, http_client=http_client)
     try:
         cmd = args.subcmd
+        if cmd == "quota-stats":
+            data = _check_resp(client.get(f"/api/research/quota-stats?days={int(args.days)}&group_by={args.group_by}"))
+            _emit(
+                data,
+                as_json=args.as_json,
+                summary=f"policy={data.get('quota_policy')} pools={list((data.get('pools') or {}).keys())}",
+            )
+            return 0
+
+        if cmd == "gate":
+            rings = [x.strip() for x in (args.rings or "").split(",") if x.strip()]
+            body = {
+                "action": args.action,
+                "rings": rings,
+                "human_note": args.note or "",
+            }
+            data = _check_resp(client.post(f"/api/research/runs/{args.run_id}/gate-decision", json=body))
+            run = data.get("run") or {}
+            _emit(data, as_json=args.as_json, summary=f"{args.run_id}: action={args.action} status={run.get('status')}")
+            return 0
+
+        if cmd == "batch":
+            syms = [x.strip() for x in (args.symbols or "").split(",") if x.strip()]
+            rings = [x.strip() for x in (args.rings or "risk,3r,teardown").split(",") if x.strip()]
+            body: dict[str, Any] = {
+                "scope": args.scope,
+                "symbols": syms,
+                "period": args.period or "",
+                "rings": rings,
+                "topology": args.topology or "risk_first_gate",
+            }
+            if args.engine and args.engine != "auto":
+                body["engine"] = args.engine
+            if args.concurrency:
+                body["concurrency"] = int(args.concurrency)
+            started = _check_resp(client.post("/api/research/batches", json=body))
+            batch = started.get("batch") or {}
+            bid = str(batch.get("id") or "")
+            if not args.wait:
+                _emit(batch, as_json=args.as_json, summary=f"已提交批量任务 {bid} (total={batch.get('total_count')}, concurrency={batch.get('concurrency')})")
+                return 0
+            poll_sec = max(0.05, float(args.poll_interval))
+            t0 = time.monotonic()
+            timeout_sec = float(args.timeout or 0.0)
+            final_b = batch
+            while True:
+                res = _check_resp(client.get(f"/api/research/batches/{bid}"))
+                final_b = res.get("batch") or final_b
+                if str(final_b.get("status") or "") in ("done", "waiting_human", "partial_error", "cancelled"):
+                    break
+                if timeout_sec > 0 and (time.monotonic() - t0) >= timeout_sec:
+                    break
+                time.sleep(poll_sec)
+            _emit(
+                final_b,
+                as_json=args.as_json,
+                summary=f"{bid}: status={final_b.get('status')} done={final_b.get('done_count')} waiting={final_b.get('waiting_count')} err={final_b.get('error_count')}",
+            )
+            return 0 if int(final_b.get("error_count") or 0) == 0 else 1
+
         if cmd == "list":
             data = _check_resp(client.get("/api/research/runs"))
             runs = data.get("runs") or []
@@ -201,7 +261,7 @@ def _handle_research(args: argparse.Namespace, *, http_client: Any | None = None
                         return 130
                     final_data = _check_resp(client.get(f"/api/research/runs/{run_id}"))
                     st = str((final_data.get("run") or {}).get("status") or "")
-                    if st in ("done", "error", "cancelled"):
+                    if st in ("done", "done_gated", "waiting_human", "error", "cancelled"):
                         break
                     if timeout_sec > 0 and (time.monotonic() - t0) >= timeout_sec:
                         try:
@@ -241,6 +301,66 @@ def _handle_inbox(args: argparse.Namespace, *, http_client: Any | None = None) -
     client, owns_client = _open_client(server, http_client=http_client)
     try:
         cmd = args.subcmd
+        if cmd == "quota-stats":
+            data = _check_resp(client.get(f"/api/research/quota-stats?days={int(args.days)}&group_by={args.group_by}"))
+            _emit(
+                data,
+                as_json=args.as_json,
+                summary=f"policy={data.get('quota_policy')} pools={list((data.get('pools') or {}).keys())}",
+            )
+            return 0
+
+        if cmd == "gate":
+            rings = [x.strip() for x in (args.rings or "").split(",") if x.strip()]
+            body = {
+                "action": args.action,
+                "rings": rings,
+                "human_note": args.note or "",
+            }
+            data = _check_resp(client.post(f"/api/research/runs/{args.run_id}/gate-decision", json=body))
+            run = data.get("run") or {}
+            _emit(data, as_json=args.as_json, summary=f"{args.run_id}: action={args.action} status={run.get('status')}")
+            return 0
+
+        if cmd == "batch":
+            syms = [x.strip() for x in (args.symbols or "").split(",") if x.strip()]
+            rings = [x.strip() for x in (args.rings or "risk,3r,teardown").split(",") if x.strip()]
+            body: dict[str, Any] = {
+                "scope": args.scope,
+                "symbols": syms,
+                "period": args.period or "",
+                "rings": rings,
+                "topology": args.topology or "risk_first_gate",
+            }
+            if args.engine and args.engine != "auto":
+                body["engine"] = args.engine
+            if args.concurrency:
+                body["concurrency"] = int(args.concurrency)
+            started = _check_resp(client.post("/api/research/batches", json=body))
+            batch = started.get("batch") or {}
+            bid = str(batch.get("id") or "")
+            if not args.wait:
+                _emit(batch, as_json=args.as_json, summary=f"已提交批量任务 {bid} (total={batch.get('total_count')}, concurrency={batch.get('concurrency')})")
+                return 0
+            poll_sec = max(0.05, float(args.poll_interval))
+            t0 = time.monotonic()
+            timeout_sec = float(args.timeout or 0.0)
+            final_b = batch
+            while True:
+                res = _check_resp(client.get(f"/api/research/batches/{bid}"))
+                final_b = res.get("batch") or final_b
+                if str(final_b.get("status") or "") in ("done", "waiting_human", "partial_error", "cancelled"):
+                    break
+                if timeout_sec > 0 and (time.monotonic() - t0) >= timeout_sec:
+                    break
+                time.sleep(poll_sec)
+            _emit(
+                final_b,
+                as_json=args.as_json,
+                summary=f"{bid}: status={final_b.get('status')} done={final_b.get('done_count')} waiting={final_b.get('waiting_count')} err={final_b.get('error_count')}",
+            )
+            return 0 if int(final_b.get("error_count") or 0) == 0 else 1
+
         if cmd == "list":
             params = {"limit": int(args.limit), "status": args.status, "q": args.q or ""}
             data = _check_resp(client.get("/api/docs", params=params))
@@ -537,7 +657,7 @@ def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
             p_run.add_argument("--prompt", default="")
             p_run.add_argument("--rings", default="", help="Comma-separated rings: 3r,risk,teardown")
             p_run.add_argument("--steps", default="", help="Explicit comma-separated steps")
-            p_run.add_argument("--engine", choices=["auto", "geminidock", "pi", "hybrid"], default="auto")
+            p_run.add_argument("--engine", choices=["auto", "pi_fastpath", "geminidock", "pi", "hybrid"], default="auto")
             p_run.add_argument("--bundle", default="")
             p_run.add_argument("--manifest", default="")
             p_run.add_argument("--ir-root", default="")
@@ -578,6 +698,34 @@ def run_service_cli(argv: list[str], *, http_client: Any | None = None) -> int:
             p_ls.add_argument("--limit", type=int, default=20)
             p_ls.add_argument("--server", default=None)
             p_ls.add_argument("--json", action="store_true", dest="as_json")
+
+            p_gate = sub.add_parser("gate", help="Submit human gate decision for a waiting_human run")
+            p_gate.add_argument("run_id")
+            p_gate.add_argument("--action", choices=["continue", "continue_partial", "stop_and_archive", "stop"], required=True)
+            p_gate.add_argument("--rings", default="", help="Optional comma-separated rings for continue_partial")
+            p_gate.add_argument("--note", default="", help="Optional human guidance note injected into Wave-2")
+            p_gate.add_argument("--server", default=None)
+            p_gate.add_argument("--json", action="store_true", dest="as_json")
+
+            p_batch = sub.add_parser("batch", help="Submit a batch research job for holdings or custom symbols")
+            p_batch.add_argument("--scope", choices=["holdings", "custom"], default="holdings")
+            p_batch.add_argument("--symbols", default="", help="Comma-separated symbols when --scope custom")
+            p_batch.add_argument("--period", default="")
+            p_batch.add_argument("--rings", default="risk,3r,teardown")
+            p_batch.add_argument("--engine", choices=["auto", "pi_fastpath", "geminidock", "pi"], default="auto")
+            p_batch.add_argument("--topology", default="risk_first_gate")
+            p_batch.add_argument("--concurrency", type=int, default=0)
+            p_batch.add_argument("--wait", action="store_true")
+            p_batch.add_argument("--poll-interval", type=float, default=2.0)
+            p_batch.add_argument("--timeout", type=float, default=0.0)
+            p_batch.add_argument("--server", default=None)
+            p_batch.add_argument("--json", action="store_true", dest="as_json")
+
+            p_qs = sub.add_parser("quota-stats", help="Query quota pool usage and circuit breaker status")
+            p_qs.add_argument("--days", type=int, default=14)
+            p_qs.add_argument("--group-by", default="day")
+            p_qs.add_argument("--server", default=None)
+            p_qs.add_argument("--json", action="store_true", dest="as_json")
 
             args = p.parse_args(rest)
             return _handle_research(args, http_client=http_client)

@@ -37,6 +37,8 @@ import type {
   LLMTaskRoutes,
   LLMTaskSlot,
   PiAgentConfig,
+  QuotaStatsResponse,
+  ResearchFastpathConfig,
   WikiProfile,
 } from '../types'
 import {
@@ -208,11 +210,16 @@ export function SettingsModal({
     ...(config.pi_agent_config || {}),
     skills: [...(config.pi_agent_config?.skills || DEFAULT_PI_AGENT_LOCAL.skills)],
   }))
+  const [fastpathConfig, setFastpathConfig] = useState<ResearchFastpathConfig | null>(
+    () => config.research_fastpath_config || null
+  )
+  const [quotaStats, setQuotaStats] = useState<QuotaStatsResponse | null>(null)
 
   useEffect(() => {
     if (tab !== 'agent') return
     void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
     void api.getCuratorStatus().then(setCuratorStatus).catch(() => {})
+    void api.getResearchQuotaStats(14).then(setQuotaStats).catch(() => {})
   }, [tab])
 
   useEffect(() => {
@@ -366,12 +373,16 @@ export function SettingsModal({
         ...payload,
         filing_prefs: filingPrefs,
         pi_agent_config: piPayload,
+        ...(fastpathConfig ? { research_fastpath_config: fastpathConfig } : {}),
       })
       onUpdated(updated)
       if (updated.pi_agent_config) {
         setPiAgentConfig(updated.pi_agent_config)
         setPiApiKeyInput('')
         setPiClearApiKey(false)
+      }
+      if (updated.research_fastpath_config) {
+        setFastpathConfig(updated.research_fastpath_config)
       }
       void api.getAgentAuthStatus().then(setAuthStatus).catch(() => {})
       setMessage({ text: '工作台与 Pi Agent 配置已保存并同步' })
@@ -1937,6 +1948,117 @@ export function SettingsModal({
                   </div>
                 )}
               </section>
+
+              {fastpathConfig && (
+                <div
+                  className="rounded-xl border p-4 space-y-3 text-xs"
+                  style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold">投研快路径与双额度调度（Risk-First Gate）</div>
+                    <span className="font-mono text-[11px] opacity-65">
+                      策略={fastpathConfig.quota_policy} · 并发={fastpathConfig.company_concurrency}/{fastpathConfig.llm_concurrency}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <label className="space-y-1">
+                      <span className="block text-[11px] opacity-70">双额度调度策略（quota_policy）</span>
+                      <select
+                        value={fastpathConfig.quota_policy}
+                        onChange={(e) =>
+                          setFastpathConfig({
+                            ...fastpathConfig,
+                            quota_policy: e.target.value as ResearchFastpathConfig['quota_policy'],
+                          })
+                        }
+                        className="w-full rounded-lg border px-2 py-1.5 text-xs"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      >
+                        <option value="balanced">balanced（默认·高时效走 Ultra，例行走 GeminiDock）</option>
+                        <option value="speed_first">speed_first（全速优先 Ultra → Magpie → GD）</option>
+                        <option value="quota_save">quota_save（零外接额度·切回 GeminiDock 主跑）</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] opacity-70">公司并发上限（company_concurrency）</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={fastpathConfig.company_concurrency}
+                        onChange={(e) =>
+                          setFastpathConfig({
+                            ...fastpathConfig,
+                            company_concurrency: Math.max(1, Math.min(10, Number(e.target.value) || 1)),
+                          })
+                        }
+                        className="w-full rounded-lg border px-2 py-1.5 text-xs"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] opacity-70">LLM 并发上限（llm_concurrency）</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={fastpathConfig.llm_concurrency}
+                        onChange={(e) =>
+                          setFastpathConfig({
+                            ...fastpathConfig,
+                            llm_concurrency: Math.max(1, Math.min(20, Number(e.target.value) || 1)),
+                          })
+                        }
+                        className="w-full rounded-lg border px-2 py-1.5 text-xs"
+                        style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                      />
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-[11px] opacity-70">排雷自动放行档位：</span>
+                    {(['low', 'medium'] as const).map((tierKey) => {
+                      const checked = fastpathConfig.risk_gate_auto_pass_tiers.includes(tierKey)
+                      return (
+                        <label key={tierKey} className="inline-flex items-center gap-1 text-[11px]">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                                ? Array.from(new Set([...fastpathConfig.risk_gate_auto_pass_tiers, tierKey]))
+                                : fastpathConfig.risk_gate_auto_pass_tiers.filter((x) => x !== tierKey)
+                              setFastpathConfig({ ...fastpathConfig, risk_gate_auto_pass_tiers: next })
+                            }}
+                          />
+                          {tierKey === 'low' ? '🟢 低风险 (low)' : '🟡 中风险 (medium)'}
+                        </label>
+                      )
+                    })}
+                    {fastpathConfig.risk_gate_auto_pass_tiers.length === 0 && (
+                      <span className="text-[11px] text-amber-600">（当前为全部挂起人工审核）</span>
+                    )}
+                    {!fastpathConfig.require_l0_for_gate_pass && (
+                      <span className="text-[11px] text-red-600">⚠️ 已关闭 L0 门禁要求，失败报告可能自动放行</span>
+                    )}
+                  </div>
+                  {quotaStats && (
+                    <div className="rounded-lg border px-3 py-2 text-[11px] opacity-80" style={{ borderColor: 'var(--wd-border)' }}>
+                      <div className="font-semibold mb-1">近 {quotaStats.days} 天额度池消耗观测</div>
+                      <div className="flex flex-wrap gap-3 font-mono">
+                        {Object.keys(quotaStats.pools).length === 0 ? (
+                          <span>暂无快路径记录</span>
+                        ) : (
+                          Object.entries(quotaStats.pools).map(([pool, st]) => (
+                            <span key={pool}>
+                              {pool}: {st.run_count}次 / 均{Math.round(st.avg_wall_ms / 1000)}s / 429={st.rate_limit_hits} / 降级={st.fallback_count}
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <LoopSchedulerSection wikis={wikis} onMessage={setMessage} />
             </div>

@@ -267,6 +267,12 @@ MIGRATIONS: tuple[tuple[int, str, str, MigrationFn], ...] = (
         "tracked_companies",
         lambda c: _migrate_v12_primary_watch(c),
     ),
+    (
+        13,
+        "research_fastpath_gate_and_batches",
+        "research_runs",
+        lambda c: _migrate_v13_research_fastpath(c),
+    ),
 )
 
 
@@ -310,6 +316,47 @@ def _migrate_v12_primary_watch(conn: sqlite3.Connection) -> None:
         ON primary_watch_seen(canonical_code, url_hash);
         CREATE INDEX IF NOT EXISTS idx_pw_seen_title
         ON primary_watch_seen(canonical_code, title_hash);
+        """
+    )
+
+
+def _migrate_v13_research_fastpath(conn: sqlite3.Connection) -> None:
+    _ensure_columns(
+        conn,
+        "research_runs",
+        (
+            ("batch_id", "TEXT NOT NULL DEFAULT ''"),
+            ("topology", "TEXT NOT NULL DEFAULT 'risk_first_gate'"),
+            ("risk_gate_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("human_decision_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("timing_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ),
+    )
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_research_runs_batch_id
+        ON research_runs(batch_id);
+
+        CREATE TABLE IF NOT EXISTS research_batches (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            scope TEXT NOT NULL DEFAULT 'custom',
+            rings_json TEXT NOT NULL DEFAULT '[]',
+            engine TEXT NOT NULL DEFAULT 'pi_fastpath',
+            topology TEXT NOT NULL DEFAULT 'risk_first_gate',
+            concurrency INTEGER NOT NULL DEFAULT 3,
+            status TEXT NOT NULL DEFAULT 'running',
+            total_count INTEGER NOT NULL DEFAULT 0,
+            done_count INTEGER NOT NULL DEFAULT 0,
+            waiting_count INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            run_ids_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_research_batches_updated
+        ON research_batches(updated_at DESC);
         """
     )
 

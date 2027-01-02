@@ -13,6 +13,7 @@ import {
 import { api } from '../api/client'
 import type {
   PriceLineEntry,
+  ResearchBatchRecord,
   TrackedCompany,
   TrackingAssumption,
   TrackingItem,
@@ -58,7 +59,8 @@ export function TrackedCompaniesModal({ open, onClose, onChanged }: TrackedCompa
   const [editDate, setEditDate] = useState('')
   const [editPeriod, setEditPeriod] = useState('')
   const [busyCode, setBusyCode] = useState<string | null>(null)
-  const [headerBusy, setHeaderBusy] = useState<'import' | 'watch' | null>(null)
+  const [headerBusy, setHeaderBusy] = useState<'import' | 'watch' | 'batch' | null>(null)
+  const [activeBatch, setActiveBatch] = useState<ResearchBatchRecord | null>(null)
 
   // Tracking item form
   const [itemCompany, setItemCompany] = useState('')
@@ -214,6 +216,40 @@ export function TrackedCompaniesModal({ open, onClose, onChanged }: TrackedCompa
     }
   }
 
+  useEffect(() => {
+    if (!open || !activeBatch || activeBatch.status !== 'running') return
+    const timer = window.setInterval(() => {
+      void api
+        .getResearchBatch(activeBatch.id)
+        .then((res) => setActiveBatch(res.batch))
+        .catch(() => {})
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [open, activeBatch?.id, activeBatch?.status])
+
+  const handleBatchHoldingsWorkup = async () => {
+    if (!window.confirm('确认启动全部持仓公司三件套批量重跑？（按当前 quota_policy 与并发度排队执行，排雷未通过的标的将挂起等待人工决策）')) {
+      return
+    }
+    setHeaderBusy('batch')
+    setMessage(null)
+    try {
+      const res = await api.startResearchBatch({
+        scope: 'holdings',
+        rings: ['risk', '3r', 'teardown'],
+        topology: 'risk_first_gate',
+      })
+      setActiveBatch(res.batch)
+      setMessage({
+        text: `已启动全持仓三件套批次 ${res.batch.id}（共 ${res.batch.total_count} 家，并发=${res.batch.concurrency}，引擎=${res.batch.engine}）`,
+      })
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : '启动批量重跑失败', isError: true })
+    } finally {
+      setHeaderBusy(null)
+    }
+  }
+
   const handleAddTrackItem = async () => {
     if (!itemCompany.trim() || !itemContent.trim()) {
       setMessage({ text: '请填写公司与跟踪内容', isError: true })
@@ -358,6 +394,16 @@ export function TrackedCompaniesModal({ open, onClose, onChanged }: TrackedCompa
             <button
               type="button"
               disabled={headerBusy !== null}
+              onClick={() => void handleBatchHoldingsWorkup()}
+              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+              style={{ backgroundColor: 'var(--wd-accent)' }}
+            >
+              {headerBusy === 'batch' ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />}
+              一键重跑全部持仓三件套
+            </button>
+            <button
+              type="button"
+              disabled={headerBusy !== null}
               onClick={() => void handleImportLegacy()}
               className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] hover:bg-black/5 disabled:opacity-50"
               style={{ borderColor: 'var(--wd-border)' }}
@@ -403,6 +449,32 @@ export function TrackedCompaniesModal({ open, onClose, onChanged }: TrackedCompa
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+          {activeBatch && (
+            <div
+              className="rounded-xl border p-3 space-y-1.5"
+              style={{ backgroundColor: 'var(--wd-surface-soft)', borderColor: 'var(--wd-border)' }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold">
+                  批量进度：{activeBatch.title}（{activeBatch.id}）
+                </span>
+                <span className="font-mono text-[11px] opacity-75">
+                  状态={activeBatch.status} · 完成 {activeBatch.done_count}/{activeBatch.total_count}
+                  {activeBatch.waiting_count > 0 ? ` · 待人工决策 ${activeBatch.waiting_count}` : ''}
+                  {activeBatch.error_count > 0 ? ` · 失败 ${activeBatch.error_count}` : ''}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/10">
+                <div
+                  className="h-full rounded-full transition-all"
+                  style={{
+                    width: `${activeBatch.total_count > 0 ? Math.min(100, Math.round(((activeBatch.done_count + activeBatch.waiting_count + activeBatch.error_count) / activeBatch.total_count) * 100)) : 0}%`,
+                    backgroundColor: 'var(--wd-accent)',
+                  }}
+                />
+              </div>
+            </div>
+          )}
           {activeTab === 'companies' && (
             <>
               <div

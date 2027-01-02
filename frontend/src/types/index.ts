@@ -285,6 +285,7 @@ export interface AppConfig {
   pi_model?: string
   pi_thinking?: LLMReasoningEffort
   pi_agent_config?: PiAgentConfig
+  research_fastpath_config?: ResearchFastpathConfig
   capabilities?: DeskCapabilities
   extensions?: ExtensionsConfig
   needs_onboarding?: boolean
@@ -1389,6 +1390,89 @@ export interface ResearchStepRecord {
   finished_at: string | null
 }
 
+export interface RiskGateSnapshot {
+  evaluated_at?: string
+  passed?: boolean
+  tier_code?: 'low' | 'medium' | 'medium_high' | 'high' | 'exclude' | 'unknown'
+  tier_label?: string
+  headline?: string
+  l0_passed?: boolean
+  red_flags?: string[]
+  top_doubt?: string
+  report_path?: string
+  auto_pass_tiers?: string[]
+}
+
+export interface ResearchBatchRecord {
+  id: string
+  title: string
+  scope: string
+  rings: string[]
+  engine: string
+  topology: string
+  concurrency: number
+  status: 'running' | 'waiting_human' | 'done' | 'partial_error' | 'cancelled'
+  total_count: number
+  done_count: number
+  waiting_count: number
+  error_count: number
+  run_ids: string[]
+  created_at: string
+  updated_at: string
+  finished_at: string | null
+}
+
+export interface ResearchFastpathConfig {
+  default_engine: string
+  topology: string
+  quota_policy: 'speed_first' | 'balanced' | 'quota_save'
+  provider: string
+  fallback_chain: Array<{
+    id: string
+    engine: string
+    provider: string
+    quota_pool: string
+    enabled: boolean
+    max_company_concurrency: number
+    max_llm_concurrency: number
+    circuit_breaker: { fail_threshold: number; cooldown_sec: number }
+  }>
+  ring_models: Record<string, { model: string; thinking: string; timeout_sec: number }>
+  risk_gate_auto_pass_tiers: string[]
+  require_l0_for_gate_pass: boolean
+  company_concurrency: number
+  llm_concurrency: number
+  rate_limit_max_retries: number
+  max_autofix_retries: number
+  brief_max_bytes: number
+}
+
+export interface QuotaStatsResponse {
+  days: number
+  group_by: string
+  quota_policy: string
+  pools: Record<string, {
+    run_count: number
+    ring_count: number
+    total_wall_ms: number
+    avg_wall_ms: number
+    rate_limit_hits: number
+    fallback_count: number
+  }>
+  daily: Record<string, Record<string, unknown>>
+  circuit_breakers: Array<{
+    id: string
+    engine: string
+    provider: string
+    quota_pool: string
+    enabled: boolean
+    status: 'closed' | 'open' | 'half_open'
+    remaining_cooldown_sec: number
+    consecutive_failures: number
+    last_reason: string
+  }>
+}
+
 export interface ResearchRunRecord {
   id: string
   symbol: string
@@ -1398,14 +1482,19 @@ export interface ResearchRunRecord {
   user_prompt: string
   intent_kind: string
   steps: string[]
-  engine: 'hybrid' | 'geminidock' | 'pi'
-  status: 'running' | 'done' | 'error' | 'cancelled'
+  engine: 'pi_fastpath' | 'hybrid' | 'geminidock' | 'pi'
+  status: 'running' | 'waiting_human' | 'done' | 'done_gated' | 'error' | 'cancelled'
   current_step: string
   gd_job_id: string
   pi_session_id: string
   work_dir: string
   archive_dir: string
   l0_summary: Record<string, unknown>
+  batch_id?: string
+  topology?: string
+  risk_gate?: RiskGateSnapshot
+  human_decision?: Record<string, unknown>
+  timing?: Record<string, unknown>
   error: string
   created_at: string
   updated_at: string

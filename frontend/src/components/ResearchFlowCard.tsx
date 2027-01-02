@@ -59,6 +59,9 @@ export function ResearchFlowCard({
   const [selected, setSelected] = useState<string[]>(plan.selected_steps)
   const [engineOverride, setEngineOverride] = useState<ResearchEngineOption | null>(null)
   const [cancelling, setCancelling] = useState(false)
+  const [gateNote, setGateNote] = useState('')
+  const [gateSubmitting, setGateSubmitting] = useState(false)
+  const [gateError, setGateError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
@@ -113,6 +116,28 @@ export function ResearchFlowCard({
       // ignore
     } finally {
       setCancelling(false)
+    }
+  }
+
+  const handleGateDecision = async (
+    action: 'continue' | 'continue_partial' | 'stop_and_archive',
+    rings?: string[]
+  ) => {
+    if (!activeRun) return
+    setGateSubmitting(true)
+    setGateError(null)
+    try {
+      const res = await api.submitResearchGateDecision(activeRun.id, {
+        action,
+        rings,
+        human_note: gateNote.trim(),
+      })
+      onRunUpdated(res.run)
+      setGateNote('')
+    } catch (err) {
+      setGateError(err instanceof Error ? err.message : '提交闸门决策失败')
+    } finally {
+      setGateSubmitting(false)
     }
   }
 
@@ -385,6 +410,87 @@ export function ResearchFlowCard({
                 ))}
               </div>
 
+              {activeRun.status === 'waiting_human' && (
+                <div className="space-y-3 rounded-xl border border-amber-400/70 bg-amber-50/80 p-3.5 text-xs dark:border-amber-700 dark:bg-amber-950/30">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-200">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span>排雷闸门已拦截 · 等待人工决策</span>
+                    </div>
+                    <span className="rounded-full bg-amber-200/80 px-2.5 py-0.5 text-[11px] font-bold text-amber-950 dark:bg-amber-900/60 dark:text-amber-100">
+                      {activeRun.risk_gate?.tier_label || activeRun.risk_gate?.tier_code || '待核验'}
+                    </span>
+                  </div>
+                  {activeRun.risk_gate?.headline && (
+                    <div className="leading-relaxed opacity-90">{activeRun.risk_gate.headline}</div>
+                  )}
+                  {(activeRun.risk_gate?.red_flags || []).length > 0 && (
+                    <div className="text-[11px] text-rose-700 dark:text-rose-300">
+                      命中红灯：{(activeRun.risk_gate?.red_flags || []).join('；')}
+                    </div>
+                  )}
+                  {activeRun.risk_gate?.top_doubt && (
+                    <div className="text-[11px] opacity-75">
+                      最大未排除疑点：{activeRun.risk_gate.top_doubt}
+                    </div>
+                  )}
+                  <textarea
+                    rows={2}
+                    value={gateNote}
+                    onChange={(e) => setGateNote(e.target.value)}
+                    placeholder="可选：填写人工关注指令（将透传给 3R 与拆解 Wave 2）"
+                    className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
+                    style={{ backgroundColor: 'var(--wd-surface)', borderColor: 'var(--wd-border)' }}
+                  />
+                  {gateError && <div className="text-[11px] text-rose-600">{gateError}</div>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={gateSubmitting}
+                      onClick={() => void handleGateDecision('continue', ['3r', 'teardown'])}
+                      className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                      style={{ backgroundColor: 'var(--wd-accent)' }}
+                    >
+                      继续并发跑 3R + 拆解
+                    </button>
+                    <button
+                      type="button"
+                      disabled={gateSubmitting}
+                      onClick={() => void handleGateDecision('continue_partial', ['3r'])}
+                      className="rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:bg-black/5 disabled:opacity-50"
+                      style={{ borderColor: 'var(--wd-border)' }}
+                    >
+                      仅跑 3R
+                    </button>
+                    <button
+                      type="button"
+                      disabled={gateSubmitting}
+                      onClick={() => void handleGateDecision('continue_partial', ['teardown'])}
+                      className="rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:bg-black/5 disabled:opacity-50"
+                      style={{ borderColor: 'var(--wd-border)' }}
+                    >
+                      仅跑拆解
+                    </button>
+                    <button
+                      type="button"
+                      disabled={gateSubmitting}
+                      onClick={() => void handleGateDecision('stop_and_archive')}
+                      className="rounded-lg border border-rose-300 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                    >
+                      确认剔除并归档
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenReports(activeRun)}
+                      className="ml-auto inline-flex items-center gap-1 text-[11px] underline opacity-80 hover:opacity-100"
+                    >
+                      <BookOpen className="h-3 w-3" />
+                      先看排雷报告
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {activeRun.error && (
                 <div className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800">
                   {activeRun.error}
@@ -407,7 +513,7 @@ export function ResearchFlowCard({
                       停止
                     </button>
                   )}
-                  {activeRun.status === 'done' && (
+                  {(activeRun.status === 'done' || activeRun.status === 'done_gated') && (
                     <button
                       type="button"
                       onClick={() => onOpenReports(activeRun)}
@@ -415,7 +521,7 @@ export function ResearchFlowCard({
                       style={{ backgroundColor: 'var(--wd-accent)' }}
                     >
                       <BookOpen className="h-3.5 w-3.5" />
-                      进入全宽报告精读与问答
+                      {activeRun.status === 'done_gated' ? '查看排雷归档报告' : '进入全宽报告精读与问答'}
                     </button>
                   )}
                 </div>
