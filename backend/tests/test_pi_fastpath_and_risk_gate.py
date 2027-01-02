@@ -452,9 +452,156 @@ async def test_orchestrator_real_geminidock_single_ring_fallback_handler(tmp_pat
         company_name="携程集团",
     )
     assert res["ok"] is True
+    assert res["completed_by_gd"] is True
     assert res["gd_job_id"] == "job_gd_single_1"
     assert res["effective_model"] == "Neon"
     assert len(seen_payloads) == 1
     assert seen_payloads[0]["task_type"] == "invest.workup"
     assert seen_payloads[0]["payload"]["rings"] == ["risk-scan"]
+
+
+def test_migration_v13_upgrades_real_v12_db_with_existing_runs(tmp_path: Path) -> None:
+    import sqlite3
+
+    cfg = _make_settings(tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = cfg.db_path
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            applied_at TEXT NOT NULL DEFAULT ''
+        );
+        INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (12, 'primary_watch', '2026-12-30T00:00:00Z');
+        CREATE TABLE IF NOT EXISTS research_runs (
+            id TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            canonical_code TEXT NOT NULL DEFAULT '',
+            company_name TEXT NOT NULL DEFAULT '',
+            period TEXT NOT NULL DEFAULT '',
+            user_prompt TEXT NOT NULL DEFAULT '',
+            intent_kind TEXT NOT NULL DEFAULT 'broad',
+            steps_json TEXT NOT NULL DEFAULT '[]',
+            engine TEXT NOT NULL DEFAULT 'pi',
+            status TEXT NOT NULL DEFAULT 'running',
+            current_step TEXT NOT NULL DEFAULT '',
+            gd_job_id TEXT NOT NULL DEFAULT '',
+            work_dir TEXT NOT NULL DEFAULT '',
+            archive_dir TEXT NOT NULL DEFAULT '',
+            pi_session_id TEXT NOT NULL DEFAULT '',
+            l0_summary_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        INSERT INTO research_runs (id, symbol, company_name, created_at, updated_at)
+        VALUES ('legacy-1', '00700.HK', '腾讯控股', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Must NOT raise OperationalError: no such column: batch_id
+    store = StateStore(cfg)
+    legacy = store.get_research_run("legacy-1")
+    assert legacy is not None
+    assert legacy["symbol"] == "00700.HK"
+    assert legacy["batch_id"] == ""
+    assert legacy["topology"] == "risk_first_gate"
+
+
+@pytest.mark.asyncio
+async def test_phase1_review_regressions_gate_breaker_gd_skip_stats_and_batch_error(tmp_path: Path) -> None:
+    from ai_desk.research_fastpath import aggregate_quota_stats, is_quota_exhausted_error
+
+    # P1-1: empty auto_pass_tiers MUST fail-closed (never silently fall back to ["low", "medium"])
+    gate = evaluate_risk_gate(
+        {"tier_code": "low", "tier_label": "🟢 低风险"},
+        l0_passed=True,
+        cfg={"risk_gate_auto_pass_tiers": [], "require_l0_for_gate_pass": True},
+    )
+    assert gate["passed"] is False
+    assert gate["auto_pass_tiers"] == []
+
+    # P1-2: tighter _QUOTA_EXHAUSTED_RE + single half-open probe + no silent fail-open when all open
+    assert is_quota_exhausted_error("unauthorized api call") is False
+    assert is_quota_exhausted_error("oauth handshake reset") is False
+    assert is_quota_exhausted_error("HTTP 429 quota exceeded") is True
+
+    cfg = _make_settings(tmp_path)
+    store = StateStore(cfg)
+    router = ChannelRouter()
+    fp_cfg = store.get_research_fastpath_config()
+    for node in fp_cfg["fallback_chain"]:
+        router.record_failure(node["id"], "quota exceeded", force_open=True, now=100.0)
+    assert router.resolve_route(fp_cfg, task_class="interactive", now=105.0) == []
+
+    first_node = fp_cfg["fallback_chain"][0]
+    ok1, probe1 = router.try_acquire_channel(first_node, now=1000.0)
+    ok2, probe2 = router.try_acquire_channel(first_node, now=1000.0)
+    assert (ok1, probe1) == (True, True)
+    assert (ok2, probe2) == (False, False)
+    router.release_half_open_probe(first_node["id"])
+
+    # P1-3: completed_by_gd skips local hydrate_fn
+    hydrate_called = False
+
+    async def fake_gd_done(**kw: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "completed_by_gd": True,
+            "report_path": "/tmp/gd_final.md",
+            "l0_passed": True,
+            "risk_gate": {"tier_code": "low", "tier_label": "🟢 低风险"},
+            "wall_ms": 20,
+        }
+
+    async def fail_if_hydrated(**kw: Any) -> dict[str, Any]:
+        nonlocal hydrate_called
+        hydrate_called = True
+        raise AssertionError("hydrate_fn must NOT be called when completed_by_gd=True")
+
+    runner = PiFastpathRunner(cfg, store, ChannelRouter(), gd_exec_fn=fake_gd_done, hydrate_fn=fail_if_hydrated)
+    wd = tmp_path / "gd_skip"
+    comp = wd / "compiled"
+    comp.mkdir(parents=True, exist_ok=True)
+    (comp / "brief_risk-scan.md").write_text("# b", encoding="utf-8")
+    gd_route = [n for n in fp_cfg["fallback_chain"] if n["engine"] == "geminidock"]
+    res_gd = await runner.execute_ring(
+        ring="risk-scan", compiled_dir=comp, work_dir=wd, symbol="09961.HK",
+        period="2026Q3", company_name="携程", cfg=fp_cfg, route=gd_route,
+        fallback_events=[], rate_limit_hits_ref=[0],
+    )
+    assert res_gd["ok"] is True and res_gd["report_path"] == "/tmp/gd_final.md"
+    assert hydrate_called is False
+
+    # P2: aggregate_quota_stats tolerates non-numeric timing + excludes untimed legacy rows from avg + group_by=pool
+    r_bad = store.create_research_run(symbol="BAD1", company_name="b", steps=["risk"], engine="pi_fastpath", status="done")
+    store.update_research_run(r_bad["id"], timing={"quota_pool": "pi_oauth", "wall_ms": "abc", "rate_limit_hits": "x"})
+    r_leg = store.create_research_run(symbol="LEG1", company_name="l", steps=["risk"], engine="pi_fastpath", status="done")
+    r_ok = store.create_research_run(symbol="OK1", company_name="o", steps=["risk"], engine="pi_fastpath", status="done")
+    store.update_research_run(r_ok["id"], timing={"quota_pool": "pi_oauth", "wall_ms": 40000, "rate_limit_hits": 2})
+    qs = aggregate_quota_stats(store, ChannelRouter(), days=14, group_by="pool")
+    assert qs["daily"] == {}
+    assert qs["pools"]["pi_oauth"]["run_count"] == 3
+    assert qs["pools"]["pi_oauth"]["timed_run_count"] == 1
+    assert qs["pools"]["pi_oauth"]["avg_wall_ms"] == 40000
+    assert qs["pools"]["pi_oauth"]["rate_limit_hits"] == 2
+
+    # P2: start_batch captures start_run exception and reaches terminal error state (never stuck running)
+    orch = ResearchOrchestrator(cfg, store)
+
+    async def boom_start_run(**kw: Any) -> dict[str, Any]:
+        raise RuntimeError("boom start_run")
+
+    orch.start_run = boom_start_run  # type: ignore[method-assign]
+    batch = await orch.start_batch(scope="custom", symbols=["FAILCO"], engine="pi_fastpath")
+    await orch._batch_tasks[batch["id"]]
+    fin_b = store.get_research_batch(batch["id"])
+    assert fin_b["error_count"] == 1
+    assert fin_b["status"] != "running"
+
 

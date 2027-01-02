@@ -241,9 +241,6 @@ CREATE TABLE IF NOT EXISTS research_runs (
 CREATE INDEX IF NOT EXISTS idx_research_runs_updated
 ON research_runs(updated_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_research_runs_batch_id
-ON research_runs(batch_id);
-
 CREATE TABLE IF NOT EXISTS research_batches (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '',

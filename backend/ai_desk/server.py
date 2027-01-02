@@ -657,7 +657,7 @@ class StartResearchRunRequest(BaseModel):
 class GateDecisionRequest(BaseModel):
     action: str = "continue"
     rings: list[str] = Field(default_factory=list)
-    human_note: str = ""
+    human_note: str = Field(default="", max_length=500)
 
 
 class StartResearchBatchRequest(BaseModel):

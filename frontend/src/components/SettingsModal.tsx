@@ -2034,6 +2034,12 @@ export function SettingsModal({
                         </label>
                       )
                     })}
+                    {fastpathConfig.risk_gate_auto_pass_tiers.length === 0 && (
+                      <span className="text-[11px] text-amber-600">（当前为全部挂起人工审核）</span>
+                    )}
+                    {!fastpathConfig.require_l0_for_gate_pass && (
+                      <span className="text-[11px] text-red-600">⚠️ 已关闭 L0 门禁要求，失败报告可能自动放行</span>
+                    )}
                   </div>
                   {quotaStats && (
                     <div className="rounded-lg border px-3 py-2 text-[11px] opacity-80" style={{ borderColor: 'var(--wd-border)' }}>

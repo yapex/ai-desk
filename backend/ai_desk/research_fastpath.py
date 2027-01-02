@@ -36,7 +36,7 @@ _RATE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTA_EXHAUSTED_RE = re.compile(
-    r"(?:quota\s+exceeded|quota\s+exhausted|resource_exhausted|billing|insufficient_quota|unauthorized|token\s+expired|oauth)",
+    r"(?:quota\s+exceeded|quota\s+exhausted|resource_exhausted|insufficient_quota|token\s+expired|credit\s+balance\s+is\s+too\s+low)",
     re.IGNORECASE,
 )
 
@@ -139,8 +139,36 @@ class ChannelRouter:
         cid = str(node.get("id") or node.get("provider") or "")
         cb = node.get("circuit_breaker") if isinstance(node.get("circuit_breaker"), dict) else {}
         cooldown = float(cb.get("cooldown_sec") or 600)
-        state, _ = self._get_breaker(cid).status(cooldown, now=now)
-        return state != "open"
+        st = self._get_breaker(cid)
+        state, _ = st.status(cooldown, now=now)
+        if state == "open":
+            return False
+        if state == "half_open" and st.half_open_probing:
+            return False
+        return True
+
+    def try_acquire_channel(self, node: dict[str, Any], *, now: float | None = None) -> tuple[bool, bool]:
+        """Check availability and reserve the single probe slot when half_open.
+        Returns (allowed, acquired_half_open_probe)."""
+        if not node.get("enabled", True):
+            return False, False
+        cid = str(node.get("id") or node.get("provider") or "")
+        cb = node.get("circuit_breaker") if isinstance(node.get("circuit_breaker"), dict) else {}
+        cooldown = float(cb.get("cooldown_sec") or 600)
+        st = self._get_breaker(cid)
+        state, _ = st.status(cooldown, now=now)
+        if state == "open":
+            return False, False
+        if state == "half_open":
+            if st.half_open_probing:
+                return False, False
+            st.half_open_probing = True
+            return True, True
+        return True, False
+
+    def release_half_open_probe(self, channel_id: str) -> None:
+        st = self._get_breaker(channel_id)
+        st.half_open_probing = False
 
     def resolve_route(
         self,
@@ -157,43 +185,38 @@ class ChannelRouter:
         if not gd_enabled:
             chain = [n for n in chain if n.get("engine") != "geminidock"]
 
-        # Explicit engine override
+        # Explicit engine override (still respects breaker + reads config timeout/concurrency)
         if explicit_engine == "geminidock":
             gd_nodes = [n for n in chain if n.get("engine") == "geminidock" and n.get("enabled", True)]
             if gd_nodes:
-                return gd_nodes
-            return [{
+                return [n for n in gd_nodes if self.is_channel_available(n, now=now)]
+            if not gd_enabled:
+                return []
+            floor_timeout = int(((cfg.get("ring_models") or {}).get("risk-scan") or {}).get("timeout_sec") or 300)
+            fallback_node = {
                 "id": "geminidock-floor",
                 "engine": "geminidock",
                 "provider": "gemini_dock",
                 "quota_pool": "geminidock_web",
                 "enabled": True,
                 "max_company_concurrency": 1,
-                "max_llm_concurrency": 2,
+                "max_llm_concurrency": 1,
+                "timeout_sec": floor_timeout,
                 "circuit_breaker": {"fail_threshold": 2, "cooldown_sec": 300},
-            }]
+            }
+            return [fallback_node] if self.is_channel_available(fallback_node, now=now) else []
 
         # Policy-based ordering
         if policy == "quota_save" and explicit_engine != "pi_fastpath":
-            gd_nodes = [n for n in chain if n.get("engine") == "geminidock" and self.is_channel_available(n, now=now)]
-            if gd_nodes:
-                return gd_nodes
-            return [n for n in chain if n.get("engine") == "geminidock" and n.get("enabled", True)]
+            return [n for n in chain if n.get("engine") == "geminidock" and self.is_channel_available(n, now=now)]
 
         if policy == "balanced" and task_class in ("watchlist_routine", "primary_watch") and explicit_engine != "pi_fastpath":
             gd_first = [n for n in chain if n.get("engine") == "geminidock" and self.is_channel_available(n, now=now)]
             others = [n for n in chain if n.get("engine") != "geminidock" and self.is_channel_available(n, now=now)]
-            ordered = gd_first + others
-            if ordered:
-                return ordered
+            return gd_first + others
 
         # speed_first OR balanced high-priority (interactive / holdings_batch) OR explicit pi_fastpath
-        avail = [n for n in chain if self.is_channel_available(n, now=now)]
-        if avail:
-            return avail
-        # Fail-open to enabled floor if all breakers are open so caller still has a deterministic target
-        enabled = [n for n in chain if n.get("enabled", True)]
-        return enabled
+        return [n for n in chain if self.is_channel_available(n, now=now)]
 
     def effective_batch_concurrency(
         self,
@@ -257,7 +280,11 @@ def evaluate_risk_gate(
     tier_code = str(rg.get("tier_code") or "unknown").strip().lower()
     if tier_code not in ("low", "medium", "medium_high", "high", "exclude"):
         tier_code = "unknown"
-    auto_pass = [str(t).strip().lower() for t in (cfg.get("risk_gate_auto_pass_tiers") or ["low", "medium"])]
+    raw_auto = cfg.get("risk_gate_auto_pass_tiers")
+    if isinstance(raw_auto, list):
+        auto_pass = [str(t).strip().lower() for t in raw_auto if str(t).strip()]
+    else:
+        auto_pass = ["low", "medium"]
     req_l0 = bool(cfg.get("require_l0_for_gate_pass", True))
     passed = (tier_code in auto_pass) and (bool(l0_passed) if req_l0 else True)
     return {
@@ -597,6 +624,10 @@ class PiFastpathRunner:
         last_err = "no available channel"
         for idx, node in enumerate(route):
             cid = str(node.get("id") or node.get("provider") or f"chan-{idx}")
+            allowed, acquired_probe = self._router.try_acquire_channel(node)
+            if not allowed:
+                last_err = f"channel {cid} circuit open or probing"
+                continue
             eng = str(node.get("engine") or "pi_fastpath")
             prov = str(node.get("provider") or "google-ai-ultra")
             pool = str(node.get("quota_pool") or classify_quota_pool(eng, prov))
@@ -606,23 +637,28 @@ class PiFastpathRunner:
 
             if eng == "geminidock":
                 # Hard concurrency convergence: batch_budget=1 on GeminiDock
-                async with self._router.gd_serial_semaphore:
-                    if self._gd_exec_fn is not None:
-                        res = await self._gd_exec_fn(
-                            ring=ring,
-                            brief_text=brief_text,
-                            symbol=symbol,
-                            period=period,
-                            company_name=company_name,
-                            node=node,
-                        )
-                    else:
-                        res = {
-                            "ok": False,
-                            "error": "geminidock single-ring fallback handler not configured",
-                            "wall_ms": 0,
-                            "text": "",
-                        }
+                try:
+                    async with self._router.gd_serial_semaphore:
+                        if self._gd_exec_fn is not None:
+                            res = await self._gd_exec_fn(
+                                ring=ring,
+                                brief_text=brief_text,
+                                symbol=symbol,
+                                period=period,
+                                company_name=company_name,
+                                node=node,
+                            )
+                        else:
+                            res = {
+                                "ok": False,
+                                "error": "geminidock single-ring fallback handler not configured",
+                                "wall_ms": 0,
+                                "text": "",
+                            }
+                except BaseException:
+                    if acquired_probe:
+                        self._router.release_half_open_probe(cid)
+                    raise
                 if res.get("ok"):
                     self._router.record_success(cid)
                     return {
@@ -653,51 +689,56 @@ class PiFastpathRunner:
 
             sem = self._router.get_llm_semaphore(cid, llm_cap)
             attempt = 0
-            while True:
-                async with sem:
-                    res = await self._pi_exec_fn(
-                        prompt=brief_text,
-                        provider=prov,
-                        model=eff_model,
-                        thinking=thinking,
-                        timeout_sec=timeout_sec,
+            try:
+                while True:
+                    async with sem:
+                        res = await self._pi_exec_fn(
+                            prompt=brief_text,
+                            provider=prov,
+                            model=eff_model,
+                            thinking=thinking,
+                            timeout_sec=timeout_sec,
+                        )
+                    if res.get("ok"):
+                        self._router.record_success(cid)
+                        return {
+                            **res,
+                            "effective_engine": "pi_fastpath",
+                            "effective_provider": prov,
+                            "quota_pool": pool,
+                            "effective_model": f"{eff_model}:{thinking}" if thinking else eff_model,
+                        }
+                    err_txt = str(res.get("error") or "pi_fastpath failed")
+                    last_err = err_txt
+                    rl_hit = is_rate_limit_error(err_txt)
+                    exhausted = is_quota_exhausted_error(err_txt)
+                    if rl_hit:
+                        rate_limit_hits_ref[0] += 1
+                    if rl_hit and not exhausted and attempt < max_rl_retries:
+                        attempt += 1
+                        await asyncio.sleep(min(6.0, 2.0 * (3 ** (attempt - 1))) if max_rl_retries > 0 else 0.0)
+                        continue
+                    opened = self._router.record_failure(
+                        cid,
+                        err_txt,
+                        fail_threshold=fail_threshold,
+                        force_open=exhausted,
                     )
-                if res.get("ok"):
-                    self._router.record_success(cid)
-                    return {
-                        **res,
-                        "effective_engine": "pi_fastpath",
-                        "effective_provider": prov,
-                        "quota_pool": pool,
-                        "effective_model": f"{eff_model}:{thinking}" if thinking else eff_model,
-                    }
-                err_txt = str(res.get("error") or "pi_fastpath failed")
-                last_err = err_txt
-                rl_hit = is_rate_limit_error(err_txt)
-                exhausted = is_quota_exhausted_error(err_txt)
-                if rl_hit:
-                    rate_limit_hits_ref[0] += 1
-                if rl_hit and not exhausted and attempt < max_rl_retries:
-                    attempt += 1
-                    await asyncio.sleep(min(6.0, 2.0 * (3 ** (attempt - 1))) if max_rl_retries > 0 else 0.0)
-                    continue
-                opened = self._router.record_failure(
-                    cid,
-                    err_txt,
-                    fail_threshold=fail_threshold,
-                    force_open=exhausted,
-                )
-                if idx + 1 < len(route):
-                    nxt = route[idx + 1]
-                    fallback_events.append({
-                        "ts": utc_now_iso(),
-                        "from_pool": pool,
-                        "to_pool": str(nxt.get("quota_pool") or classify_quota_pool(str(nxt.get("engine") or ""), str(nxt.get("provider") or ""))),
-                        "reason": ("quota_exhausted" if exhausted else ("rate_limit_429" if rl_hit else err_txt[:120])),
-                        "ring": ring,
-                        "circuit_opened": opened,
-                    })
-                break
+                    if idx + 1 < len(route):
+                        nxt = route[idx + 1]
+                        fallback_events.append({
+                            "ts": utc_now_iso(),
+                            "from_pool": pool,
+                            "to_pool": str(nxt.get("quota_pool") or classify_quota_pool(str(nxt.get("engine") or ""), str(nxt.get("provider") or ""))),
+                            "reason": ("quota_exhausted" if exhausted else ("rate_limit_429" if rl_hit else err_txt[:120])),
+                            "ring": ring,
+                            "circuit_opened": opened,
+                        })
+                    break
+            except BaseException:
+                if acquired_probe:
+                    self._router.release_half_open_probe(cid)
+                raise
 
         return {
             "ok": False,
@@ -748,6 +789,25 @@ class PiFastpathRunner:
                 "error": str(llm_res.get("error") or "LLM generation failed"),
                 "wall_ms": int((time.monotonic() - t0) * 1000),
                 **{k: llm_res.get(k) for k in ("effective_engine", "effective_provider", "quota_pool", "effective_model")},
+            }
+
+        # End-to-end GeminiDock single-ring completion already ran compile+hydrate+lint;
+        # do NOT feed a finished report back into local hydrate_report.
+        if llm_res.get("completed_by_gd"):
+            gd_rep = str(llm_res.get("report_path") or "")
+            l0_ok = bool(llm_res.get("l0_passed", True))
+            return {
+                "ok": l0_ok,
+                "ring": ring,
+                "report_path": gd_rep,
+                "l0_passed": l0_ok,
+                "failed_codes": list(llm_res.get("failed_codes") or []),
+                "risk_gate": llm_res.get("risk_gate") if isinstance(llm_res.get("risk_gate"), dict) else None,
+                "wall_ms": int((time.monotonic() - t0) * 1000),
+                "effective_engine": "geminidock",
+                "effective_provider": llm_res.get("effective_provider", "gemini_dock"),
+                "quota_pool": "geminidock_web",
+                "effective_model": llm_res.get("effective_model", "gemini-app-current"),
             }
 
         judg_dir = work_dir / "judgments"
@@ -1079,8 +1139,8 @@ class PiFastpathRunner:
             if not comp_w2.get("ok"):
                 raise RuntimeError(f"Wave 2 编译失败: {comp_w2.get('error') or comp_w2}")
 
-            w2_results = await asyncio.gather(
-                *(
+            w2_tasks = [
+                asyncio.create_task(
                     self.execute_ring(
                         ring=w2,
                         compiled_dir=compiled_dir,
@@ -1093,9 +1153,18 @@ class PiFastpathRunner:
                         fallback_events=fallback_events,
                         rate_limit_hits_ref=rate_limit_hits_ref,
                     )
-                    for w2 in wave2_rings
                 )
-            )
+                for w2 in wave2_rings
+            ]
+            try:
+                w2_results = await asyncio.gather(*w2_tasks)
+            except BaseException:
+                for t in w2_tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*w2_tasks, return_exceptions=True)
+                raise
+            hard_w2_errors: list[str] = []
             for res in w2_results:
                 rk = str(res["ring"])
                 sk = "3r" if rk == "3r" else "teardown"
@@ -1111,6 +1180,8 @@ class PiFastpathRunner:
                 }
                 if res.get("report_path"):
                     reports[sk] = str(res["report_path"])
+                elif not res.get("ok"):
+                    hard_w2_errors.append(f"{sk}: {res.get('error') or 'no report generated'}")
                 self._store.upsert_research_step(
                     run_id=run_id,
                     step_key=sk,
@@ -1121,6 +1192,8 @@ class PiFastpathRunner:
                     l0_report={"failed_codes": res.get("failed_codes") or []},
                     finished_at=utc_now_iso(),
                 )
+            if hard_w2_errors:
+                raise RuntimeError("Wave 2 执行失败: " + "; ".join(hard_w2_errors))
 
         all_l0_ok = all(bool(v.get("l0_passed")) for v in ring_timings.values()) if ring_timings else True
         total_wall_ms = int((time.monotonic() - t_all) * 1000) + int(prev_timing.get("wall_ms") or 0)
@@ -1176,9 +1249,18 @@ def aggregate_quota_stats(
     pools: dict[str, dict[str, Any]] = {}
     daily: dict[str, dict[str, dict[str, Any]]] = {}
 
+    def _safe_int(val: Any) -> int | None:
+        if isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
     def _blank() -> dict[str, Any]:
         return {
             "run_count": 0,
+            "timed_run_count": 0,
             "ring_count": 0,
             "total_wall_ms": 0,
             "avg_wall_ms": 0,
@@ -1189,31 +1271,36 @@ def aggregate_quota_stats(
     for r in runs:
         tm = r.get("timing") if isinstance(r.get("timing"), dict) else {}
         pool = str(tm.get("quota_pool") or classify_quota_pool(str(r.get("engine") or ""), str(tm.get("effective_provider") or "")))
-        wall_ms = int(tm.get("wall_ms") or 0)
+        parsed_wall = _safe_int(tm.get("wall_ms")) if ("wall_ms" in tm) else None
+        has_timing = parsed_wall is not None
+        wall_ms = parsed_wall if parsed_wall is not None else 0
         rings = tm.get("rings") if isinstance(tm.get("rings"), dict) else {}
         ring_cnt = len(rings) if rings else len(r.get("steps") or [])
-        rl_hits = int(tm.get("rate_limit_hits") or 0)
+        rl_hits = _safe_int(tm.get("rate_limit_hits")) or 0
         fb_cnt = len(tm.get("fallback_events") or []) if isinstance(tm.get("fallback_events"), list) else 0
         day_key = str(r.get("created_at") or "")[:10] or "unknown"
 
         for bucket in (pools.setdefault(pool, _blank()), daily.setdefault(day_key, {}).setdefault(pool, _blank())):
             bucket["run_count"] += 1
+            if has_timing:
+                bucket["timed_run_count"] += 1
+                bucket["total_wall_ms"] += wall_ms
             bucket["ring_count"] += ring_cnt
-            bucket["total_wall_ms"] += wall_ms
             bucket["rate_limit_hits"] += rl_hits
             bucket["fallback_count"] += fb_cnt
 
     for b in pools.values():
-        b["avg_wall_ms"] = int(b["total_wall_ms"] / b["run_count"]) if b["run_count"] else 0
+        b["avg_wall_ms"] = int(b["total_wall_ms"] / b["timed_run_count"]) if b["timed_run_count"] else 0
     for day_map in daily.values():
         for b in day_map.values():
-            b["avg_wall_ms"] = int(b["total_wall_ms"] / b["run_count"]) if b["run_count"] else 0
+            b["avg_wall_ms"] = int(b["total_wall_ms"] / b["timed_run_count"]) if b["timed_run_count"] else 0
 
+    eff_group = str(group_by or "day").strip().lower()
     return {
         "days": d_clamped,
-        "group_by": group_by,
+        "group_by": eff_group,
         "quota_policy": cfg.get("quota_policy", "balanced"),
         "pools": pools,
-        "daily": daily,
+        "daily": {} if eff_group == "pool" else daily,
         "circuit_breakers": router.snapshot_breakers(cfg),
     }

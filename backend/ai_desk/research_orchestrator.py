@@ -1910,15 +1910,22 @@ class ResearchOrchestrator:
                     "wall_ms": int((time.monotonic() - t0) * 1000),
                 }
             res_obj = last_job.get("result") if isinstance(last_job.get("result"), dict) else {}
-            text = str(res_obj.get("reply") or "")
             reports_map = (res_obj.get("artifacts") or {}).get("reports") or {}
-            if not text and isinstance(reports_map, dict):
-                rpath = reports_map.get(ring) or next(iter(reports_map.values()), "")
-                if rpath and Path(str(rpath)).is_file():
-                    text = Path(str(rpath)).read_text(encoding="utf-8", errors="replace")
+            report_path = ""
+            if isinstance(reports_map, dict):
+                cand = reports_map.get(ring) or next(iter(reports_map.values()), "")
+                if cand:
+                    report_path = str(cand)
+            l0_ok = bool(res_obj.get("l0_passed", res_obj.get("ok", True)))
+            risk_gate = res_obj.get("risk_gate") if isinstance(res_obj.get("risk_gate"), dict) else None
             return {
                 "ok": True,
-                "text": text or f"<!-- BLOCK: meta -->\n{{\"headline\": \"GeminiDock {ring} completed ({job_id})\"}}\n",
+                "completed_by_gd": True,
+                "report_path": report_path,
+                "l0_passed": l0_ok,
+                "failed_codes": list(res_obj.get("failed_codes") or []),
+                "risk_gate": risk_gate,
+                "text": str(res_obj.get("reply") or ""),
                 "wall_ms": int((time.monotonic() - t0) * 1000),
                 "effective_model": str(res_obj.get("model") or "gemini-app-current"),
                 "gd_job_id": job_id,
@@ -2128,25 +2135,45 @@ class ResearchOrchestrator:
 
         async def _run_batch() -> None:
             sem = asyncio.Semaphore(eff_conc)
-            created_run_ids: list[str] = []
 
             async def _one(item: dict[str, str]) -> None:
                 async with sem:
-                    run = await self.start_run(
-                        symbol=item["symbol"],
-                        company_name=item["company_name"],
-                        period=item["period"],
-                        steps=steps,
-                        engine_override=eff_eng,
-                        workup_options={
-                            "batch_id": batch_id,
-                            "topology": topology,
-                            "task_class": task_class,
-                            "explicit_engine": engine,
-                        },
-                    )
+                    try:
+                        run = await self.start_run(
+                            symbol=item["symbol"],
+                            company_name=item["company_name"],
+                            period=item["period"],
+                            steps=steps,
+                            engine_override=eff_eng,
+                            workup_options={
+                                "batch_id": batch_id,
+                                "topology": topology,
+                                "task_class": task_class,
+                                "explicit_engine": engine,
+                            },
+                        )
+                    except Exception as exc:
+                        # Record failed placeholder run so batch_counts reaches terminal state instead of hanging in running
+                        err_run = self._store.create_research_run(
+                            symbol=item["symbol"],
+                            company_name=item["company_name"],
+                            period=item["period"],
+                            steps=steps,
+                            engine=eff_eng,
+                            status="error",
+                            batch_id=batch_id,
+                            topology=topology,
+                        )
+                        self._store.update_research_run(
+                            err_run["id"],
+                            status="error",
+                            current_step="error",
+                            error=f"启动批次子任务失败: {exc}",
+                            finished_at=utc_now_iso(),
+                        )
+                        self._store.refresh_research_batch_counts(batch_id)
+                        return
                     rid = str(run["id"])
-                    created_run_ids.append(rid)
                     self._store.refresh_research_batch_counts(batch_id)
                     t = self._tasks.get(rid)
                     if t is not None:

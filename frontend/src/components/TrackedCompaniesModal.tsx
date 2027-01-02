@@ -228,6 +228,9 @@ export function TrackedCompaniesModal({ open, onClose, onChanged }: TrackedCompa
   }, [open, activeBatch?.id, activeBatch?.status])
 
   const handleBatchHoldingsWorkup = async () => {
+    if (!window.confirm('确认启动全部持仓公司三件套批量重跑？（按当前 quota_policy 与并发度排队执行，排雷未通过的标的将挂起等待人工决策）')) {
+      return
+    }
     setHeaderBusy('batch')
     setMessage(null)
     try {
